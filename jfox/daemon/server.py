@@ -35,27 +35,29 @@ _backup_task: Optional[asyncio.Task] = None
 _backup_stop_event: Optional[threading.Event] = None
 
 
-def _load_model():
-    """启动时加载模型（标记为 daemon 进程，防止自引用）。
+def _load_model() -> None:
+    """加载 embedding 模型（#609：与检索栈共享同一个 backend 单例）。
 
     embedding 加载失败时降级为 None（prompt API / drain 仍可用），
     embedding 相关 endpoint 单独返回 degraded/503——不再 os._exit。
     """
     global _backend
     os.environ["JFOX_DAEMON_PROCESS"] = "1"
-    from ..config import config
-    from ..embedding_backend import EmbeddingBackend
+    from ..embedding_backend import get_backend, reset_backend
 
-    model_name = config.embedding_model if config.embedding_model != "auto" else None
-    _backend = EmbeddingBackend(device=config.device, model_name=model_name)
     try:
-        _backend.load()
+        # 共用 get_backend() 单例：vector_store 检索也走它，否则 daemon 会加载
+        # 两份模型——首查多付一次加载（超客户端超时后静默回退），内存翻倍。
+        backend = get_backend()
+        backend.load()
+        _backend = backend
         logger.info(
             f"Daemon: 模型已加载 {_backend.model_name} "
             f"(device={_backend._resolved_device}, dimension={_backend._resolved_dim})"
         )
     except Exception as e:
-        # 模型加载失败：降级（记录层可用），不退出进程
+        # 不留半初始化的单例，否则常驻检索栈会复用它
+        reset_backend()
         _backend = None
         logger.error(f"Daemon: embedding 模型加载失败（降级运行，prompt API 可用）: {e}")
 

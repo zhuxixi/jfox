@@ -105,11 +105,11 @@ def daemon_search(tmp_path, monkeypatch):
     # conftest pins JFOX_SEARCH_LOCAL=1 for suite hermeticity (d349f36);
     # remove it so the client can take the remote path (Task 6 note for Task 9).
     monkeypatch.delenv("JFOX_SEARCH_LOCAL", raising=False)
-    # First hybrid /search pays the daemon-side embedding cold start: the
-    # resident engine's vector_store lazily builds its own get_backend()
-    # instance, a second model load beyond the one _load_model() already did
-    # (~13 s measured on a GPU box with bge-m3). Give the remote client
-    # headroom beyond the 10 s production default via the sanctioned env knob.
+    # Remote-client headroom beyond the 10 s production default. The daemon's
+    # second-model-load cold start this once covered for was removed in
+    # fix round 2 (#609): _load_model() now shares the get_backend() singleton
+    # with vector_store, so the first hybrid query loads nothing. The knob
+    # stays as cheap insurance for slow first-touch model/device resolution.
     monkeypatch.setenv("JFOX_SEARCH_TIMEOUT", "45")
 
     # --- obstacle 4: daemon and client must resolve to the same KB ----------
@@ -151,9 +151,6 @@ def daemon_search(tmp_path, monkeypatch):
         "jfox.daemon.process._get_daemon_url",
         lambda data=None: f"http://127.0.0.1:{port}",
     )
-    # Belt and braces: _get_daemon_url is patched above, but pin the default port
-    # too so any helper that falls back to DEFAULT_PORT still resolves correctly.
-    monkeypatch.setattr(daemon_process, "DEFAULT_PORT", port)
 
     # Strip JFOX_SEARCH_LOCAL from the subprocess env: monkeypatch.delenv does
     # not cross the process boundary, and {**os.environ} would carry it over.
@@ -184,12 +181,18 @@ def daemon_search(tmp_path, monkeypatch):
         finally:
             _post_shutdown(port)
             try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
                 process.terminate()
                 process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
             pid_path.unlink(missing_ok=True)
             reset_search_engine()
+            # 进程内 get_backend() 单例还持有指向已死端口的 DaemonClient；
+            # 不重置的话同 session 内下一个单例用户要白付一次失败代理 + 本地加载
+            from jfox.embedding_backend import reset_backend
+
+            reset_backend()
     finally:
         log_handle.close()
 
@@ -243,6 +246,9 @@ class TestWarningParity:
         before = _served(port)
         reset_search_engine()
         remote_engine = get_search_engine()
+        assert (
+            type(remote_engine).__name__ == "RemoteSearchEngine"
+        ), "engine did not go remote — the daemon fixture is not wired correctly"
         remote_engine.search("warning", top_k=5)
         assert _served(port) > before, "remote leg never reached the daemon"
         remote_warning = remote_engine.last_embed_warning
