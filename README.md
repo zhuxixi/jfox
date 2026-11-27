@@ -163,6 +163,19 @@ The backup system can create, verify, and restore rolling snapshots of your know
 
 These operational features are opt-in or explicit actions. Review [Privacy](#privacy) before enabling auto-summary, and review [Installation and Development](#installation-and-development) for troubleshooting and model-download details.
 
+#### 检索常驻化（#609）
+
+daemon 启动后会常驻持有检索引擎。CLI 的 `search` / `query` / `suggest-links`
+在 daemon 可用时自动走常驻引擎，单次查询 CPU 从约 4.2 s 降到约 0.6 s。
+
+- 查看状态：`jfox daemon status --format json` 的 `search_engine` 字段
+- 强制走本地（逃生舱）：`JFOX_SEARCH_LOCAL=1 jfox search ...`
+- 调整检索请求超时：`JFOX_SEARCH_TIMEOUT=5.0`（秒，默认 10）
+- 排查回退：`JFOX_SEARCH_DEBUG=1` 会把回退原因从 debug 提升到 warning
+
+daemon 不可用、库不匹配（daemon 只为启动时的那个库服务）或协议异常时，
+检索会**静默回退**到进程内执行，功能不受影响，只是失去加速。
+
 ### Manage books as local assets
 
 The bookshelf keeps a book's original file, extracted bundle, and JFox metadata together as local assets:
