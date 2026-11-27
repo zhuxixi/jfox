@@ -444,6 +444,17 @@ def get_daemon_status() -> Optional[dict]:
         _remove_pid_file()
         return None
 
+    # 常驻检索引擎状态（#609）：GET /search/status。
+    # 老 daemon 没有 /search 路由时不能破坏 `jfox daemon status`，降级为 None。
+    search_engine = None
+    try:
+        import urllib.request
+
+        with urllib.request.urlopen(f"http://{host}:{port}/search/status", timeout=1.0) as resp:
+            search_engine = json.loads(resp.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001 - old daemon without /search must not break status
+        search_engine = None
+
     return {
         "pid": health.get("pid", 0),
         "host": host,
@@ -452,4 +463,5 @@ def get_daemon_status() -> Optional[dict]:
         "dimension": health.get("dimension"),
         "device": health.get("device", "unknown"),
         "started_at": data.get("started_at") if data else None,
+        "search_engine": search_engine,
     }
