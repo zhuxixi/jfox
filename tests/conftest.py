@@ -25,6 +25,11 @@ os.environ["ZK_KB_ROOT"] = str(_TEST_ROOT)
 # 隔离全局 KB 注册表；CLI 子进程会继承该环境变量，避免写入真实 ~/.zk_config.json。
 os.environ["ZK_CONFIG_PATH"] = str(_TEST_ROOT / "zk_config.json")
 
+# 隔离 daemon 常驻检索（#609）：测试进程与 CLI 子进程一律走本地引擎，
+# 避免开发机上真实 daemon 被探测到后改变检索路径。集成测试可显式
+# monkeypatch.delenv("JFOX_SEARCH_LOCAL") 覆盖。
+os.environ.setdefault("JFOX_SEARCH_LOCAL", "1")
+
 # 隔离真实 synthesis db（#383 关联项）：测试进程与 CLI 子进程都指向临时路径，
 # 防 DedupStore 默认单例写真实 ~/.zettelkasten/synthesis_log.db。
 # 无条件赋值（同 ZK_KB_ROOT）：保证任何环境跑测试都写临时路径——
