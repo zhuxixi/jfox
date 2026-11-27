@@ -28,10 +28,12 @@
 
 **Spec IDs:** A1, A2, A3
 **Files:**
+
 - Create: `jfox/search_remote.py`
 - Test: `tests/unit/test_search_remote.py`
 
 **Interfaces:**
+
 - Consumes: `SearchMode` from `jfox.search_engine` (imported at module top; no cycle because `search_engine.get_search_engine()` imports this module lazily inside the function body)
 - Produces:
   - `SearchProtocolError(RuntimeError)`, `SearchTransportError(RuntimeError)`
@@ -296,10 +298,12 @@ Refs #609 A1 A2 A3"
 
 **Spec IDs:** A15
 **Files:**
+
 - Modify: `jfox/daemon/process.py:80-88`
 - Test: `tests/unit/test_daemon_health_timeout.py`
 
 **Interfaces:**
+
 - Consumes: nothing
 - Produces: `_http_health_check(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, timeout: float = 2.0) -> Optional[dict]`
 - **Backwards compatible**: all existing positional callers keep the 2.0 s behaviour.
@@ -442,10 +446,12 @@ passes 0.2s. Refs #609 A15"
 
 **Spec IDs:** A4, A6, A12
 **Files:**
+
 - Modify: `jfox/search_remote.py` (append)
 - Test: `tests/unit/test_search_remote.py` (append)
 
 **Interfaces:**
+
 - Consumes: Task 1 pure functions; Task 2 `_http_health_check(host, port, timeout)`
 - Produces:
   - `_post_search(payload: dict, *, timeout: float = DEFAULT_SEARCH_TIMEOUT, url: str | None = None) -> dict`
@@ -904,10 +910,12 @@ Refs #609 A4 A6 A12"
 
 **Spec IDs:** A5
 **Files:**
+
 - Create: `jfox/daemon/search_holder.py`
 - Test: `tests/unit/test_search_holder.py`
 
 **Interfaces:**
+
 - Consumes: nothing
 - Produces:
   - `init_daemon_search(*, kb: str, engine_factory: Callable[[], Any]) -> bool`
@@ -1085,9 +1093,11 @@ Refs #609 A5"
 
 **Spec IDs:** none directly — this is the server half that A7–A14 exercise
 **Files:**
+
 - Modify: `jfox/daemon/server.py`
 
 **Interfaces:**
+
 - Consumes: `jfox.daemon.search_holder` (Task 4), `jfox.search_engine.SearchMode`
 - Produces:
   - `POST /search` — 200 `{results, embed_warning, dimension_warning, kb, engine}`, 409 `{detail: {code: "kb_mismatch", daemon_kb, requested_kb}}`, 503 `{detail: "search_unavailable"}`, 500 `{detail: "chroma_handle_stale"}`
@@ -1266,6 +1276,7 @@ def search_status():
 - [ ] **Step 4: Verify the app still imports and routes register**
 
 Run:
+
 ```bash
 uv run python -c "
 from jfox.daemon.server import app
@@ -1275,6 +1286,7 @@ assert '/search/status' in paths, paths
 print('routes ok:', [p for p in paths if 'search' in p])
 "
 ```
+
 Expected: `routes ok: ['/search', '/search/status']`
 
 - [ ] **Step 5: Run the existing daemon tests for regressions**
@@ -1299,9 +1311,11 @@ query really reached the daemon."
 
 **Spec IDs:** none directly — enables A7–A14
 **Files:**
+
 - Modify: `jfox/search_engine.py:408-424`
 
 **Interfaces:**
+
 - Consumes: `jfox.search_remote.RemoteSearchEngine`, `should_use_daemon_search`
 - Produces:
   - `get_search_engine()` returns `RemoteSearchEngine` when the daemon is reachable, else `HybridSearchEngine`
@@ -1397,6 +1411,7 @@ def get_search_engine():
 - [ ] **Step 3: Verify the local path still works end to end**
 
 Run:
+
 ```bash
 JFOX_SEARCH_LOCAL=1 uv run python -c "
 from jfox.search_engine import get_search_engine
@@ -1406,6 +1421,7 @@ assert type(e).__name__ == 'HybridSearchEngine'
 assert hasattr(e, 'last_dimension_warning')
 "
 ```
+
 Expected: `HybridSearchEngine`
 
 - [ ] **Step 4: Run the existing search tests**
@@ -1428,9 +1444,11 @@ Refs #609 §4.2"
 
 **Spec IDs:** A10
 **Files:**
+
 - Modify: `jfox/prompts/grounding.py:53`
 
 **Interfaces:**
+
 - Consumes: `get_search_engine()` (Task 6)
 - Produces: no new API — `grounding.py` now goes through the same polymorphic entry point
 
@@ -1532,11 +1550,13 @@ Refs #609 A10"
 
 **Spec IDs:** A6 (static half), A11 (data source)
 **Files:**
+
 - Modify: `jfox/cli.py:1172`, `jfox/cli.py` daemon command
 - Modify: `jfox/daemon/process.py:427-446` (`get_daemon_status`)
 - Test: `tests/unit/test_search_impl_dimension_warning.py`
 
 **Interfaces:**
+
 - Consumes: `get_search_engine()` (Task 6), `get_daemon_status()` (extended)
 - Produces:
   - `jfox daemon --format {table,json}` and `jfox daemon --json`
@@ -1758,9 +1778,11 @@ Refs #609 A6 A11"
 
 **Spec IDs:** A7, A13, A14
 **Files:**
+
 - Create: `tests/integration/test_search_daemon.py`
 
 **Interfaces:**
+
 - Consumes: everything from Tasks 1-8
 - Produces: `daemon_search` fixture (function-scoped), plus `_free_port()`, `_wait_ready()`, `_post_shutdown()`
 
@@ -2015,9 +2037,11 @@ Refs #609 A7 A13 A14"
 
 **Spec IDs:** A8, A9, A11
 **Files:**
+
 - Modify: `tests/integration/test_search_daemon.py` (append)
 
 **Interfaces:**
+
 - Consumes: `daemon_search` fixture, `_add_note`, `_served`, `_post_shutdown`
 - Produces: nothing new
 
@@ -2139,6 +2163,7 @@ Refs #609 A8 A9 A11"
 
 **Spec IDs:** none (required by repo conventions)
 **Files:**
+
 - Modify: `README.md` (daemon section)
 - Regenerate: `docs/cli-reference.md`, `docs/cli-descriptions.yaml`
 
@@ -2203,10 +2228,12 @@ Expected: PASS both times (function-scoped fixture must make this repeatable)
 - [ ] **Step 3: Verify the static acceptance checks**
 
 Run:
+
 ```bash
 JFOX_SEARCH_LOCAL=1 uv run pytest tests/unit/test_grounding_uses_shared_engine.py \
   tests/unit/test_search_impl_dimension_warning.py -v
 ```
+
 Expected: PASS
 
 - [ ] **Step 4: Format and lint**
