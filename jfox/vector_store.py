@@ -27,6 +27,25 @@ class VectorStoreReadError(RuntimeError):
     """读取现有向量集合失败。"""
 
 
+class VectorStoreUnavailableError(RuntimeError):
+    """Raised when the Chroma collection handle is gone (stale collection).
+
+    The daemon must surface this to the client so it can fall back locally,
+    rather than answering with an empty result that looks like "no matches" (#609 C4).
+    """
+
+
+def _is_collection_gone(exc: BaseException) -> bool:
+    """Detect a missing/stale Chroma collection across chromadb versions."""
+    try:
+        from chromadb.errors import NotFoundError  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - older chromadb may not export it
+        NotFoundError = None  # type: ignore[assignment]
+    if NotFoundError is not None and isinstance(exc, NotFoundError):
+        return True
+    return "does not exist" in str(exc).lower()
+
+
 class VectorStore:
     """向量存储封装"""
 
@@ -229,6 +248,9 @@ class VectorStore:
             self.last_embed_warning = str(e)
             raise
         except Exception as e:
+            if _is_collection_gone(e):
+                logger.error(f"Search failed (collection gone): {e}")
+                raise VectorStoreUnavailableError(str(e)) from e
             warning = self._dimension_warning_text(str(e))
             if warning:
                 logger.error(f"Search failed (dim mismatch): {e}")

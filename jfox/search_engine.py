@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from .bm25_index import BM25Index, get_bm25_index
 from .embedding_backend import EmbedDependencyMissingError, format_embed_hint
-from .vector_store import VectorStore, get_vector_store
+from .vector_store import VectorStore, VectorStoreUnavailableError, get_vector_store
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +164,9 @@ class HybridSearchEngine:
         except EmbedDependencyMissingError:
             self.last_embed_warning = format_embed_hint("语义检索")
             return []
+        except VectorStoreUnavailableError:
+            # 索引句柄失效必须上抛，由 daemon 映射为 500 让客户端回退本地（#609 C4）
+            raise
         except Exception as e:
             logger.error(f"Semantic search failed: {e}")
             return []
@@ -194,6 +197,9 @@ class HybridSearchEngine:
                 results = self._build_keyword_results(bm25_results, tags, include_archived)
 
             return results[:top_k]
+        except VectorStoreUnavailableError:
+            # 索引句柄失效必须上抛，由 daemon 映射为 500 让客户端回退本地（#609 C4）
+            raise
         except Exception as e:
             logger.error(f"Keyword search failed: {e}")
             return []
@@ -255,6 +261,9 @@ class HybridSearchEngine:
             # #519：组件缺失 → BM25-only 融合（RRF 自然退化），写告警供 CLI 展示
             self.last_embed_warning = format_embed_hint("语义检索")
             semantic_results = []
+        except VectorStoreUnavailableError:
+            # 索引句柄失效必须上抛，由 daemon 映射为 500 让客户端回退本地（#609 C4）
+            raise
         except Exception as e:
             logger.warning(f"Semantic search failed in hybrid mode: {e}")
 

@@ -334,9 +334,12 @@ def encode_single(req: EncodeSingleRequest):
 
 
 def _is_chroma_handle_error(exc: BaseException) -> bool:
-    """Detect the known stale-handle failure modes (#318, #391 ledger)."""
-    text = str(exc)
-    return "Collection does not exist" in text or "Error finding id" in text
+    """Detect the known stale-handle failure modes (#318, #391 ledger, #609 C4)."""
+    from ..vector_store import VectorStoreUnavailableError
+
+    if isinstance(exc, VectorStoreUnavailableError):
+        return True
+    return "does not exist" in str(exc).lower()
 
 
 @app.post("/search")
