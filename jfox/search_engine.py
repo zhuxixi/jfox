@@ -70,6 +70,15 @@ class HybridSearchEngine:
                     "Failed to rebuild BM25 index after v1 migration, will retry next time"
                 )
 
+    @property
+    def last_dimension_warning(self) -> Optional[str]:
+        """Proxy to the vector store's dimension-mismatch warning (#442).
+
+        Exists so RemoteSearchEngine and HybridSearchEngine are interface-compatible
+        and cli.py can read the warning without touching get_vector_store() (#609).
+        """
+        return getattr(self.vector_store, "last_dimension_warning", None)
+
     @staticmethod
     def _filter_archived_results(
         results: List[Dict[str, Any]], include_archived: bool
@@ -414,15 +423,52 @@ class HybridSearchEngine:
 _search_engine: Optional[HybridSearchEngine] = None
 
 
-def get_search_engine() -> HybridSearchEngine:
-    """
-    获取搜索引擎实例（单例模式）
+def _probe_daemon_alive() -> bool:
+    """One 200 ms health probe against the PID-file-discovered daemon URL (#609).
 
-    Returns:
-        HybridSearchEngine 实例
+    Reuses _get_daemon_url() rather than inventing a second address resolver
+    (avoids the #600 dual-semantics trap). Never raises.
+    """
+    try:
+        from urllib.parse import urlparse
+
+        from .daemon import DEFAULT_HOST, DEFAULT_PORT
+        from .daemon.process import _get_daemon_url, _http_health_check
+
+        parsed = urlparse(_get_daemon_url())
+        host = parsed.hostname or DEFAULT_HOST
+        port = parsed.port or DEFAULT_PORT
+        return _http_health_check(host, port, timeout=0.2) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def get_search_engine():
+    """Return the search engine for the current KB (#609).
+
+    Polymorphic: a RemoteSearchEngine when the daemon holds a resident engine
+    for the same KB, otherwise the local HybridSearchEngine. Both expose
+    search() plus last_embed_warning / last_dimension_warning, so every caller
+    stays unchanged.
     """
     global _search_engine
-    if _search_engine is None:
+    if _search_engine is not None:
+        return _search_engine
+
+    import os
+
+    from .search_remote import RemoteSearchEngine, should_use_daemon_search
+
+    in_daemon = bool(os.environ.get("JFOX_DAEMON_PROCESS"))
+    forced_local = bool(os.environ.get("JFOX_SEARCH_LOCAL"))
+    daemon_alive = False if (in_daemon or forced_local) else _probe_daemon_alive()
+
+    if should_use_daemon_search(
+        in_daemon=in_daemon, forced_local=forced_local, daemon_alive=daemon_alive
+    ):
+        logger.info("使用 daemon 常驻检索引擎")
+        _search_engine = RemoteSearchEngine()
+    else:
         _search_engine = HybridSearchEngine()
     return _search_engine
 
