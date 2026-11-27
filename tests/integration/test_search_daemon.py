@@ -283,3 +283,112 @@ class TestFreshness:
             "resident BM25 missed a note written after daemon start — "
             "check_stale_and_reload() was not called by the /search handler"
         )
+
+
+class TestFallback:
+    """A8: with the daemon stopped, search still works (via the local engine)."""
+
+    def test_search_survives_daemon_shutdown(self, daemon_search):
+        port = daemon_search["port"]
+        process = daemon_search["process"]
+        _add_note("daemon fallback note", "fallback alpha content")
+
+        # Construct the state explicitly — do NOT rely on a previous test's teardown.
+        _post_shutdown(port)
+        process.wait(timeout=10)
+        # Poll until the port refuses: a single probe could race a socket still
+        # draining during graceful shutdown. Refused == the daemon is really gone.
+        deadline = time.time() + 10
+        refused = False
+        while time.time() < deadline:
+            try:
+                _get(f"http://127.0.0.1:{port}/search/status", timeout=0.5)
+            except Exception:  # noqa: BLE001 - refusal is the expected signal
+                refused = True
+                break
+            time.sleep(0.2)
+        assert refused, "/search/status still answers after shutdown"
+
+        reset_search_engine()
+        engine = get_search_engine()
+        assert (
+            type(engine).__name__ == "HybridSearchEngine"
+        ), "daemon is down but the engine still went remote — anti-green guard"
+        results = engine.search("fallback", top_k=5)
+        assert isinstance(results, list)
+
+
+class TestKbMismatch:
+    """A9: a request for another KB gets 409 and falls back locally."""
+
+    def test_other_kb_falls_back_to_its_own_index(self, daemon_search):
+        from jfox import note as note_module
+        from jfox.config import use_kb
+        from jfox.global_config import DEFAULT_KB_PATH
+        from jfox.kb_manager import get_kb_manager
+        from jfox.models import NoteType
+
+        port = daemon_search["port"]
+        manager = get_kb_manager()
+        # kb_manager.create() 只接受管理根（ZK_KB_ROOT）下的路径，pytest 的 tmp_path
+        # 在根外会被拒；第二 KB 建在隔离根下，测试结束注销，注册表不留残留。
+        other_path = DEFAULT_KB_PATH / "other"
+        ok, message = manager.create(
+            name="other", path=other_path, description="second KB", set_as_default=False
+        )
+        assert ok, message
+
+        try:
+            # A note that exists ONLY in the other KB.
+            with use_kb("other"):
+                created = note_module.create_note(
+                    content="other kb unique body",
+                    title="other kb exclusive",
+                    note_type=NoteType.PERMANENT,
+                )
+                assert note_module.save_note(created)
+                other_note_id = created.id
+
+            served_before = _served(port)
+            reset_search_engine()
+
+            # use_kb() 重置全部单例后重新探测：daemon 活着 → 引擎是 Remote 的，
+            # 但 /search 会因 KB 不匹配返回 409，客户端就地回退到目标 KB 的本地索引。
+            with use_kb("other"):
+                engine = get_search_engine()
+                assert type(engine).__name__ == "RemoteSearchEngine"
+                results = engine.search("exclusive", top_k=10, mode=SearchMode.KEYWORD)
+                assert (
+                    _served(port) == served_before
+                ), "KB mismatch should have fallen back locally, but the daemon was hit"
+
+            assert other_note_id in [
+                r["id"] for r in results
+            ], "results did not come from the requested KB"
+        finally:
+            try:
+                manager.remove("other", delete_data=True)
+            except Exception:  # noqa: BLE001 - 清理失败不能掩盖测试本身的失败
+                pass
+
+
+class TestStatusEndpoint:
+    """A11: daemon status exposes the resident search engine."""
+
+    def test_daemon_status_json_contains_search_engine(self, daemon_search):
+        from typer.testing import CliRunner
+
+        from jfox.cli import app
+
+        runner = CliRunner()
+        result = runner.invoke(app, ["daemon", "status", "--json"])
+        assert result.exit_code == 0, result.output
+
+        payload = json.loads(result.output)
+        assert payload["running"] is True
+        search_engine = payload["search_engine"]
+        assert search_engine is not None
+        assert search_engine["ready"] is True
+        assert search_engine["kb"]
+        assert search_engine["bm25_docs"] >= 0
+        assert search_engine["chroma_count"] >= 0
