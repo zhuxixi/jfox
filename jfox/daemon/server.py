@@ -60,6 +60,21 @@ def _load_model():
         logger.error(f"Daemon: embedding 模型加载失败（降级运行，prompt API 可用）: {e}")
 
 
+def _maybe_init_search() -> None:
+    """Install the resident search engine (#609).
+
+    Failure is non-fatal: /search answers 503 and clients fall back locally.
+    """
+    from ..config import config
+    from ..search_engine import HybridSearchEngine
+    from . import search_holder
+
+    search_holder.init_daemon_search(
+        kb=config.base_dir.name,
+        engine_factory=HybridSearchEngine,
+    )
+
+
 def _maybe_init_fragment_store() -> None:
     """daemon 启动时按配置打开常驻 FragmentStore（热连接，单一写者）；禁用则跳过。"""
     from ..fragment import set_default_store
@@ -196,6 +211,7 @@ async def lifespan(app):
     # embedding 加载失败时 prompt API 和 CLI drain 仍可用（记录层不依赖模型）
     _maybe_init_fragment_store()
     _load_model()
+    _maybe_init_search()
     _maybe_start_auto_summary()
     _maybe_start_backup()
     try:
@@ -203,6 +219,9 @@ async def lifespan(app):
     finally:
         await _maybe_stop_backup()
         await _maybe_stop_auto_summary()
+        from . import search_holder
+
+        search_holder.clear_daemon_search()
         _maybe_close_fragment_store()
 
 
@@ -225,6 +244,18 @@ class HealthResponse(BaseModel):
 class EncodeRequest(BaseModel):
     texts: List[str]
     batch_size: int = 32
+
+
+class SearchRequest(BaseModel):
+    """POST /search body (#609)."""
+
+    query: str
+    top_k: int = 5
+    mode: str = "hybrid"
+    note_type: Optional[str] = None
+    tags: Optional[List[str]] = None
+    include_archived: bool = False
+    kb: str
 
 
 class EncodeResponse(BaseModel):
@@ -300,6 +331,113 @@ def encode_single(req: EncodeSingleRequest):
         embedding=embedding.tolist(),
         dimension=_backend.dimension,
     )
+
+
+def _is_chroma_handle_error(exc: BaseException) -> bool:
+    """Detect the known stale-handle failure modes (#318, #391 ledger)."""
+    text = str(exc)
+    return "Collection does not exist" in text or "Error finding id" in text
+
+
+@app.post("/search")
+def search(req: SearchRequest):
+    """Resident search endpoint (#609).
+
+    The engine is pinned to the KB it was built for at daemon start; requests
+    for another KB get 409 and the client falls back locally.
+    """
+    from ..search_engine import SearchMode
+    from . import search_holder
+
+    engine = search_holder.get_daemon_search()
+    if engine is None:
+        raise HTTPException(status_code=503, detail="search_unavailable")
+
+    daemon_kb = search_holder.get_daemon_search_kb()
+    if req.kb != daemon_kb:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "kb_mismatch",
+                "daemon_kb": daemon_kb,
+                "requested_kb": req.kb,
+            },
+        )
+
+    # C7: a resident engine never reloads on its own. HybridSearchEngine.search()
+    # does not call this — the only call site in the repo is __init__:57.
+    try:
+        engine.bm25_index.check_stale_and_reload()
+    except Exception as exc:  # noqa: BLE001 - stale-check must never break search
+        logger.warning("Daemon: BM25 stale check 失败（用内存快照兜底）: %s", exc)
+
+    try:
+        results = engine.search(
+            req.query,
+            top_k=req.top_k,
+            mode=SearchMode(req.mode),
+            note_type=req.note_type,
+            tags=req.tags,
+            include_archived=req.include_archived,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"invalid mode: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001
+        if _is_chroma_handle_error(exc):
+            raise HTTPException(status_code=500, detail="chroma_handle_stale") from exc
+        raise
+
+    search_holder.note_request_served()
+    return {
+        "results": results,
+        "embed_warning": engine.last_embed_warning,
+        "dimension_warning": getattr(engine, "last_dimension_warning", None),
+        "kb": daemon_kb,
+        "engine": "daemon",
+    }
+
+
+@app.get("/search/status")
+def search_status():
+    """Diagnostics for the resident search engine (#609).
+
+    Every field has a real source — no constants, no derivations.
+    """
+    from . import search_holder
+
+    engine = search_holder.get_daemon_search()
+    served = search_holder.get_requests_served()
+
+    if engine is None:
+        return {
+            "ready": False,
+            "kb": None,
+            "bm25_docs": 0,
+            "chroma_count": 0,
+            "model": None,
+            "dimension": None,
+            "requests_served": served,
+        }
+
+    try:
+        bm25_docs = len(getattr(engine.bm25_index, "doc_ids", []) or [])
+    except Exception:  # noqa: BLE001
+        bm25_docs = 0
+
+    try:
+        chroma_count = engine.vector_store.collection.count()
+    except Exception:  # noqa: BLE001
+        chroma_count = 0
+
+    return {
+        "ready": True,
+        "kb": search_holder.get_daemon_search_kb(),
+        "bm25_docs": bm25_docs,
+        "chroma_count": chroma_count,
+        "model": _backend.model_name if _backend is not None else None,
+        "dimension": _backend.dimension if _backend is not None else None,
+        "requests_served": served,
+    }
 
 
 @app.get("/auto_summary/status")
