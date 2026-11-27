@@ -120,3 +120,271 @@ class TestParseSearchResponse:
     def test_warning_wrong_type(self):
         with pytest.raises(SearchProtocolError):
             parse_search_response({"results": [], "embed_warning": 123})
+
+
+import urllib.error
+
+from jfox.search_remote import (
+    DEFAULT_SEARCH_TIMEOUT,
+    RemoteSearchEngine,
+    SearchTransportError,
+    _post_search,
+)
+
+
+class TestPostSearch:
+    """A4: transport exception classification."""
+
+    def test_success_returns_parsed_json(self, monkeypatch):
+        captured = {}
+
+        class _Resp:
+            def read(self):
+                return b'{"results": []}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            captured["timeout"] = timeout
+            captured["url"] = req.full_url
+            return _Resp()
+
+        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+        body = _post_search({"query": "q"}, timeout=3.5, url="http://127.0.0.1:9")
+
+        assert body == {"results": []}
+        assert captured["url"] == "http://127.0.0.1:9/search"
+        assert captured["timeout"] == 3.5
+
+    def test_http_error_becomes_transport_error(self, monkeypatch):
+        def fake_urlopen(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 409, "conflict", None, None)
+
+        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+        with pytest.raises(SearchTransportError):
+            _post_search({"query": "q"}, url="http://127.0.0.1:9")
+
+    def test_connection_error_becomes_transport_error(self, monkeypatch):
+        def fake_urlopen(req, timeout=None):
+            raise urllib.error.URLError("refused")
+
+        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+        with pytest.raises(SearchTransportError):
+            _post_search({"query": "q"}, url="http://127.0.0.1:9")
+
+    def test_invalid_json_becomes_transport_error(self, monkeypatch):
+        class _Resp:
+            def read(self):
+                return b"<html>nope</html>"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: _Resp())
+
+        with pytest.raises(SearchTransportError):
+            _post_search({"query": "q"}, url="http://127.0.0.1:9")
+
+
+class TestRemoteSearchEngine:
+    """A4 fallback + A6 warning round-trip + A12 env extraction."""
+
+    def _engine(self, **kwargs):
+        return RemoteSearchEngine(kb="default", **kwargs)
+
+    def test_remote_success_sets_warnings(self, monkeypatch):
+        def fake_post(payload, *, timeout=DEFAULT_SEARCH_TIMEOUT, url=None):
+            assert payload["kb"] == "default"
+            return {
+                "results": [{"id": "a", "score": 1.0}],
+                "embed_warning": "degraded",
+                "dimension_warning": "dim mismatch",
+            }
+
+        monkeypatch.setattr("jfox.search_remote._post_search", fake_post)
+
+        engine = self._engine()
+        results = engine.search("q")
+
+        assert results == [{"id": "a", "score": 1.0}]
+        assert engine.last_embed_warning == "degraded"
+        assert engine.last_dimension_warning == "dim mismatch"
+
+    def test_transport_failure_falls_back_to_local(self, monkeypatch):
+        def fake_post(payload, *, timeout=DEFAULT_SEARCH_TIMEOUT, url=None):
+            raise SearchTransportError("down")
+
+        class _FakeLocal:
+            last_embed_warning = "local embed hint"
+            last_dimension_warning = None
+
+            def search(self, *a, **kw):
+                return [{"id": "local", "score": 0.5}]
+
+        monkeypatch.setattr("jfox.search_remote._post_search", fake_post)
+        monkeypatch.setattr(
+            "jfox.search_remote.RemoteSearchEngine._build_local_engine",
+            staticmethod(lambda: _FakeLocal()),
+        )
+
+        engine = self._engine()
+        results = engine.search("q")
+
+        assert results == [{"id": "local", "score": 0.5}]
+        # Warnings come from the local engine, never stale remote values.
+        assert engine.last_embed_warning == "local embed hint"
+        assert engine.last_dimension_warning is None
+
+    def test_protocol_error_falls_back_to_local(self, monkeypatch):
+        monkeypatch.setattr(
+            "jfox.search_remote._post_search",
+            lambda payload, *, timeout=DEFAULT_SEARCH_TIMEOUT, url=None: {"results": "bad"},
+        )
+
+        class _FakeLocal:
+            last_embed_warning = None
+            last_dimension_warning = None
+
+            def search(self, *a, **kw):
+                return []
+
+        monkeypatch.setattr(
+            "jfox.search_remote.RemoteSearchEngine._build_local_engine",
+            staticmethod(lambda: _FakeLocal()),
+        )
+
+        engine = self._engine()
+        assert engine.search("q") == []
+
+    def test_local_engine_is_cached(self, monkeypatch):
+        calls = {"n": 0}
+
+        def fake_post(payload, *, timeout=DEFAULT_SEARCH_TIMEOUT, url=None):
+            raise SearchTransportError("down")
+
+        class _FakeLocal:
+            last_embed_warning = None
+            last_dimension_warning = None
+
+            def search(self, *a, **kw):
+                return []
+
+        def fake_build():
+            calls["n"] += 1
+            return _FakeLocal()
+
+        monkeypatch.setattr("jfox.search_remote._post_search", fake_post)
+        monkeypatch.setattr(
+            "jfox.search_remote.RemoteSearchEngine._build_local_engine",
+            staticmethod(fake_build),
+        )
+
+        engine = self._engine()
+        engine.search("q")
+        engine.search("q")
+
+        assert calls["n"] == 1, "fallback engine must be constructed once and cached"
+
+
+class TestEnvExtraction:
+    """A12: all four JFOX_SEARCH_* / JFOX_DAEMON_PROCESS knobs."""
+
+    def test_timeout_env_forwarded_to_transport(self, monkeypatch):
+        captured = {}
+
+        def fake_post(payload, *, timeout=DEFAULT_SEARCH_TIMEOUT, url=None):
+            captured["timeout"] = timeout
+            return {"results": [], "embed_warning": None, "dimension_warning": None}
+
+        monkeypatch.setenv("JFOX_SEARCH_TIMEOUT", "1.5")
+        monkeypatch.setattr("jfox.search_remote._post_search", fake_post)
+
+        RemoteSearchEngine(kb="default").search("q")
+        assert captured["timeout"] == 1.5
+
+    def test_invalid_timeout_env_falls_back_to_default(self, monkeypatch, caplog):
+        captured = {}
+
+        def fake_post(payload, *, timeout=DEFAULT_SEARCH_TIMEOUT, url=None):
+            captured["timeout"] = timeout
+            return {"results": [], "embed_warning": None, "dimension_warning": None}
+
+        monkeypatch.setenv("JFOX_SEARCH_TIMEOUT", "not-a-number")
+        monkeypatch.setattr("jfox.search_remote._post_search", fake_post)
+
+        RemoteSearchEngine(kb="default").search("q")
+        assert captured["timeout"] == DEFAULT_SEARCH_TIMEOUT
+
+    def test_debug_env_escalates_fallback_log(self, monkeypatch, caplog):
+        import logging
+
+        monkeypatch.setattr(
+            "jfox.search_remote._post_search",
+            lambda payload, *, timeout=DEFAULT_SEARCH_TIMEOUT, url=None: (_ for _ in ()).throw(
+                SearchTransportError("down")
+            ),
+        )
+
+        class _FakeLocal:
+            last_embed_warning = None
+            last_dimension_warning = None
+
+            def search(self, *a, **kw):
+                return []
+
+        monkeypatch.setattr(
+            "jfox.search_remote.RemoteSearchEngine._build_local_engine",
+            staticmethod(lambda: _FakeLocal()),
+        )
+
+        monkeypatch.delenv("JFOX_SEARCH_DEBUG", raising=False)
+        with caplog.at_level(logging.DEBUG, logger="jfox.search_remote"):
+            RemoteSearchEngine(kb="default").search("q")
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+        caplog.clear()
+        monkeypatch.setenv("JFOX_SEARCH_DEBUG", "1")
+        with caplog.at_level(logging.DEBUG, logger="jfox.search_remote"):
+            RemoteSearchEngine(kb="default").search("q")
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+class TestKbResolution:
+    """§4.4: kb is config.base_dir.name at call time."""
+
+    def test_kb_defaults_to_config_base_dir_name(self, monkeypatch):
+        captured = {}
+
+        def fake_post(payload, *, timeout=DEFAULT_SEARCH_TIMEOUT, url=None):
+            captured["kb"] = payload["kb"]
+            return {"results": [], "embed_warning": None, "dimension_warning": None}
+
+        monkeypatch.setattr("jfox.search_remote._post_search", fake_post)
+
+        RemoteSearchEngine().search("q")
+
+        from jfox.config import config
+
+        assert captured["kb"] == config.base_dir.name
+
+    def test_explicit_kb_overrides(self, monkeypatch):
+        captured = {}
+
+        def fake_post(payload, *, timeout=DEFAULT_SEARCH_TIMEOUT, url=None):
+            captured["kb"] = payload["kb"]
+            return {"results": [], "embed_warning": None, "dimension_warning": None}
+
+        monkeypatch.setattr("jfox.search_remote._post_search", fake_post)
+
+        RemoteSearchEngine(kb="other").search("q")
+        assert captured["kb"] == "other"
