@@ -77,12 +77,21 @@ def _get_daemon_url(data: Optional[dict] = None) -> str:
     return f"http://{host}:{port}"
 
 
-def _http_health_check(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> Optional[dict]:
-    """HTTP 健康检查，返回健康信息或 None"""
+def _http_health_check(
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    timeout: float = 2.0,
+) -> Optional[dict]:
+    """HTTP 健康检查，返回健康信息或 None
+
+    timeout 默认 2.0s 保持既有调用方（is_daemon_running 等）行为不变；
+    检索热路径传 0.2s——健康检查是纯本地往返，超过 200ms 说明 daemon 已异常，
+    不如直接回退本地（#609）。
+    """
     try:
         import urllib.request
 
-        resp = urllib.request.urlopen(f"http://{host}:{port}/health", timeout=2)
+        resp = urllib.request.urlopen(f"http://{host}:{port}/health", timeout=timeout)
         return json.loads(resp.read().decode("utf-8"))
     except (OSError, ValueError):
         return None
