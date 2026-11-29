@@ -11,7 +11,7 @@ from jfox.search_remote import (
 )
 
 
-class TestShouldUseDaemonSearch:
+class TestDaemonDecision:
     """A1: pure fallback decision, 2**3 truth table."""
 
     @pytest.mark.parametrize(
@@ -38,7 +38,7 @@ class TestShouldUseDaemonSearch:
         )
 
 
-class TestBuildSearchPayload:
+class TestBuildRequestPayload:
     """A2: request shape."""
 
     def test_full_payload(self):
@@ -76,7 +76,7 @@ class TestBuildSearchPayload:
         assert payload["mode"] == "hybrid"
 
 
-class TestParseSearchResponse:
+class TestParseResponse:
     """A3: response parsing and protocol errors."""
 
     def test_happy_path(self):
@@ -132,7 +132,7 @@ from jfox.search_remote import (
 )
 
 
-class TestPostSearch:
+class TestHttpPost:
     """A4: transport exception classification."""
 
     def test_success_returns_parsed_json(self, monkeypatch):
@@ -229,7 +229,7 @@ class TestPostSearch:
         assert called["n"] == 0
 
 
-class TestRemoteSearchEngine:
+class TestRemoteEngine:
     """A4 fallback + A6 warning round-trip + A12 env extraction."""
 
     def _engine(self, **kwargs):

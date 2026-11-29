@@ -30,7 +30,7 @@
 **Files:**
 
 - Create: `jfox/search_remote.py`
-- Test: `tests/unit/test_search_remote.py`
+- Test: `tests/unit/test_remote_engine_client.py`
 
 **Interfaces:**
 
@@ -44,7 +44,7 @@
 
 - [ ] **Step 1: Write the failing tests**
 
-Create `tests/unit/test_search_remote.py`:
+Create `tests/unit/test_remote_engine_client.py`:
 
 ```python
 """Unit tests for the pure layer of the remote search client (#609 A1/A2/A3)."""
@@ -60,7 +60,7 @@ from jfox.search_remote import (
 )
 
 
-class TestShouldUseDaemonSearch:
+class TestDaemonDecision:
     """A1: pure fallback decision, 2**3 truth table."""
 
     @pytest.mark.parametrize(
@@ -87,7 +87,7 @@ class TestShouldUseDaemonSearch:
         )
 
 
-class TestBuildSearchPayload:
+class TestBuildRequestPayload:
     """A2: request shape."""
 
     def test_full_payload(self):
@@ -125,7 +125,7 @@ class TestBuildSearchPayload:
         assert payload["mode"] == "hybrid"
 
 
-class TestParseSearchResponse:
+class TestParseResponse:
     """A3: response parsing and protocol errors."""
 
     def test_happy_path(self):
@@ -173,7 +173,7 @@ class TestParseSearchResponse:
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `uv run pytest tests/unit/test_search_remote.py -v`
+Run: `uv run pytest tests/unit/test_remote_engine_client.py -v`
 Expected: FAIL with `ModuleNotFoundError: No module named 'jfox.search_remote'`
 
 - [ ] **Step 3: Write the pure layer**
@@ -280,13 +280,13 @@ def parse_search_response(
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `uv run pytest tests/unit/test_search_remote.py -v`
+Run: `uv run pytest tests/unit/test_remote_engine_client.py -v`
 Expected: PASS (8 + 2 + 9 = 19 test cases)
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add jfox/search_remote.py tests/unit/test_search_remote.py
+git add jfox/search_remote.py tests/unit/test_remote_engine_client.py
 git commit -m "feat(search): add pure fallback decision and /search protocol codec (#609)
 
 Refs #609 A1 A2 A3"
@@ -448,7 +448,7 @@ passes 0.2s. Refs #609 A15"
 **Files:**
 
 - Modify: `jfox/search_remote.py` (append)
-- Test: `tests/unit/test_search_remote.py` (append)
+- Test: `tests/unit/test_remote_engine_client.py` (append)
 
 **Interfaces:**
 
@@ -460,7 +460,7 @@ passes 0.2s. Refs #609 A15"
 
 - [ ] **Step 1: Write the failing tests**
 
-Append to `tests/unit/test_search_remote.py`:
+Append to `tests/unit/test_remote_engine_client.py`:
 
 ```python
 import json
@@ -475,7 +475,7 @@ from jfox.search_remote import (
 )
 
 
-class TestPostSearch:
+class TestHttpPost:
     """A4: transport exception classification."""
 
     def test_success_returns_parsed_json(self, monkeypatch):
@@ -539,7 +539,7 @@ class TestPostSearch:
             _post_search({"query": "q"}, url="http://127.0.0.1:9")
 
 
-class TestRemoteSearchEngine:
+class TestRemoteEngine:
     """A4 fallback + A6 warning round-trip + A12 env extraction."""
 
     def _engine(self, **kwargs):
@@ -735,7 +735,7 @@ class TestKbResolution:
 
 - [ ] **Step 2: Run to verify they fail**
 
-Run: `uv run pytest tests/unit/test_search_remote.py -v`
+Run: `uv run pytest tests/unit/test_remote_engine_client.py -v`
 Expected: FAIL — `ImportError: cannot import name 'RemoteSearchEngine'`
 
 - [ ] **Step 3: Append the transport and engine class**
@@ -892,13 +892,13 @@ Note: `build_search_payload` takes keyword-only args including `query`, `top_k`,
 
 - [ ] **Step 4: Run the tests**
 
-Run: `uv run pytest tests/unit/test_search_remote.py -v`
+Run: `uv run pytest tests/unit/test_remote_engine_client.py -v`
 Expected: PASS
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add jfox/search_remote.py tests/unit/test_search_remote.py
+git add jfox/search_remote.py tests/unit/test_remote_engine_client.py
 git commit -m "feat(search): add RemoteSearchEngine with fail-open local fallback (#609)
 
 Refs #609 A4 A6 A12"
@@ -912,7 +912,7 @@ Refs #609 A4 A6 A12"
 **Files:**
 
 - Create: `jfox/daemon/search_holder.py`
-- Test: `tests/unit/test_search_holder.py`
+- Test: `tests/unit/test_daemon_engine_holder.py`
 
 **Interfaces:**
 
@@ -928,7 +928,7 @@ Refs #609 A4 A6 A12"
 
 - [ ] **Step 1: Write the failing tests**
 
-Create `tests/unit/test_search_holder.py`:
+Create `tests/unit/test_daemon_engine_holder.py`:
 
 ```python
 """A5: daemon-side engine holder lifecycle (#609)."""
@@ -990,7 +990,7 @@ class TestRequestCounter:
 
 - [ ] **Step 2: Run to verify failure**
 
-Run: `uv run pytest tests/unit/test_search_holder.py -v`
+Run: `uv run pytest tests/unit/test_daemon_engine_holder.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'jfox.daemon.search_holder'`
 
 - [ ] **Step 3: Implement**
@@ -1075,13 +1075,13 @@ def reset_for_tests() -> None:
 
 - [ ] **Step 4: Run the tests**
 
-Run: `uv run pytest tests/unit/test_search_holder.py -v`
+Run: `uv run pytest tests/unit/test_daemon_engine_holder.py -v`
 Expected: PASS (6 tests)
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add jfox/daemon/search_holder.py tests/unit/test_search_holder.py
+git add jfox/daemon/search_holder.py tests/unit/test_daemon_engine_holder.py
 git commit -m "feat(daemon): add resident search engine holder (#609)
 
 Refs #609 A5"
@@ -1553,7 +1553,7 @@ Refs #609 A10"
 
 - Modify: `jfox/cli.py:1172`, `jfox/cli.py` daemon command
 - Modify: `jfox/daemon/process.py:427-446` (`get_daemon_status`)
-- Test: `tests/unit/test_search_impl_dimension_warning.py`
+- Test: `tests/unit/test_cli_dimension_warning_source.py`
 
 **Interfaces:**
 
@@ -1564,7 +1564,7 @@ Refs #609 A10"
 
 - [ ] **Step 1: Write the failing tests**
 
-Create `tests/unit/test_search_impl_dimension_warning.py`:
+Create `tests/unit/test_cli_dimension_warning_source.py`:
 
 ```python
 """A6: _search_impl must read the warning off the engine, not off get_vector_store()."""
@@ -1574,7 +1574,7 @@ import inspect
 from jfox import cli
 
 
-def test_search_impl_does_not_touch_vector_store_dimension_warning():
+def test_impl_reads_dimension_warning_off_engine():
     source = inspect.getsource(cli._search_impl)
     assert "get_vector_store().last_dimension_warning" not in source, (
         "_search_impl must read engine.last_dimension_warning; touching get_vector_store() "
@@ -1583,7 +1583,7 @@ def test_search_impl_does_not_touch_vector_store_dimension_warning():
     assert "engine.last_dimension_warning" in source
 ```
 
-Create `tests/unit/test_daemon_status_search_engine.py`:
+Create `tests/unit/test_daemon_status_payload.py`:
 
 ```python
 """A11 data source: get_daemon_status() must surface /search/status."""
@@ -1593,7 +1593,7 @@ import json
 from jfox.daemon import process
 
 
-def test_status_includes_search_engine(monkeypatch, tmp_path):
+def test_status_includes_engine_block(monkeypatch, tmp_path):
     monkeypatch.setattr(
         process, "_read_pid_file", lambda: {"pid": 1, "host": "127.0.0.1", "port": 18700}
     )
@@ -1623,7 +1623,7 @@ def test_status_includes_search_engine(monkeypatch, tmp_path):
     assert status["search_engine"]["bm25_docs"] == 3
 
 
-def test_status_survives_missing_search_endpoint(monkeypatch):
+def test_status_survives_missing_engine_endpoint(monkeypatch):
     """An old daemon without /search must not break `jfox daemon status`."""
     monkeypatch.setattr(
         process, "_read_pid_file", lambda: {"pid": 1, "host": "127.0.0.1", "port": 18700}
@@ -1644,7 +1644,7 @@ def test_status_survives_missing_search_endpoint(monkeypatch):
 
 - [ ] **Step 2: Run to verify failure**
 
-Run: `uv run pytest tests/unit/test_search_impl_dimension_warning.py tests/unit/test_daemon_status_search_engine.py -v`
+Run: `uv run pytest tests/unit/test_cli_dimension_warning_source.py tests/unit/test_daemon_status_payload.py -v`
 Expected: both FAIL
 
 - [ ] **Step 3: Fix `_search_impl`**
@@ -1757,7 +1757,7 @@ right at the top of the `if fmt == "json":` block.
 
 - [ ] **Step 6: Run the tests**
 
-Run: `uv run pytest tests/unit/test_search_impl_dimension_warning.py tests/unit/test_daemon_status_search_engine.py -v`
+Run: `uv run pytest tests/unit/test_cli_dimension_warning_source.py tests/unit/test_daemon_status_payload.py -v`
 Expected: PASS
 
 Run: `uv run pytest tests/unit/test_daemon_cli.py -v`
@@ -1766,7 +1766,7 @@ Expected: PASS
 - [ ] **Step 7: Commit**
 
 ```bash
-git add jfox/cli.py jfox/daemon/process.py tests/unit/test_search_impl_dimension_warning.py tests/unit/test_daemon_status_search_engine.py
+git add jfox/cli.py jfox/daemon/process.py tests/unit/test_cli_dimension_warning_source.py tests/unit/test_daemon_status_payload.py
 git commit -m "feat(cli): read dimension warning from engine; add daemon status --format (#609)
 
 Refs #609 A6 A11"
@@ -2231,7 +2231,7 @@ Run:
 
 ```bash
 JFOX_SEARCH_LOCAL=1 uv run pytest tests/unit/test_grounding_uses_shared_engine.py \
-  tests/unit/test_search_impl_dimension_warning.py -v
+  tests/unit/test_cli_dimension_warning_source.py -v
 ```
 
 Expected: PASS
@@ -2260,17 +2260,17 @@ git commit -m "chore: apply black/ruff formatting (#609)"
 
 | Spec ID | Task | Verification |
 |---|---|---|
-| A1 | 1 | `tests/unit/test_search_remote.py -k should_use` (8-case truth table) |
+| A1 | 1 | `tests/unit/test_remote_engine_client.py -k truth_table` (8-case truth table) |
 | A2 | 1 | `-k payload` |
 | A3 | 1 | `-k parse` |
 | A4 | 3 | `-k transport` + fallback tests |
-| A5 | 4 | `tests/unit/test_search_holder.py` |
-| A6 | 3, 8 | `-k warning` + `test_search_impl_dimension_warning.py` |
+| A5 | 4 | `tests/unit/test_daemon_engine_holder.py` |
+| A6 | 3, 8 | `-k warning` + `test_cli_dimension_warning_source.py` |
 | A7 | 9 | `test_search_daemon.py -k consistency` |
 | A8 | 10 | `-k fallback` |
 | A9 | 10 | `-k kb_mismatch` |
 | A10 | 7 | `test_grounding_uses_shared_engine.py` |
-| A11 | 8, 10 | `test_daemon_status_search_engine.py` + `-k status_endpoint` |
+| A11 | 8, 10 | `test_daemon_status_payload.py` + `-k status_endpoint` |
 | A12 | 3 | `-k env` |
 | A13 | 9 | `-k warning_parity` |
 | A14 | 9 | `-k freshness` |

@@ -63,7 +63,7 @@ else:
 | `redirect` | `success, old_id, keep_id, files_changed, frontmatter_links_updated, body_links_updated, backlinks_updated, conflicts[], unreadable_files[], errors[], verification_passed[, dry_run]` | 平铺计数 + 列表 | `{success, error, errors[], conflicts[], unreadable_files[], verification_passed}`（`error` 为首条错误 / 冲突或不可读文件计数摘要 / 验证未通过提示） |
 | `config` | 无 JSON 输出（console） | — | — |
 | `perf` | 无 JSON 输出（console） | — | — |
-| `daemon` | 无 JSON 输出（console） | — | — |
+| `daemon <action>` | `status`（`--json` / `--format json`，#609）：`success, running, daemon{pid,host,port,model,dimension,device,started_at,search_engine}, search_engine{ready,kb,bm25_docs,chroma_count,model,dimension,requests_served}`（`search_engine` 顶层与 `daemon` 内同值；daemon 未运行时 `running:false`、`daemon` 为 `null`、`search_engine` 为 `null`；旧版 daemon 无 `/search/status` 路由时 `search_engine` 亦为 `null`）；`start`/`stop`/`restart`：无 JSON 输出（console） | 嵌套两层 | 意外异常为 console 文本 + 退出码 1（无 JSON error 分支） |
 | `model download` | `model, success, cache_dir, instructions` | 平铺 | `{success:false, error}`（意外异常也保证 JSON） |
 
 ## 子应用命令 schema

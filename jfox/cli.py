@@ -3964,6 +3964,7 @@ def daemon(
                 from .formatters import OutputFormatter
 
                 payload = {
+                    "success": True,
                     "running": info is not None,
                     "daemon": info,
                     "search_engine": (info or {}).get("search_engine"),

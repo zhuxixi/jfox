@@ -39,7 +39,7 @@ def test_is_chroma_handle_error_ignores_unrelated():
     assert not _is_chroma_handle_error(RuntimeError("timeout"))
 
 
-def test_vector_store_search_reraises_when_collection_gone(tmp_path, monkeypatch):
+def test_store_raises_when_collection_gone(tmp_path, monkeypatch):
     """A gone collection must raise VectorStoreUnavailableError, never return []."""
     import numpy as np
 

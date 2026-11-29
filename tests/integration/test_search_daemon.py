@@ -448,6 +448,7 @@ class TestStatusEndpoint:
         assert result.exit_code == 0, result.output
 
         payload = json.loads(result.output)
+        assert payload["success"] is True
         assert payload["running"] is True
         search_engine = payload["search_engine"]
         assert search_engine is not None

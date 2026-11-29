@@ -5,7 +5,7 @@ import inspect
 from jfox import cli
 
 
-def test_search_impl_does_not_touch_vector_store_dimension_warning():
+def test_impl_reads_dimension_warning_off_engine():
     source = inspect.getsource(cli._search_impl)
     assert "get_vector_store().last_dimension_warning" not in source, (
         "_search_impl must read engine.last_dimension_warning; touching get_vector_store() "
