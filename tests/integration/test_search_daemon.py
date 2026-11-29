@@ -263,6 +263,69 @@ class TestWarningParity:
 
         assert remote_warning == local_engine.last_embed_warning
 
+    def test_query_effective_mode_matches(self, daemon_search, monkeypatch):
+        """A13 for `query`: effective_mode must be identical on both legs."""
+        import json
+
+        from typer.testing import CliRunner
+
+        from jfox.cli import app
+
+        port = daemon_search["port"]
+        _add_note("daemon query parity", "query parity body")
+        runner = CliRunner()
+
+        before = _served(port)
+        reset_search_engine()
+        remote = runner.invoke(app, ["query", "daemon query parity", "--json"])
+        assert remote.exit_code == 0, remote.output
+        assert _served(port) > before, "remote query never reached the daemon"
+        remote_payload = json.loads(remote.stdout)
+
+        reset_search_engine()
+        monkeypatch.setenv("JFOX_SEARCH_LOCAL", "1")
+        served_local = _served(port)
+        local = runner.invoke(app, ["query", "daemon query parity", "--json"])
+        assert local.exit_code == 0, local.output
+        assert _served(port) == served_local, "local query went remote"
+        local_payload = json.loads(local.stdout)
+
+        assert remote_payload.get("effective_mode") == local_payload.get("effective_mode")
+        assert remote_payload.get("warnings") == local_payload.get("warnings")
+
+    def test_suggest_links_warnings_match(self, daemon_search, monkeypatch):
+        """A13 for `suggest-links`: warnings must be identical on both legs.
+
+        Its JSON has `suggestions` and optionally `warnings` — no `effective_mode`
+        (keyword matching never disappears), so compare `warnings` only.
+        """
+        import json
+
+        from typer.testing import CliRunner
+
+        from jfox.cli import app
+
+        port = daemon_search["port"]
+        _add_note("daemon suggest parity", "suggest parity body")
+        runner = CliRunner()
+
+        before = _served(port)
+        reset_search_engine()
+        remote = runner.invoke(app, ["suggest-links", "daemon suggest parity", "--json"])
+        assert remote.exit_code == 0, remote.output
+        assert _served(port) > before, "remote suggest-links never reached the daemon"
+        remote_payload = json.loads(remote.stdout)
+
+        reset_search_engine()
+        monkeypatch.setenv("JFOX_SEARCH_LOCAL", "1")
+        served_local = _served(port)
+        local = runner.invoke(app, ["suggest-links", "daemon suggest parity", "--json"])
+        assert local.exit_code == 0, local.output
+        assert _served(port) == served_local, "local suggest-links went remote"
+        local_payload = json.loads(local.stdout)
+
+        assert remote_payload.get("warnings") == local_payload.get("warnings")
+
 
 class TestFreshness:
     """A14: a note written while the daemon runs must be findable without restart."""

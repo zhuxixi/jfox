@@ -351,6 +351,7 @@ def search(req: SearchRequest):
     The engine is pinned to the KB it was built for at daemon start; requests
     for another KB get 409 and the client falls back locally.
     """
+    from ..config import config
     from ..search_engine import SearchMode
     from . import search_holder
 
@@ -359,13 +360,18 @@ def search(req: SearchRequest):
         raise HTTPException(status_code=503, detail="search_unavailable")
 
     daemon_kb = search_holder.get_daemon_search_kb()
-    if req.kb != daemon_kb:
+    # use_kb() may flip the global config in-process (auto_summary/runner.py:647);
+    # during that window the resident engine would resolve notes against the wrong KB
+    # and answer 200 with [] — the exact failure C4 forbids. Compare the LIVE kb too.
+    live_kb = config.base_dir.name
+    if req.kb != daemon_kb or live_kb != daemon_kb:
         raise HTTPException(
             status_code=409,
             detail={
                 "code": "kb_mismatch",
                 "daemon_kb": daemon_kb,
                 "requested_kb": req.kb,
+                "live_kb": live_kb,
             },
         )
 

@@ -195,6 +195,39 @@ class TestPostSearch:
         with pytest.raises(SearchTransportError):
             _post_search({"query": "q"}, url="http://127.0.0.1:9")
 
+    def test_incomplete_read_becomes_transport_error(self, monkeypatch):
+        """Daemon dying mid-body raises http.client.IncompleteRead (an HTTPException,
+        not an OSError). It must become SearchTransportError so the client falls back."""
+        import http.client
+
+        class _Resp:
+            def read(self):
+                raise http.client.IncompleteRead(b"partial")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: _Resp())
+
+        with pytest.raises(SearchTransportError):
+            _post_search({"query": "q"}, url="http://127.0.0.1:9")
+
+    def test_non_serializable_payload_becomes_transport_error(self, monkeypatch):
+        called = {"n": 0}
+
+        def fake_urlopen(req, timeout=None):
+            called["n"] += 1
+            raise AssertionError("must not reach the network")
+
+        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+        with pytest.raises(SearchTransportError):
+            _post_search({"query": object()}, url="http://127.0.0.1:9")
+        assert called["n"] == 0
+
 
 class TestRemoteSearchEngine:
     """A4 fallback + A6 warning round-trip + A12 env extraction."""
@@ -320,6 +353,19 @@ class TestEnvExtraction:
             return {"results": [], "embed_warning": None, "dimension_warning": None}
 
         monkeypatch.setenv("JFOX_SEARCH_TIMEOUT", "not-a-number")
+        monkeypatch.setattr("jfox.search_remote._post_search", fake_post)
+
+        RemoteSearchEngine(kb="default").search("q")
+        assert captured["timeout"] == DEFAULT_SEARCH_TIMEOUT
+
+    def test_infinite_timeout_env_falls_back_to_default(self, monkeypatch):
+        captured = {}
+
+        def fake_post(payload, *, timeout=DEFAULT_SEARCH_TIMEOUT, url=None):
+            captured["timeout"] = timeout
+            return {"results": [], "embed_warning": None, "dimension_warning": None}
+
+        monkeypatch.setenv("JFOX_SEARCH_TIMEOUT", "inf")
         monkeypatch.setattr("jfox.search_remote._post_search", fake_post)
 
         RemoteSearchEngine(kb="default").search("q")

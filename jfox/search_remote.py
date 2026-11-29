@@ -7,6 +7,7 @@ Issue #609. The daemon holds a live HybridSearchEngine so the CLI stops paying
 from __future__ import annotations
 
 import logging
+import math
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -106,6 +107,7 @@ def _post_search(
     transport boundary; the timeout value itself is resolved by the caller
     (A12 asserts on the value that reaches urlopen, so patch urlopen, not this).
     """
+    import http.client
     import json
     import urllib.error
     import urllib.request
@@ -116,7 +118,11 @@ def _post_search(
         url = _get_daemon_url()
 
     endpoint = url.rstrip("/") + "/search"
-    data = json.dumps(payload).encode("utf-8")
+    try:
+        data = json.dumps(payload).encode("utf-8")
+    except TypeError as exc:
+        # 不可序列化的 payload 属传输侧故障：按 fail-open 契约回退本地，而不是崩溃
+        raise SearchTransportError(f"payload is not JSON serializable: {exc}") from exc
     request = urllib.request.Request(
         endpoint,
         data=data,
@@ -129,7 +135,9 @@ def _post_search(
             raw = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         raise SearchTransportError(f"HTTP {exc.code} from {endpoint}") from exc
-    except (urllib.error.URLError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        # IncompleteRead（daemon 在响应体中途死亡）是 HTTPException 而非 OSError；
+        # 不接住它会逃出 search() 的回退 catch，违反 fail-open。
         raise SearchTransportError(f"cannot reach {endpoint}: {exc}") from exc
 
     try:
@@ -180,7 +188,8 @@ class RemoteSearchEngine:
                     "%s=%r 不是数字，使用默认 %.1fs", ENV_TIMEOUT, raw, DEFAULT_SEARCH_TIMEOUT
                 )
             else:
-                if value > 0:
+                # 非有限值（inf/NaN）等于让 urlopen 无超时，拒绝并回落默认值
+                if value > 0 and math.isfinite(value):
                     return value
         return DEFAULT_SEARCH_TIMEOUT
 
