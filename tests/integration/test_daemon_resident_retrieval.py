@@ -239,7 +239,7 @@ class TestConsistency:
 class TestWarningParity:
     """A13: degradation warnings must be identical on both paths."""
 
-    def test_search_warnings_match(self, daemon_search, monkeypatch):
+    def test_engine_warnings_match(self, daemon_search, monkeypatch):
         port = daemon_search["port"]
         _add_note("daemon warning parity", "warning parity content")
 
@@ -263,7 +263,7 @@ class TestWarningParity:
 
         assert remote_warning == local_engine.last_embed_warning
 
-    def test_query_effective_mode_matches(self, daemon_search, monkeypatch):
+    def test_traverse_effective_mode_matches(self, daemon_search, monkeypatch):
         """A13 for `query`: effective_mode must be identical on both legs."""
         import json
 
@@ -293,7 +293,7 @@ class TestWarningParity:
         assert remote_payload.get("effective_mode") == local_payload.get("effective_mode")
         assert remote_payload.get("warnings") == local_payload.get("warnings")
 
-    def test_suggest_links_warnings_match(self, daemon_search, monkeypatch):
+    def test_linkhints_warnings_match(self, daemon_search, monkeypatch):
         """A13 for `suggest-links`: warnings must be identical on both legs.
 
         Its JSON has `suggestions` and optionally `warnings` — no `effective_mode`
@@ -351,7 +351,7 @@ class TestFreshness:
 class TestFallback:
     """A8: with the daemon stopped, search still works (via the local engine)."""
 
-    def test_search_survives_daemon_shutdown(self, daemon_search):
+    def test_retrieval_survives_daemon_shutdown(self, daemon_search):
         port = daemon_search["port"]
         process = daemon_search["process"]
         _add_note("daemon fallback note", "fallback alpha content")
@@ -438,7 +438,7 @@ class TestKbMismatch:
 class TestStatusEndpoint:
     """A11: daemon status exposes the resident search engine."""
 
-    def test_daemon_status_json_contains_search_engine(self, daemon_search):
+    def test_daemon_status_json_contains_resident_engine(self, daemon_search):
         from typer.testing import CliRunner
 
         from jfox.cli import app

@@ -18,7 +18,7 @@
 - **Every fallback is silent** (debug log by default; warning only when `JFOX_SEARCH_DEBUG` is set). A daemon problem must never break `jfox search`.
 - **The daemon engine must NOT use the `get_search_engine()` global slot** — `auto_summary/runner.py:647` calls `use_kb()` inside the daemon process, which runs `_reset_singletons()` and would destroy it.
 - **`check_stale_and_reload()` must be called explicitly by the `/search` handler** — `HybridSearchEngine.search()` does NOT call it (verified: the only call site in the whole repo is `search_engine.py:57`, inside `__init__`).
-- **Never use the `cli` / `cli_fast` fixtures** in `tests/integration/test_search_daemon.py` — they spawn subprocesses that auto-append `--kb` and cannot see `monkeypatch`ed `PID_FILE`.
+- **Never use the `cli` / `cli_fast` fixtures** in `tests/integration/test_daemon_resident_retrieval.py` — they spawn subprocesses that auto-append `--kb` and cannot see `monkeypatch`ed `PID_FILE`.
 - **Do not touch the #519 semantic refusal gate** (`cli.py:1070-1076`). It must stay in place and stay *before* `get_search_engine()`; do not add status-field parsing to it. Sending a degraded daemon 200 is the existing semantics and stays that way.
 - Run `uv run pytest` for all test commands. Formatting: `uv run black jfox/ tests/`, lint: `uv run ruff check jfox/ tests/`.
 
@@ -1779,7 +1779,7 @@ Refs #609 A6 A11"
 **Spec IDs:** A7, A13, A14
 **Files:**
 
-- Create: `tests/integration/test_search_daemon.py`
+- Create: `tests/integration/test_daemon_resident_retrieval.py`
 
 **Interfaces:**
 
@@ -1788,7 +1788,7 @@ Refs #609 A6 A11"
 
 - [ ] **Step 1: Write the harness and the three tests**
 
-Create `tests/integration/test_search_daemon.py`:
+Create `tests/integration/test_daemon_resident_retrieval.py`:
 
 ```python
 """Daemon-resident search integration tests (#609).
@@ -1968,7 +1968,7 @@ class TestConsistency:
 class TestWarningParity:
     """A13: degradation warnings must be identical on both paths."""
 
-    def test_search_warnings_match(self, daemon_search, monkeypatch):
+    def test_engine_warnings_match(self, daemon_search, monkeypatch):
         port = daemon_search["port"]
         _add_note("daemon warning parity", "warning parity content")
 
@@ -2013,7 +2013,7 @@ class TestFreshness:
 
 - [ ] **Step 2: Run the tests**
 
-Run: `uv run pytest tests/integration/test_search_daemon.py -v -k "consistency or warning_parity or freshness"`
+Run: `uv run pytest tests/integration/test_daemon_resident_retrieval.py -v -k "consistency or warning_parity or freshness"`
 Expected: PASS
 
 If `test_new_note_visible_in_resident_engine` fails with "resident BM25 missed a note", the `/search` handler is missing the `check_stale_and_reload()` call — that is exactly what this test is for (C7).
@@ -2021,7 +2021,7 @@ If `test_new_note_visible_in_resident_engine` fails with "resident BM25 missed a
 - [ ] **Step 3: Commit**
 
 ```bash
-git add tests/integration/test_search_daemon.py
+git add tests/integration/test_daemon_resident_retrieval.py
 git commit -m "test(search): add daemon harness with A7/A13/A14 coverage (#609)
 
 The fixture spawns python -m jfox.daemon.server directly (bypassing the
@@ -2038,7 +2038,7 @@ Refs #609 A7 A13 A14"
 **Spec IDs:** A8, A9, A11
 **Files:**
 
-- Modify: `tests/integration/test_search_daemon.py` (append)
+- Modify: `tests/integration/test_daemon_resident_retrieval.py` (append)
 
 **Interfaces:**
 
@@ -2047,13 +2047,13 @@ Refs #609 A7 A13 A14"
 
 - [ ] **Step 1: Append the three tests**
 
-Append to `tests/integration/test_search_daemon.py`:
+Append to `tests/integration/test_daemon_resident_retrieval.py`:
 
 ```python
 class TestFallback:
     """A8: with the daemon stopped, search still works (via the local engine)."""
 
-    def test_search_survives_daemon_shutdown(self, daemon_search):
+    def test_retrieval_survives_daemon_shutdown(self, daemon_search):
         port = daemon_search["port"]
         process = daemon_search["process"]
         _add_note("daemon fallback note", "fallback alpha content")
@@ -2119,7 +2119,7 @@ class TestKbMismatch:
 class TestStatusEndpoint:
     """A11: daemon status exposes the resident search engine."""
 
-    def test_daemon_status_json_contains_search_engine(self, daemon_search):
+    def test_daemon_status_json_contains_resident_engine(self, daemon_search):
         from typer.testing import CliRunner
 
         from jfox.cli import app
@@ -2140,18 +2140,18 @@ class TestStatusEndpoint:
 
 - [ ] **Step 2: Run the tests**
 
-Run: `uv run pytest tests/integration/test_search_daemon.py -v -k "fallback or kb_mismatch or status_endpoint"`
+Run: `uv run pytest tests/integration/test_daemon_resident_retrieval.py -v -k "fallback or kb_mismatch or status_endpoint"`
 Expected: PASS
 
 - [ ] **Step 3: Run the whole file to check ordering hazards**
 
-Run: `uv run pytest tests/integration/test_search_daemon.py -v`
+Run: `uv run pytest tests/integration/test_daemon_resident_retrieval.py -v`
 Expected: PASS in file order — this is the check that the fixture is truly function-scoped.
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add tests/integration/test_search_daemon.py
+git add tests/integration/test_daemon_resident_retrieval.py
 git commit -m "test(search): cover daemon fallback, KB mismatch, and status (#609)
 
 Refs #609 A8 A9 A11"
@@ -2221,8 +2221,8 @@ Expected: PASS
 
 - [ ] **Step 2: Run the new integration file alone, twice, to catch flakiness**
 
-Run: `uv run pytest tests/integration/test_search_daemon.py -v`
-Run again: `uv run pytest tests/integration/test_search_daemon.py -v`
+Run: `uv run pytest tests/integration/test_daemon_resident_retrieval.py -v`
+Run again: `uv run pytest tests/integration/test_daemon_resident_retrieval.py -v`
 Expected: PASS both times (function-scoped fixture must make this repeatable)
 
 - [ ] **Step 3: Verify the static acceptance checks**
@@ -2266,7 +2266,7 @@ git commit -m "chore: apply black/ruff formatting (#609)"
 | A4 | 3 | `-k transport` + fallback tests |
 | A5 | 4 | `tests/unit/test_daemon_engine_holder.py` |
 | A6 | 3, 8 | `-k warning` + `test_cli_dimension_warning_source.py` |
-| A7 | 9 | `test_search_daemon.py -k consistency` |
+| A7 | 9 | `test_daemon_resident_retrieval.py -k consistency` |
 | A8 | 10 | `-k fallback` |
 | A9 | 10 | `-k kb_mismatch` |
 | A10 | 7 | `test_grounding_uses_shared_engine.py` |
