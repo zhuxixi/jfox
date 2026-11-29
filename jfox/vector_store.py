@@ -28,15 +28,15 @@ class VectorStoreReadError(RuntimeError):
 
 
 class VectorStoreUnavailableError(RuntimeError):
-    """Raised when the Chroma collection handle is gone (stale collection).
+    """Chroma 集合句柄失效（stale collection）时抛出。
 
-    The daemon must surface this to the client so it can fall back locally,
-    rather than answering with an empty result that looks like "no matches" (#609 C4).
+    daemon 必须把它透传给客户端使其回退本地，
+    而不是应答一个形似「无匹配」的空结果（#609 C4）。
     """
 
 
 def _is_collection_gone(exc: BaseException) -> bool:
-    """Detect a missing/stale Chroma collection across chromadb versions."""
+    """跨 chromadb 版本识别集合缺失/句柄失效。"""
     try:
         from chromadb.errors import NotFoundError  # type: ignore[attr-defined]
     except Exception:  # noqa: BLE001 - older chromadb may not export it

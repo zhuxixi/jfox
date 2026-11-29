@@ -1,11 +1,11 @@
-"""Holder for the daemon-resident search engine (#609).
+"""daemon 常驻检索引擎的持有者（#609）。
 
-Deliberately independent of ``search_engine._search_engine``: the daemon runs
-``use_kb()`` inside auto-summary (``auto_summary/runner.py:647``), which calls
-``_reset_singletons()`` and would destroy anything stored in that global slot.
+刻意独立于 ``search_engine._search_engine``：daemon 在 auto-summary
+（``auto_summary/runner.py:647``）里运行 ``use_kb()``，后者会调
+``_reset_singletons()``，摧毁存放在那个全局槽位里的一切。
 
-Mirrors the ``fragment/service.py`` set_default_store()/get_default_store()
-pattern.
+镜像 ``fragment/service.py`` 的 set_default_store()/get_default_store()
+模式。
 """
 
 from __future__ import annotations
@@ -21,10 +21,10 @@ _requests_served = 0
 
 
 def init_daemon_search(*, kb: str, engine_factory: Callable[[], Any]) -> bool:
-    """Construct and install the resident engine. Never raises.
+    """构造并安装常驻引擎。绝不抛异常。
 
-    Returns True on success. On failure the daemon keeps serving its other
-    endpoints; ``/search`` will answer 503 and clients fall back locally.
+    成功返回 True；失败时 daemon 继续服务其他端点，
+    ``/search`` 将应答 503，客户端回退本地。
     """
     global _engine, _engine_kb
     try:
@@ -50,7 +50,7 @@ def get_daemon_search_kb() -> Optional[str]:
 
 
 def note_request_served() -> int:
-    """Increment the served counter; used by tests to prove requests reached the daemon."""
+    """递增已服务计数；测试用它证明请求确实到达了 daemon。"""
     global _requests_served
     _requests_served += 1
     return _requests_served
@@ -67,7 +67,7 @@ def clear_daemon_search() -> None:
 
 
 def reset_for_tests() -> None:
-    """Test-only: clear the engine AND zero the counter."""
+    """仅测试用：清空引擎并归零计数器。"""
     global _requests_served
     clear_daemon_search()
     _requests_served = 0

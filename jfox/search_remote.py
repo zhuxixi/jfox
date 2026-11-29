@@ -1,7 +1,7 @@
-"""Remote search client: proxy queries to the always-on daemon when it is reachable.
+"""远程检索客户端：daemon 存活时代理检索请求（issue #609）。
 
-Issue #609. The daemon holds a live HybridSearchEngine so the CLI stops paying
-~2.7 s of Chroma/BM25/backend re-initialization on every single query.
+deamon 常驻持有 HybridSearchEngine，CLI 每次检索不再重复支付
+~2.7s 的 Chroma/BM25/backend 初始化开销。
 """
 
 from __future__ import annotations
@@ -22,18 +22,18 @@ ENV_DEBUG = "JFOX_SEARCH_DEBUG"
 
 
 class SearchProtocolError(RuntimeError):
-    """The daemon answered with a body that does not match the /search contract."""
+    """daemon 应答体不符合 /search 契约。"""
 
 
 class SearchTransportError(RuntimeError):
-    """Transport-level failure: timeout, connection refused, non-2xx, bad JSON."""
+    """传输层故障：超时、连接拒绝、非 2xx、非法 JSON。"""
 
 
 def should_use_daemon_search(*, in_daemon: bool, forced_local: bool, daemon_alive: bool) -> bool:
-    """Pure decision function (A1). No env reads, no IO.
+    """纯决策函数（A1）：不读环境变量、不做 IO。
 
-    `in_daemon` prevents the daemon from proxying to itself; `forced_local`
-    is the user escape hatch; otherwise the daemon must actually be alive.
+    `in_daemon` 防止 daemon 代理自己；`forced_local` 是用户逃生舱；
+    其余情况要求 daemon 确实存活。
     """
     if in_daemon or forced_local:
         return False
@@ -50,7 +50,7 @@ def build_search_payload(
     include_archived: bool,
     kb: str,
 ) -> Dict[str, Any]:
-    """Build the POST /search body (A2)."""
+    """构造 POST /search 请求体（A2）。"""
     return {
         "query": query,
         "top_k": top_k,
@@ -65,10 +65,10 @@ def build_search_payload(
 def parse_search_response(
     body: Any,
 ) -> Tuple[List[Dict[str, Any]], Optional[str], Optional[str]]:
-    """Validate and unpack the /search response (A3).
+    """校验并解包 /search 响应（A3）。
 
-    Returns (results, embed_warning, dimension_warning).
-    Raises SearchProtocolError on any shape violation — the caller falls back locally.
+    返回 (results, embed_warning, dimension_warning)。
+    任何形状违规抛 SearchProtocolError——调用方据此回退本地。
     """
     if not isinstance(body, dict):
         raise SearchProtocolError(f"response is not an object: {type(body).__name__}")
@@ -101,11 +101,11 @@ def _post_search(
     timeout: float = DEFAULT_SEARCH_TIMEOUT,
     url: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Single HTTP round-trip to POST /search (A4).
+    """单次 POST /search HTTP 往返（A4）。
 
-    `timeout` and `url` are explicit parameters so tests can patch *this*
-    transport boundary; the timeout value itself is resolved by the caller
-    (A12 asserts on the value that reaches urlopen, so patch urlopen, not this).
+    `timeout` 与 `url` 是显式参数，便于测试 patch *本*传输边界；
+    超时值本身由调用方解析（A12 断言的是到达 urlopen 的值，
+    所以 patch urlopen 而不是这里）。
     """
     import http.client
     import json
@@ -147,12 +147,12 @@ def _post_search(
 
 
 class RemoteSearchEngine:
-    """Thin client for the daemon-resident HybridSearchEngine.
+    """daemon 常驻 HybridSearchEngine 的薄客户端。
 
-    Interface-compatible with HybridSearchEngine so every caller
-    (note.search_notes, cli.py, prompts/grounding.py) stays unchanged.
-    Never initializes a local vector store or BM25 index on the happy path —
-    that is the entire point of this class.
+    与 HybridSearchEngine 接口兼容，所有调用方
+    （note.search_notes、cli.py、prompts/grounding.py）无需改动。
+    happy path 上绝不初始化本地向量库或 BM25 索引——
+    这正是本类的全部意义。
     """
 
     def __init__(
@@ -167,7 +167,7 @@ class RemoteSearchEngine:
         self.last_embed_warning: Optional[str] = None
         self.last_dimension_warning: Optional[str] = None
 
-    # -- configuration ---------------------------------------------------
+    # -- 配置 ------------------------------------------------------------
 
     def _resolve_kb(self) -> str:
         if self._kb_override is not None:
@@ -193,11 +193,11 @@ class RemoteSearchEngine:
                     return value
         return DEFAULT_SEARCH_TIMEOUT
 
-    # -- fallback --------------------------------------------------------
+    # -- 回退 ------------------------------------------------------------
 
     @staticmethod
     def _build_local_engine() -> Any:
-        """Construct the local engine once (A4: cached by the caller)."""
+        """构造本地引擎（A4：由调用方缓存，仅构造一次）。"""
         from .search_engine import HybridSearchEngine
 
         return HybridSearchEngine()
@@ -208,12 +208,12 @@ class RemoteSearchEngine:
         if self._local_engine is None:
             self._local_engine = self._build_local_engine()
         results = self._local_engine.search(**search_kwargs)
-        # Warnings come from the local engine — never keep stale remote values (A6).
+        # 告警取自本地引擎——绝不保留过期的远端值（A6）。
         self.last_embed_warning = self._local_engine.last_embed_warning
         self.last_dimension_warning = getattr(self._local_engine, "last_dimension_warning", None)
         return results
 
-    # -- public API ------------------------------------------------------
+    # -- 公开 API --------------------------------------------------------
 
     def search(
         self,

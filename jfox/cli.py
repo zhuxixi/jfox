@@ -1165,9 +1165,8 @@ def _search_impl(
     else:
         raise ValueError(f"Unsupported format: {output_format}")
 
-    # Dimension-mismatch safety net (#442). Read it off the engine: touching
-    # get_vector_store() here would cold-start a local Chroma instance on the
-    # remote path and cancel out the whole resident-engine win (#609).
+    # 维度不匹配安全网（#442）。从 engine 上读：在这里触碰 get_vector_store()
+    # 会在远端路径上冷启动一个本地 Chroma 实例，把常驻引擎的收益整个吃掉（#609）。
     dim_warning = engine.last_dimension_warning
     if dim_warning:
         if output_format == "table":

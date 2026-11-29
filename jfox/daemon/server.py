@@ -63,9 +63,9 @@ def _load_model() -> None:
 
 
 def _maybe_init_search() -> None:
-    """Install the resident search engine (#609).
+    """安装常驻检索引擎（#609）。
 
-    Failure is non-fatal: /search answers 503 and clients fall back locally.
+    失败不致命：/search 应答 503，客户端回退本地。
     """
     from ..config import config
     from ..search_engine import HybridSearchEngine
@@ -249,7 +249,7 @@ class EncodeRequest(BaseModel):
 
 
 class SearchRequest(BaseModel):
-    """POST /search body (#609)."""
+    """POST /search 请求体（#609）。"""
 
     query: str
     top_k: int = 5
@@ -336,7 +336,7 @@ def encode_single(req: EncodeSingleRequest):
 
 
 def _is_chroma_handle_error(exc: BaseException) -> bool:
-    """Detect the known stale-handle failure modes (#318, #391 ledger, #609 C4)."""
+    """识别已知的句柄失效失败模式（#318、#391 ledger、#609 C4）。"""
     from ..vector_store import VectorStoreUnavailableError
 
     if isinstance(exc, VectorStoreUnavailableError):
@@ -346,10 +346,10 @@ def _is_chroma_handle_error(exc: BaseException) -> bool:
 
 @app.post("/search")
 def search(req: SearchRequest):
-    """Resident search endpoint (#609).
+    """常驻检索端点（#609）。
 
-    The engine is pinned to the KB it was built for at daemon start; requests
-    for another KB get 409 and the client falls back locally.
+    引擎钉死在 daemon 启动时构造它的那个知识库；请求其他库得到 409，
+    客户端回退本地。
     """
     from ..config import config
     from ..search_engine import SearchMode
@@ -360,9 +360,9 @@ def search(req: SearchRequest):
         raise HTTPException(status_code=503, detail="search_unavailable")
 
     daemon_kb = search_holder.get_daemon_search_kb()
-    # use_kb() may flip the global config in-process (auto_summary/runner.py:647);
-    # during that window the resident engine would resolve notes against the wrong KB
-    # and answer 200 with [] — the exact failure C4 forbids. Compare the LIVE kb too.
+    # use_kb() 可能在进程内翻转全局 config（auto_summary/runner.py:647）；
+    # 那个窗口期常驻引擎会对错误的知识库解析笔记并以 200 返回 []——
+    # 正是 C4 禁止的失败。所以还要比对 LIVE kb。
     live_kb = config.base_dir.name
     if req.kb != daemon_kb or live_kb != daemon_kb:
         raise HTTPException(
@@ -375,8 +375,8 @@ def search(req: SearchRequest):
             },
         )
 
-    # C7: a resident engine never reloads on its own. HybridSearchEngine.search()
-    # does not call this — the only call site in the repo is __init__:57.
+    # C7：常驻引擎绝不自行重载。HybridSearchEngine.search() 不会调它——
+    # 仓库里唯一调用点是 __init__:57。
     try:
         engine.bm25_index.check_stale_and_reload()
     except Exception as exc:  # noqa: BLE001 - stale-check must never break search
@@ -410,9 +410,9 @@ def search(req: SearchRequest):
 
 @app.get("/search/status")
 def search_status():
-    """Diagnostics for the resident search engine (#609).
+    """常驻检索引擎的诊断信息（#609）。
 
-    Every field has a real source — no constants, no derivations.
+    每个字段都有真实来源——没有常量、没有推导值。
     """
     from . import search_holder
 

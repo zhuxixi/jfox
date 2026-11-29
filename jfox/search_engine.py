@@ -72,10 +72,10 @@ class HybridSearchEngine:
 
     @property
     def last_dimension_warning(self) -> Optional[str]:
-        """Proxy to the vector store's dimension-mismatch warning (#442).
+        """代理向量库的维度不匹配告警（#442）。
 
-        Exists so RemoteSearchEngine and HybridSearchEngine are interface-compatible
-        and cli.py can read the warning without touching get_vector_store() (#609).
+        存在的意义是让 RemoteSearchEngine 与 HybridSearchEngine 接口兼容，
+        cli.py 读取告警时不必触碰 get_vector_store()（#609）。
         """
         return getattr(self.vector_store, "last_dimension_warning", None)
 
@@ -424,10 +424,10 @@ _search_engine: Optional[HybridSearchEngine] = None
 
 
 def _probe_daemon_alive() -> bool:
-    """One 200 ms health probe against the PID-file-discovered daemon URL (#609).
+    """对 PID 文件发现的 daemon URL 做一次 200ms 健康探测（#609）。
 
-    Reuses _get_daemon_url() rather than inventing a second address resolver
-    (avoids the #600 dual-semantics trap). Never raises.
+    复用 _get_daemon_url() 而非发明第二个地址解析器
+    （避免 #600 双语义陷阱）。绝不抛异常。
     """
     try:
         from urllib.parse import urlparse
@@ -444,12 +444,12 @@ def _probe_daemon_alive() -> bool:
 
 
 def get_search_engine():
-    """Return the search engine for the current KB (#609).
+    """返回当前知识库的搜索引擎（#609）。
 
-    Polymorphic: a RemoteSearchEngine when the daemon holds a resident engine
-    for the same KB, otherwise the local HybridSearchEngine. Both expose
-    search() plus last_embed_warning / last_dimension_warning, so every caller
-    stays unchanged.
+    多态：daemon 为同一知识库持有常驻引擎时返回 RemoteSearchEngine，
+    否则返回本地 HybridSearchEngine。两者都暴露
+    search() 与 last_embed_warning / last_dimension_warning，
+    所有调用方保持不变。
     """
     global _search_engine
     if _search_engine is not None:
