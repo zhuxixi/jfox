@@ -163,6 +163,17 @@ The backup system can create, verify, and restore rolling snapshots of your know
 
 These operational features are opt-in or explicit actions. Review [Privacy](#privacy) before enabling auto-summary, and review [Installation and Development](#installation-and-development) for troubleshooting and model-download details.
 
+#### Resident search engine
+
+The daemon keeps the search engine resident in memory. When it is reachable, `jfox search`, `jfox query`, and `jfox suggest-links` run their retrieval inside the daemon instead of rebuilding the Chroma and BM25 stack in every CLI process, which cuts a single hybrid query from roughly 4.2 s of CPU to roughly 0.6 s.
+
+- Inspect it: the `search_engine` field of `jfox daemon status --format json`
+- Force the in-process path: `JFOX_SEARCH_LOCAL=1 jfox search ...`
+- Adjust the request timeout: `JFOX_SEARCH_TIMEOUT=5.0` (seconds, default 10)
+- Trace fallbacks: `JFOX_SEARCH_DEBUG=1` raises the fallback log from debug to warning
+
+The resident engine serves the knowledge base the daemon was started with. If the daemon is down, serves a different KB, or answers with a protocol error, retrieval falls back silently to in-process execution — nothing breaks, you only lose the speedup.
+
 ### Manage books as local assets
 
 The bookshelf keeps a book's original file, extracted bundle, and JFox metadata together as local assets:

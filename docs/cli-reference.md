@@ -525,6 +525,8 @@ jfox daemon [OPTIONS] [ACTION]
 | `port` | `--port, -p` | INTEGER | no | `18700` | — | no | no |
 | `enable_auto_summary` | `--enable-auto-summary` | BOOL | no | `false` | — | no | yes |
 | `no_auto_summary` | `--no-auto-summary` | BOOL | no | `false` | — | no | yes |
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 
 ## `jfox daily`
 

@@ -28,8 +28,8 @@ def _search_result(note_id="n1", title="笔记A", doc_type="permanent", content=
 
 
 def test_grounding_returns_only_permanent():
-    with patch("jfox.prompts.grounding.HybridSearchEngine") as MockEngine:
-        mock = MockEngine.return_value
+    with patch("jfox.search_engine.get_search_engine") as MockGetEngine:
+        mock = MockGetEngine.return_value
         mock.search.return_value = [
             _search_result("n1", "permanent笔记", "permanent", "内容A"),
             _search_result("n2", "candidate笔记", "candidate", "内容B"),
@@ -50,8 +50,8 @@ def test_grounding_empty_query_returns_empty():
 
 
 def test_grounding_no_results_is_valid_empty():
-    with patch("jfox.prompts.grounding.HybridSearchEngine") as MockEngine:
-        mock = MockEngine.return_value
+    with patch("jfox.search_engine.get_search_engine") as MockGetEngine:
+        mock = MockGetEngine.return_value
         mock.search.return_value = []
         result = fetch_judgment_grounding("没有覆盖的话题")
         assert result.evidence == []
@@ -59,8 +59,8 @@ def test_grounding_no_results_is_valid_empty():
 
 
 def test_grounding_search_failure_marks_unavailable():
-    with patch("jfox.prompts.grounding.HybridSearchEngine") as MockEngine:
-        MockEngine.side_effect = RuntimeError("chromadb down")
+    with patch("jfox.search_engine.get_search_engine") as MockGetEngine:
+        MockGetEngine.side_effect = RuntimeError("chromadb down")
         result = fetch_judgment_grounding("查询")
         assert result.unavailable is True
         assert result.evidence == []
@@ -70,8 +70,8 @@ def test_grounding_excludes_unresolved_tag_notes():
     """带 unresolved-problems 标签的清单笔记不进已解决 grounding。"""
     unresolved_result = _search_result("n9", "待解决问题清单", "permanent", "清单内容")
     unresolved_result["metadata"]["tags"] = ["unresolved-problems", "other"]
-    with patch("jfox.prompts.grounding.HybridSearchEngine") as MockEngine:
-        mock = MockEngine.return_value
+    with patch("jfox.search_engine.get_search_engine") as MockGetEngine:
+        mock = MockGetEngine.return_value
         mock.search.return_value = [
             _search_result("n1", "正常笔记", "permanent", "内容A"),
             unresolved_result,
@@ -83,8 +83,8 @@ def test_grounding_excludes_unresolved_tag_notes():
 
 
 def test_grounding_content_respects_max_chars():
-    with patch("jfox.prompts.grounding.HybridSearchEngine") as MockEngine:
-        mock = MockEngine.return_value
+    with patch("jfox.search_engine.get_search_engine") as MockGetEngine:
+        mock = MockGetEngine.return_value
         mock.search.return_value = [
             _search_result("n1", "长文", "permanent", "x" * 10000),
         ]

@@ -77,12 +77,21 @@ def _get_daemon_url(data: Optional[dict] = None) -> str:
     return f"http://{host}:{port}"
 
 
-def _http_health_check(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> Optional[dict]:
-    """HTTP 健康检查，返回健康信息或 None"""
+def _http_health_check(
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    timeout: float = 2.0,
+) -> Optional[dict]:
+    """HTTP 健康检查，返回健康信息或 None
+
+    timeout 默认 2.0s 保持既有调用方（is_daemon_running 等）行为不变；
+    检索热路径传 0.2s——健康检查是纯本地往返，超过 200ms 说明 daemon 已异常，
+    不如直接回退本地（#609）。
+    """
     try:
         import urllib.request
 
-        resp = urllib.request.urlopen(f"http://{host}:{port}/health", timeout=2)
+        resp = urllib.request.urlopen(f"http://{host}:{port}/health", timeout=timeout)
         return json.loads(resp.read().decode("utf-8"))
     except (OSError, ValueError):
         return None
@@ -435,6 +444,17 @@ def get_daemon_status() -> Optional[dict]:
         _remove_pid_file()
         return None
 
+    # 常驻检索引擎状态（#609）：GET /search/status。
+    # 老 daemon 没有 /search 路由时不能破坏 `jfox daemon status`，降级为 None。
+    search_engine = None
+    try:
+        import urllib.request
+
+        with urllib.request.urlopen(f"http://{host}:{port}/search/status", timeout=1.0) as resp:
+            search_engine = json.loads(resp.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001 - old daemon without /search must not break status
+        search_engine = None
+
     return {
         "pid": health.get("pid", 0),
         "host": host,
@@ -443,4 +463,5 @@ def get_daemon_status() -> Optional[dict]:
         "dimension": health.get("dimension"),
         "device": health.get("device", "unknown"),
         "started_at": data.get("started_at") if data else None,
+        "search_engine": search_engine,
     }

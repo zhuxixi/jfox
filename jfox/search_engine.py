@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from .bm25_index import BM25Index, get_bm25_index
 from .embedding_backend import EmbedDependencyMissingError, format_embed_hint
-from .vector_store import VectorStore, get_vector_store
+from .vector_store import VectorStore, VectorStoreUnavailableError, get_vector_store
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +69,15 @@ class HybridSearchEngine:
                 logger.warning(
                     "Failed to rebuild BM25 index after v1 migration, will retry next time"
                 )
+
+    @property
+    def last_dimension_warning(self) -> Optional[str]:
+        """代理向量库的维度不匹配告警（#442）。
+
+        存在的意义是让 RemoteSearchEngine 与 HybridSearchEngine 接口兼容，
+        cli.py 读取告警时不必触碰 get_vector_store()（#609）。
+        """
+        return getattr(self.vector_store, "last_dimension_warning", None)
 
     @staticmethod
     def _filter_archived_results(
@@ -164,6 +173,9 @@ class HybridSearchEngine:
         except EmbedDependencyMissingError:
             self.last_embed_warning = format_embed_hint("语义检索")
             return []
+        except VectorStoreUnavailableError:
+            # 索引句柄失效必须上抛，由 daemon 映射为 500 让客户端回退本地（#609 C4）
+            raise
         except Exception as e:
             logger.error(f"Semantic search failed: {e}")
             return []
@@ -194,6 +206,9 @@ class HybridSearchEngine:
                 results = self._build_keyword_results(bm25_results, tags, include_archived)
 
             return results[:top_k]
+        except VectorStoreUnavailableError:
+            # 索引句柄失效必须上抛，由 daemon 映射为 500 让客户端回退本地（#609 C4）
+            raise
         except Exception as e:
             logger.error(f"Keyword search failed: {e}")
             return []
@@ -255,6 +270,9 @@ class HybridSearchEngine:
             # #519：组件缺失 → BM25-only 融合（RRF 自然退化），写告警供 CLI 展示
             self.last_embed_warning = format_embed_hint("语义检索")
             semantic_results = []
+        except VectorStoreUnavailableError:
+            # 索引句柄失效必须上抛，由 daemon 映射为 500 让客户端回退本地（#609 C4）
+            raise
         except Exception as e:
             logger.warning(f"Semantic search failed in hybrid mode: {e}")
 
@@ -405,15 +423,52 @@ class HybridSearchEngine:
 _search_engine: Optional[HybridSearchEngine] = None
 
 
-def get_search_engine() -> HybridSearchEngine:
-    """
-    获取搜索引擎实例（单例模式）
+def _probe_daemon_alive() -> bool:
+    """对 PID 文件发现的 daemon URL 做一次 200ms 健康探测（#609）。
 
-    Returns:
-        HybridSearchEngine 实例
+    复用 _get_daemon_url() 而非发明第二个地址解析器
+    （避免 #600 双语义陷阱）。绝不抛异常。
+    """
+    try:
+        from urllib.parse import urlparse
+
+        from .daemon import DEFAULT_HOST, DEFAULT_PORT
+        from .daemon.process import _get_daemon_url, _http_health_check
+
+        parsed = urlparse(_get_daemon_url())
+        host = parsed.hostname or DEFAULT_HOST
+        port = parsed.port or DEFAULT_PORT
+        return _http_health_check(host, port, timeout=0.2) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def get_search_engine():
+    """返回当前知识库的搜索引擎（#609）。
+
+    多态：daemon 为同一知识库持有常驻引擎时返回 RemoteSearchEngine，
+    否则返回本地 HybridSearchEngine。两者都暴露
+    search() 与 last_embed_warning / last_dimension_warning，
+    所有调用方保持不变。
     """
     global _search_engine
-    if _search_engine is None:
+    if _search_engine is not None:
+        return _search_engine
+
+    import os
+
+    from .search_remote import RemoteSearchEngine, should_use_daemon_search
+
+    in_daemon = bool(os.environ.get("JFOX_DAEMON_PROCESS"))
+    forced_local = bool(os.environ.get("JFOX_SEARCH_LOCAL"))
+    daemon_alive = False if (in_daemon or forced_local) else _probe_daemon_alive()
+
+    if should_use_daemon_search(
+        in_daemon=in_daemon, forced_local=forced_local, daemon_alive=daemon_alive
+    ):
+        logger.info("使用 daemon 常驻检索引擎")
+        _search_engine = RemoteSearchEngine()
+    else:
         _search_engine = HybridSearchEngine()
     return _search_engine
 

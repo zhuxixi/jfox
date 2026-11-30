@@ -9,7 +9,7 @@
 import logging
 from typing import Any, Dict, List, Optional
 
-from ..search_engine import HybridSearchEngine, SearchMode
+from ..search_engine import SearchMode
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +50,9 @@ def fetch_judgment_grounding(
         return GroundingResult(evidence=[], unavailable=False)
 
     try:
-        engine = HybridSearchEngine()
+        from ..search_engine import get_search_engine
+
+        engine = get_search_engine()
         results = engine.search(
             query=query, mode=SearchMode.HYBRID, note_type="permanent", top_k=top_k
         )

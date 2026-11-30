@@ -35,29 +35,46 @@ _backup_task: Optional[asyncio.Task] = None
 _backup_stop_event: Optional[threading.Event] = None
 
 
-def _load_model():
-    """启动时加载模型（标记为 daemon 进程，防止自引用）。
+def _load_model() -> None:
+    """加载 embedding 模型（#609：与检索栈共享同一个 backend 单例）。
 
     embedding 加载失败时降级为 None（prompt API / drain 仍可用），
     embedding 相关 endpoint 单独返回 degraded/503——不再 os._exit。
     """
     global _backend
     os.environ["JFOX_DAEMON_PROCESS"] = "1"
-    from ..config import config
-    from ..embedding_backend import EmbeddingBackend
+    from ..embedding_backend import get_backend, reset_backend
 
-    model_name = config.embedding_model if config.embedding_model != "auto" else None
-    _backend = EmbeddingBackend(device=config.device, model_name=model_name)
     try:
-        _backend.load()
+        # 共用 get_backend() 单例：vector_store 检索也走它，否则 daemon 会加载
+        # 两份模型——首查多付一次加载（超客户端超时后静默回退），内存翻倍。
+        backend = get_backend()
+        backend.load()
+        _backend = backend
         logger.info(
             f"Daemon: 模型已加载 {_backend.model_name} "
             f"(device={_backend._resolved_device}, dimension={_backend._resolved_dim})"
         )
     except Exception as e:
-        # 模型加载失败：降级（记录层可用），不退出进程
+        # 不留半初始化的单例，否则常驻检索栈会复用它
+        reset_backend()
         _backend = None
         logger.error(f"Daemon: embedding 模型加载失败（降级运行，prompt API 可用）: {e}")
+
+
+def _maybe_init_search() -> None:
+    """安装常驻检索引擎（#609）。
+
+    失败不致命：/search 应答 503，客户端回退本地。
+    """
+    from ..config import config
+    from ..search_engine import HybridSearchEngine
+    from . import search_holder
+
+    search_holder.init_daemon_search(
+        kb=config.base_dir.name,
+        engine_factory=HybridSearchEngine,
+    )
 
 
 def _maybe_init_fragment_store() -> None:
@@ -196,6 +213,7 @@ async def lifespan(app):
     # embedding 加载失败时 prompt API 和 CLI drain 仍可用（记录层不依赖模型）
     _maybe_init_fragment_store()
     _load_model()
+    _maybe_init_search()
     _maybe_start_auto_summary()
     _maybe_start_backup()
     try:
@@ -203,6 +221,9 @@ async def lifespan(app):
     finally:
         await _maybe_stop_backup()
         await _maybe_stop_auto_summary()
+        from . import search_holder
+
+        search_holder.clear_daemon_search()
         _maybe_close_fragment_store()
 
 
@@ -225,6 +246,18 @@ class HealthResponse(BaseModel):
 class EncodeRequest(BaseModel):
     texts: List[str]
     batch_size: int = 32
+
+
+class SearchRequest(BaseModel):
+    """POST /search 请求体（#609）。"""
+
+    query: str
+    top_k: int = 5
+    mode: str = "hybrid"
+    note_type: Optional[str] = None
+    tags: Optional[List[str]] = None
+    include_archived: bool = False
+    kb: str
 
 
 class EncodeResponse(BaseModel):
@@ -300,6 +333,122 @@ def encode_single(req: EncodeSingleRequest):
         embedding=embedding.tolist(),
         dimension=_backend.dimension,
     )
+
+
+def _is_chroma_handle_error(exc: BaseException) -> bool:
+    """识别已知的句柄失效失败模式（#318、#391 ledger、#609 C4）。"""
+    from ..vector_store import VectorStoreUnavailableError
+
+    if isinstance(exc, VectorStoreUnavailableError):
+        return True
+    return "does not exist" in str(exc).lower()
+
+
+@app.post("/search")
+def search(req: SearchRequest):
+    """常驻检索端点（#609）。
+
+    引擎钉死在 daemon 启动时构造它的那个知识库；请求其他库得到 409，
+    客户端回退本地。
+    """
+    from ..config import config
+    from ..search_engine import SearchMode
+    from . import search_holder
+
+    engine = search_holder.get_daemon_search()
+    if engine is None:
+        raise HTTPException(status_code=503, detail="search_unavailable")
+
+    daemon_kb = search_holder.get_daemon_search_kb()
+    # use_kb() 可能在进程内翻转全局 config（auto_summary/runner.py:647）；
+    # 那个窗口期常驻引擎会对错误的知识库解析笔记并以 200 返回 []——
+    # 正是 C4 禁止的失败。所以还要比对 LIVE kb。
+    live_kb = config.base_dir.name
+    if req.kb != daemon_kb or live_kb != daemon_kb:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "kb_mismatch",
+                "daemon_kb": daemon_kb,
+                "requested_kb": req.kb,
+                "live_kb": live_kb,
+            },
+        )
+
+    # C7：常驻引擎绝不自行重载。HybridSearchEngine.search() 不会调它——
+    # 仓库里唯一调用点是 __init__:57。
+    try:
+        engine.bm25_index.check_stale_and_reload()
+    except Exception as exc:  # noqa: BLE001 - stale-check must never break search
+        logger.warning("Daemon: BM25 stale check 失败（用内存快照兜底）: %s", exc)
+
+    try:
+        results = engine.search(
+            req.query,
+            top_k=req.top_k,
+            mode=SearchMode(req.mode),
+            note_type=req.note_type,
+            tags=req.tags,
+            include_archived=req.include_archived,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"invalid mode: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001
+        if _is_chroma_handle_error(exc):
+            raise HTTPException(status_code=500, detail="chroma_handle_stale") from exc
+        raise
+
+    search_holder.note_request_served()
+    return {
+        "results": results,
+        "embed_warning": engine.last_embed_warning,
+        "dimension_warning": getattr(engine, "last_dimension_warning", None),
+        "kb": daemon_kb,
+        "engine": "daemon",
+    }
+
+
+@app.get("/search/status")
+def search_status():
+    """常驻检索引擎的诊断信息（#609）。
+
+    每个字段都有真实来源——没有常量、没有推导值。
+    """
+    from . import search_holder
+
+    engine = search_holder.get_daemon_search()
+    served = search_holder.get_requests_served()
+
+    if engine is None:
+        return {
+            "ready": False,
+            "kb": None,
+            "bm25_docs": 0,
+            "chroma_count": 0,
+            "model": None,
+            "dimension": None,
+            "requests_served": served,
+        }
+
+    try:
+        bm25_docs = len(getattr(engine.bm25_index, "doc_ids", []) or [])
+    except Exception:  # noqa: BLE001
+        bm25_docs = 0
+
+    try:
+        chroma_count = engine.vector_store.collection.count()
+    except Exception:  # noqa: BLE001
+        chroma_count = 0
+
+    return {
+        "ready": True,
+        "kb": search_holder.get_daemon_search_kb(),
+        "bm25_docs": bm25_docs,
+        "chroma_count": chroma_count,
+        "model": _backend.model_name if _backend is not None else None,
+        "dimension": _backend.dimension if _backend is not None else None,
+        "requests_served": served,
+    }
 
 
 @app.get("/auto_summary/status")

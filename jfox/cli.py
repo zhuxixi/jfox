@@ -1165,11 +1165,9 @@ def _search_impl(
     else:
         raise ValueError(f"Unsupported format: {output_format}")
 
-    # Dimension-mismatch safety net (#442): vector_store surfaces the warning on
-    # its instance; display it so empty semantic results are explainable.
-    from .vector_store import get_vector_store
-
-    dim_warning = get_vector_store().last_dimension_warning
+    # 维度不匹配安全网（#442）。从 engine 上读：在这里触碰 get_vector_store()
+    # 会在远端路径上冷启动一个本地 Chroma 实例，把常驻引擎的收益整个吃掉（#609）。
+    dim_warning = engine.last_dimension_warning
     if dim_warning:
         if output_format == "table":
             console.print(f"[yellow]⚠ {dim_warning}[/yellow]")
@@ -3808,12 +3806,19 @@ def daemon(
     no_auto_summary: bool = typer.Option(
         False, "--no-auto-summary", help="启动时不启用 auto-summary（跳过询问）"
     ),
+    output_format: str = typer.Option(
+        "table", "--format", "-f", help="输出格式: table, json（仅影响 status）"
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", help="JSON 输出（快捷方式，等同 --format json）"
+    ),
 ):
     """
     管理嵌入模型守护进程
 
     启动后台 daemon 可避免每次 CLI 调用重复加载模型（节省 ~5-15 秒）。
-    daemon 仅持有 embedding 模型，不持有知识库数据。
+    daemon 同时常驻持有检索栈（Chroma + BM25），但只服务启动时绑定的那个知识库；
+    其他库的检索会静默回退到进程内执行。
 
     示例:
 
@@ -3953,20 +3958,42 @@ def daemon(
 
         elif action == "status":
             info = get_daemon_status()
-            if info:
-                table = Table(title="Embedding Daemon")
-                table.add_column("属性", style="cyan")
-                table.add_column("值", style="green")
-                table.add_row("状态", "[green]运行中[/green]")
-                table.add_row("PID", str(info["pid"]))
-                table.add_row("端口", str(info["port"]))
-                table.add_row("模型", info.get("model", "unknown"))
-                table.add_row("维度", _display_dimension(info.get("dimension")))
-                table.add_row("设备", info.get("device", "unknown"))
-                console.print(table)
+            fmt = "json" if json_output else output_format
+            if fmt == "json":
+                from .formatters import OutputFormatter
+
+                payload = {
+                    "success": True,
+                    "running": info is not None,
+                    "daemon": info,
+                    "search_engine": (info or {}).get("search_engine"),
+                }
+                print(OutputFormatter.to_json(payload))
             else:
-                console.print("[dim]Daemon 未运行[/dim]")
-                console.print("提示: 运行 [cyan]jfox daemon start[/cyan] 启动")
+                if info:
+                    table = Table(title="Embedding Daemon")
+                    table.add_column("属性", style="cyan")
+                    table.add_column("值", style="green")
+                    table.add_row("状态", "[green]运行中[/green]")
+                    table.add_row("PID", str(info["pid"]))
+                    table.add_row("端口", str(info["port"]))
+                    table.add_row("模型", info.get("model", "unknown"))
+                    table.add_row("维度", _display_dimension(info.get("dimension")))
+                    table.add_row("设备", info.get("device", "unknown"))
+                    search_engine = info.get("search_engine")
+                    if search_engine and search_engine.get("ready"):
+                        table.add_row(
+                            "检索栈",
+                            f"[green]就绪[/green] (kb={search_engine.get('kb')}, "
+                            f"bm25={search_engine.get('bm25_docs')}, "
+                            f"chroma={search_engine.get('chroma_count')})",
+                        )
+                    else:
+                        table.add_row("检索栈", "[dim]未就绪[/dim]")
+                    console.print(table)
+                else:
+                    console.print("[dim]Daemon 未运行[/dim]")
+                    console.print("提示: 运行 [cyan]jfox daemon start[/cyan] 启动")
 
         else:
             console.print(f"[red]未知操作: {action}[/red]")

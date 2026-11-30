@@ -360,6 +360,11 @@ class TestGetDaemonStatus:
         pid_data = {"host": "127.0.0.1", "port": 18700, "started_at": "t0"}
         process, removed = self._patch(monkeypatch, health, pid_data)
 
+        def _refuse(*a, **kw):
+            raise OSError("connection refused")
+
+        monkeypatch.setattr("urllib.request.urlopen", _refuse)
+
         info = process.get_daemon_status()
 
         assert info == {
@@ -370,6 +375,7 @@ class TestGetDaemonStatus:
             "dimension": 1024,
             "device": "cuda",
             "started_at": "t0",
+            "search_engine": None,
         }
         assert removed == []
 
