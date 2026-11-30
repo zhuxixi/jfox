@@ -2,19 +2,34 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
-## [Unreleased]
+## [1.18.0] - 2026-11-30
+
+### Features
+
+- **skill**: pi codemode acceleration for session-to-permanent (#585) (#596)
+
+### Fixes
+
+- **similarity**: lower default S2 pass_below from 50 to 20 (#586) (#607)
+- **links**: suggest-links 语义分支改用纯 semantic 模式，修复恒空缺陷（#583） (#603)
+- **kb**: init 不再默认切库，修复 current-KB 指针劫持（#584） (#598)
+- **status**: 从 daemon 读 backend 真实状态，消除 unknown/512 幻觉 (#363) (#593)
+- **cli**: `edit --json` 补齐 `note.links` / `note.backlinks` 与顶层 `links_added` / `links_removed`（恒有，无变化时为空数组），脚本可一次调用核验链接解析结果，不必再跑 `show`；既有字段不变 (#577) (#595)
+
+### Performance
+
+- **daemon**: resident search engine — search/suggest-links go through the daemon (#609) (#610)
 
 ### Changes
 
 - **init**: `jfox init --name X` 不再自动切换 current 知识库；需要切换时显式加 `--default`（#584）
 - **cli**: `add`/`edit`/`candidates promote --json` 输出新增 `kb` 字段（实际写入的注册库名，string，向后兼容）（#584）
 - **cli**: `add`/`edit` `--json` 新增可选 `kb_warning` 字段（未显式指定 `--kb` 且落在测试库时的告警文案）；`JFOX_KB` 显式设置与 `--kb` 一样豁免告警（#584）
+- 补团队分享知识库演讲稿
+- **test**: split schema contract doc tests per command (#601) (#608)
+- **claude.md**: consolidate 7 incremental refresh PRs (#572,#580,#588,#589,#597,#599,#602) (#604)
 
-### Fixes
-
-- **cli**: `edit --json` 补齐 `note.links` / `note.backlinks` 与顶层 `links_added` / `links_removed`（恒有，无变化时为空数组），脚本可在一次调用里核验链接解析结果，不必再跑 `show`；既有字段不变 (#577)
-
-[Unreleased]: https://github.com/zhuxixi/jfox/compare/v1.17.0...HEAD
+[1.18.0]: https://github.com/zhuxixi/jfox/compare/v1.17.0...v1.18.0
 
 ## [1.17.0] - 2026-10-27
 
