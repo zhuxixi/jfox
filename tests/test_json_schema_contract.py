@@ -159,6 +159,7 @@ class TestContractList:
         ("index-status", ["index", "status"], False),
         ("index-bm25-status", ["index", "bm25-status"], False),
         ("index-verify", ["index", "verify"], False),
+        ("index-repair", ["index", "repair"], False),
         ("kb-list", ["kb", "list"], False),
         ("kb-current", ["kb", "current"], False),
         ("kb-info", ["kb", "info"], False),
