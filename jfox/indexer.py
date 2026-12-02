@@ -48,6 +48,47 @@ class RepairPlan:
     noop: bool = False
 
 
+@dataclass
+class RepairReport:
+    """#387 修复执行报告。success = not failed and bm25_saved；失败必带顶层 error。"""
+
+    repaired: List[str] = field(default_factory=list)
+    removed: List[str] = field(default_factory=list)
+    failed: List[Dict[str, Any]] = field(default_factory=list)  # {"id", "stage", "error"}
+    skipped_no_embedding: List[str] = field(default_factory=list)
+    duplicate_ids: List[Dict[str, Any]] = field(default_factory=list)
+    unreadable_files: List[str] = field(default_factory=list)
+    bm25_added: int = 0
+    bm25_removed: int = 0
+    bm25_saved: bool = True
+    noop: bool = True  # bare report = nothing done; execute_repair sets from plan.noop
+
+    def to_dict(self) -> Dict[str, Any]:
+        """JSON 契约：success:false 必带非空顶层 error（docs/json-schemas.md 分流规则）。"""
+        success = not self.failed and self.bm25_saved
+        d: Dict[str, Any] = {
+            "success": success,
+            "checked": "vector_store",
+            "noop": self.noop,
+            "repaired": list(self.repaired),
+            "removed": list(self.removed),
+            "failed": list(self.failed),
+            "skipped_no_embedding": list(self.skipped_no_embedding),
+            "duplicate_ids": list(self.duplicate_ids),
+            "unreadable_files": list(self.unreadable_files),
+            "bm25_added": self.bm25_added,
+            "bm25_removed": self.bm25_removed,
+            "bm25_saved": self.bm25_saved,
+        }
+        if not success:
+            if self.failed:
+                d["error"] = f"repair finished with {len(self.failed)} failed entry(ies)"
+            else:
+                # 防御性分支：execute_repair 保证 BM25 失败必追加 failed，正常路径不可达
+                d["error"] = "BM25 sync failed, vector fixes kept"
+        return d
+
+
 class NoteEventHandler(FileSystemEventHandler):
     """
     Handles file system events for note files.
@@ -384,6 +425,82 @@ def plan_repair(verification: Dict[str, Any], embedding_available: bool) -> Repa
         # 无编码能力时 missing 全进 skipped：此时不是「索引已一致」，不得判 noop
         noop=not to_index and not to_remove and not skipped,
     )
+
+
+def execute_repair(
+    plan: RepairPlan,
+    vector_store: "VectorStore",
+    bm25_index: Any,
+    config: ZKConfig,
+) -> RepairReport:
+    """按 RepairPlan 执行修复（#387）。依赖经参数注入，便于 fake 替换；不取全局单例。
+
+    顺序：先清 orphan（向量批量删 → BM25 批量删），再补 missing（逐条重嵌 → BM25 一次批量）。
+    逐条失败不中断；BM25 批量失败不回滚向量侧已成功的修复。
+    """
+    from .note import NoteManager
+
+    report = RepairReport(
+        skipped_no_embedding=list(plan.skipped_no_embedding),
+        duplicate_ids=list(plan.duplicate_ids),
+        unreadable_files=list(plan.unreadable_files),
+        noop=plan.noop,
+    )
+    if plan.noop:
+        return report  # 零写入、零模型加载；保留透传字段
+
+    # ---- orphan：纯 ID 删除，不加载模型 ----
+    if plan.to_remove:
+        if vector_store.delete_notes_batch(plan.to_remove):
+            report.removed = list(plan.to_remove)
+        else:
+            report.failed.append(
+                {
+                    "id": None,
+                    "stage": "vector_remove",
+                    "error": f"vector delete failed for {len(plan.to_remove)} id(s)",
+                }
+            )
+        if bm25_index.remove_documents_batch(plan.to_remove):
+            report.bm25_removed = len(plan.to_remove)
+        else:
+            report.bm25_saved = False
+            report.failed.append(
+                {"id": None, "stage": "bm25_remove", "error": "BM25 remove failed"}
+            )
+
+    # ---- missing：逐条重嵌，收集后一次批量写 BM25 ----
+    docs: List[tuple] = []
+    for note_id in plan.to_index:
+        try:
+            note_file = NoteManager.find_note_file(config, note_id)
+            if not note_file:
+                raise FileNotFoundError("file not found")
+            note = NoteManager.load_note(note_file)
+            if note is None:
+                raise ValueError("note parsed as None")
+            if not vector_store.add_or_update_note(note):
+                raise RuntimeError("vector store rejected note")
+            report.repaired.append(note_id)
+            # BM25 喂入拼接用空格，对齐 note.py / performance.py 既有约定
+            docs.append(
+                (
+                    note.id,
+                    f"{note.title} {note.content}",
+                    note.type.value if note.type else None,
+                )
+            )
+        except Exception as e:
+            report.failed.append({"id": note_id, "stage": "index", "error": str(e)})
+
+    if docs:
+        if bm25_index.add_documents_batch(docs):
+            report.bm25_added = len(docs)
+        else:
+            report.bm25_saved = False
+            report.failed.append({"id": None, "stage": "bm25_add", "error": "BM25 add failed"})
+
+    return report
 
 
 class IndexerDaemon:
