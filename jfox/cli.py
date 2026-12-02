@@ -3223,7 +3223,7 @@ def index(
     ),
     backlinks: bool = typer.Option(False, "--backlinks", "-b", help="rebuild 时重新计算反向链接"),
 ):
-    """索引管理：查看状态、重建索引、验证完整性"""
+    """索引管理：查看状态、重建索引、验证完整性、增量修复"""
     try:
         # 处理 --json 快捷方式
         if json_output:
