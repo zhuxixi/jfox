@@ -43,7 +43,7 @@ embedding 模型后维度不匹配（#161），但日常的漏索引与孤儿数
 | D2 | 对账口径 | 只用 `verify_index()` 的向量差集 | 用户已确认 A 方案；BM25 对账拆 #616 |
 | D3 | 批量层形态 | 对称补两个批量 API（`BM25Index.remove_documents_batch` + `VectorStore.delete_notes_batch`） | 改动局部、语义对称、各自可独立测；混合场景多一次落盘（~1.1 s）相对 20 分钟可忽略。用户已确认 |
 | D4 | archived 笔记 | 计入 missing，**不当孤儿** | archived 是 frontmatter 软删除（`models.py:81`），文件留在原地；`verify_index()` 与 `index_all()` 均不过滤，`rebuild` 用 `include_archived=True` |
-| D5 | duplicate / unreadable | 原样透传进报告，不参与修复 | verify 已将其排除在差集外；不能猜哪个文件是对的 |
+| D5 | duplicate / unreadable | 原样透传进报告；unreadable 不参与修复 | verify 把 duplicate 单列但**不**将其排除出差集——重复 id 若未入索引会出现在 missing_from_index，repair 会按 find_note_file 返回的第一个文件索引（与 rebuild 的 last-wins 歧义一致）；duplicate_ids 原样透传供用户自行解决。unreadable 文件不产生 id，天然不参与修复。 |
 | D6 | 无编码能力（#519） | 只清 orphan，missing 全部进 `skipped_no_embedding` | 绝不删除或清空既有向量行，遵守 `add_or_update_note()` 的 #519 不变量 |
 | D7 | 输入来源 | verify 差集 + `NoteManager.find_note_file()` 定位文件 | 绕开 `list_notes(limit=10000)`（#563）；定位面窄于 verify 的 rglob，保证边界见 §10.6 |
 | D8 | 执行顺序 | 先清 orphan，再补 missing | 差集保证两集合不相交；先删后补避免同 id 顺序歧义 |
@@ -259,7 +259,7 @@ jfox index repair [--kb X] [--format json]
 | A8 | 无编码能力降级（含 orphan=0 的 noop 边界） | 自动化验证（unit） | 同上 | missing 全进 skipped 且**报告仍带 skipped 列表**（不因 noop 短路丢失），向量行零删除 |
 | A9 | 逐条失败不中断 + 批次失败聚合 | 自动化验证（unit） | 同上 | failed 条目含 stage；后续条目仍被处理 |
 | A10 | archived 计入 missing 不当孤儿 | 自动化验证（unit） | `test_index_repair_plan.py` + 临时 KB | archived 笔记出现在 to_index，不在 to_remove |
-| A11 | duplicate / unreadable 透传不猜 | 自动化验证（unit） | `test_index_repair_plan.py` | 两字段原样出现在报告，未进入修复集合 |
+| A11 | duplicate / unreadable 透传不猜 | 自动化验证（unit） | `test_index_repair_plan.py` | duplicate/unreadable 原样透传；重复 id 仍在 missing 时按普通 missing 处理（不猜文件，取 find_note_file 首个）；unreadable 不进修复集合 |
 | A12 | `build_repair_state` + `merge_repair_state` 两纯函数 | 自动化验证（unit） | `uv run pytest tests/unit/test_index_state.py` | 固定 now 的片段字段正确；合并后两键并存、入参不被修改、existing 为 None 时不抛 |
 | A13 | CLI `index repair --json` 契约 + `--kb` + 退出码 + state 落盘 | 自动化验证（integration） | `uv run pytest tests/integration/test_index_repair_cli.py` | 字段齐全、`--kb` 生效、部分失败 exit 1 且 `error` 非空；先 rebuild 再 repair 后 `last_rebuild` 与 `last_repair` 并存；失败 repair 后 state 不变；verify-error 分支在 `--format json`（不带 `--json`）下仍输出 JSON 且 exit 1；table 模式含 duplicate/unreadable 列表与两种 noop 文案 |
 | A14 | `index status` 输出 `last_repair` | 自动化验证（unit + integration） | `uv run pytest tests/unit/test_index_status_payload.py tests/integration/test_index_status_persist.py` | 两处精确集合断言含 `last_repair`；repair 后 status 出现该字段 |
@@ -334,3 +334,6 @@ jfox index repair [--kb X] [--format json]
    glob 非递归（`note.py:1193-1218`）。位于自建子目录 / 嵌套目录的 `.md` 会被 verify 计入 missing，
    repair 时落 `failed(stage="index", error="file not found")` 而非 repaired。
    本次不改 `find_note_file`、也不让 verify 透传路径（避免扩范围）；实测真实 KB 无嵌套目录，今日零影响。
+7. **duplicate id 不被排除出差集（D5）**：verify 的 `duplicate_ids` 只是单列提示；重复 id 若未入索引
+   仍会出现在 `missing_from_index`，repair 按 `find_note_file` 返回的第一个文件索引
+   （与 rebuild 的 last-wins 歧义一致）；用户仍需按 `duplicate_ids` 自行解决重复文件。

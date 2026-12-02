@@ -68,14 +68,15 @@ class TestPlanRepair:
             plan_repair({"error": "Notes directory not found"}, embedding_available=True)
 
     def test_duplicate_and_unreadable_pass_through(self):
+        """钉住 D5 实际行为：verify 不把 duplicate 排除出差集，重复 id 在 missing 时按普通 missing 索引。"""
         dup = [{"id": "d1", "files": ["p1", "p2"]}]
         plan = plan_repair(
-            _verify(missing=["a"], duplicate_ids=dup, unreadable_files=["u.md"]),
+            _verify(missing=["a", "d1"], duplicate_ids=dup, unreadable_files=["u.md"]),
             embedding_available=True,
         )
-        assert plan.duplicate_ids == dup
+        assert plan.to_index == ["a", "d1"]  # 重复 id 照常进修复（取 find_note_file 首个文件）
+        assert plan.duplicate_ids == dup  # 仍原样透传供用户自行解决
         assert plan.unreadable_files == ["u.md"]
-        assert "d1" not in plan.to_index
         assert "u.md" not in plan.to_index
 
     def test_missing_keys_default_to_empty(self):
