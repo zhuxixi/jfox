@@ -75,6 +75,14 @@ class TestRemoveDocumentsLot:
 
         assert bm25._pending_ops == [("remove", "a", "", None)]
 
+    def test_duplicate_ids_remove_once(self, bm25):
+        bm25.add_documents_batch([("a", "alpha"), ("b", "beta"), ("c", "gamma")])
+        bm25._save = MagicMock(return_value=True)
+
+        assert bm25.remove_documents_batch(["a", "a", "c"]) is True
+        assert bm25.doc_ids == ["b"]
+        bm25._save.assert_called_once()
+
     def test_save_failure_rolls_back_memory_and_pending(self, bm25):
         bm25.add_documents_batch([("a", "alpha"), ("b", "beta"), ("c", "gamma")])
         saved_docs = list(bm25.documents)
@@ -91,3 +99,22 @@ class TestRemoveDocumentsLot:
         assert bm25.doc_types == saved_types
         assert bm25.doc_mapping == saved_mapping
         assert len(bm25._pending_ops) == pending_len
+
+    def test_save_failure_restores_write_version_token(self, bm25):
+        """save 失败回滚时，_loaded_write_version 令牌须恢复到批次前值（#396 issue-1）。"""
+        bm25.add_documents_batch([("a", "alpha"), ("b", "beta")])
+        saved_bm25 = bm25.bm25
+        saved_needs_rebuild = bm25.needs_rebuild
+        saved_version = bm25._loaded_write_version
+
+        def save_bumps_token_then_fails():
+            bm25._loaded_write_version = saved_version + 1
+            return False
+
+        bm25._save = MagicMock(side_effect=save_bumps_token_then_fails)
+
+        assert bm25.remove_documents_batch(["a"]) is False
+
+        assert bm25._loaded_write_version == saved_version
+        assert bm25.bm25 is saved_bm25
+        assert bm25.needs_rebuild == saved_needs_rebuild

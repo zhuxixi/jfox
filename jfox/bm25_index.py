@@ -736,7 +736,8 @@ class BM25Index:
             return True
 
         with self._mem_lock:
-            present = [nid for nid in note_ids if nid in self.doc_mapping]
+            # 去重且保序：重复 id 会让降序索引循环 pop 到过期索引，误删未请求的文档
+            present = list(dict.fromkeys(nid for nid in note_ids if nid in self.doc_mapping))
             if not present:
                 return True
 
