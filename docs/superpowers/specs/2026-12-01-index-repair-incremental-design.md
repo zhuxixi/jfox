@@ -5,8 +5,8 @@ Revised: qwen-token-plan-individual-cn/qwen4-max (selected) · qwen-token-plan-i
 Revised: qwen-token-plan-individual-cn/qwen4-max (selected) · qwen-token-plan-individual-cn/qwen4-max (physical) @ 2026-12-01T09:05:00+08:00
 Revised: qwen-token-plan-individual-cn/qwen4-max (selected) · qwen-token-plan-individual-cn/qwen4-max (physical) @ 2026-12-01T09:20:00+08:00
 
-Issue: https://github.com/zhuxixi/jfox/issues/387
-Follow-up: https://github.com/zhuxixi/jfox/issues/616（BM25 自身对账，本次不做）
+Issue: <https://github.com/zhuxixi/jfox/issues/387>
+Follow-up: <https://github.com/zhuxixi/jfox/issues/616>（BM25 自身对账，本次不做）
 
 ## 1. 背景与目标
 
