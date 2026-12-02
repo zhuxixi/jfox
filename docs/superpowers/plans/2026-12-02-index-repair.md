@@ -20,7 +20,7 @@
 - BM25 喂入拼接固定 `f"{note.title} {note.content}"`（空格，对齐 `note.py:187/766`、`performance.py:277`）；向量侧沿用 `add_note()` 内部的换行拼接，不改。
 - `success:false` 必带非空顶层 `error`；`success:true` 不含 `error` 键。
 - 任何 BM25 批量写都必须走既有 `_save()`（含乐观并发控制），禁止直写文件。
-- 新建测试文件名**不得含** `vector` / `embedding` / `semantic` / `batch` / `search` / `suggest` / `query` / `bulk`——`tests/conftest.py:296-311` 按文件名自动打 `embedding` / `slow` / `bulk` 标记，会让 Fast CI 跳过或超时。测试函数名同样避开这些词。
+- 新建测试文件名与测试函数名**不得含** `vector` / `embedding` / `semantic` / `batch` / `search` / `suggest` / `query` / `bulk` / `large` / `many`——`tests/conftest.py:296-311` 按 nodeid（路径 + 类名 + 函数名）自动打 `embedding` / `slow` / `bulk` 标记，Fast CI 的 `-m "not embedding and not slow"` 会直接跳过它们（已验证：`test_bm25_batch.py` 在该过滤下 12 个全部 deselected）。用 `encode` / `store` / `lot` / `many` 等替代。既有文件 `test_bm25_batch.py` 只作回归运行、不改名。
 - Python 行宽 100（black/ruff）；改动 md 过 `npx --yes markdownlint-cli2`；`git add` 按文件 stage，禁止 `git add -A`；commit message 英文 conventional 格式。
 - 不碰 `Indexer.index_all()` / `index_note()` / `rebuild` / `rebuild-bm25` 的现有行为；不碰 `find_note_file()`。
 
@@ -31,14 +31,14 @@
 **Files:**
 
 - Modify: `jfox/bm25_index.py`（在 `add_documents_batch()` 之后、`search()` 之前插入）
-- Test: `tests/unit/test_bm25_remove_many.py`（新建）
+- Test: `tests/unit/test_bm25_remove_lot.py`（新建）
 
 **Interfaces:**
 
 - Consumes: `self._mem_lock`、`self.documents` / `doc_ids` / `doc_types` / `doc_mapping` / `bm25` / `_pending_ops` / `needs_rebuild` / `_loaded_write_version`、`_rebuild_index()`、`_save()`
 - Produces: `remove_documents_batch(self, note_ids: List[str]) -> bool`——`True` 已落盘；`False` 未落盘且已回滚。空列表或全部 id 不存在 → `True` 且零 rebuild / 零 save。
 
-- [ ] **Step 1: 写失败测试**（新建 `tests/unit/test_bm25_remove_many.py`，完整内容）
+- [ ] **Step 1: 写失败测试**（新建 `tests/unit/test_bm25_remove_lot.py`，完整内容）
 
 ```python
 """BM25Index.remove_documents_batch() 单元测试（#387：孤儿批量清理只 1 次 rebuild + 1 次 save）。"""
@@ -136,7 +136,7 @@ class TestRemoveDocumentsBatch:
 
 - [ ] **Step 2: 运行确认失败**
 
-Run: `uv run --extra dev --extra embed pytest tests/unit/test_bm25_remove_many.py -q`
+Run: `uv run --extra dev --extra embed pytest tests/unit/test_bm25_remove_lot.py -q`
 Expected: FAIL — `AttributeError: 'BM25Index' object has no attribute 'remove_documents_batch'`
 
 - [ ] **Step 3: 实现**（插入到 `jfox/bm25_index.py` 的 `add_documents_batch()` 结束之后，`search()` 之前）
@@ -210,7 +210,7 @@ Expected: FAIL — `AttributeError: 'BM25Index' object has no attribute 'remove_
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `uv run --extra dev --extra embed pytest tests/unit/test_bm25_remove_many.py -q`
+Run: `uv run --extra dev --extra embed pytest tests/unit/test_bm25_remove_lot.py -q`
 Expected: 7 passed
 
 - [ ] **Step 5: 回归既有 BM25 单测**
@@ -221,7 +221,7 @@ Expected: 全部 passed（未改动 `add_documents_batch` / `_save`）
 - [ ] **Step 6: Commit**
 
 ```bash
-git add jfox/bm25_index.py tests/unit/test_bm25_remove_many.py
+git add jfox/bm25_index.py tests/unit/test_bm25_remove_lot.py
 git commit -m "feat(bm25): add remove_documents_batch for one-shot orphan cleanup (#387)"
 ```
 
@@ -232,14 +232,14 @@ git commit -m "feat(bm25): add remove_documents_batch for one-shot orphan cleanu
 **Files:**
 
 - Modify: `jfox/vector_store.py:262-275`（紧随 `delete_note()` 之后）
-- Test: `tests/unit/test_store_delete_many.py`（新建）
+- Test: `tests/unit/test_store_delete_lot.py`（新建）
 
 **Interfaces:**
 
 - Consumes: `self.collection`（Chroma collection，有 `.delete(ids=[...])`）
 - Produces: `delete_notes_batch(self, note_ids: List[str]) -> bool`——一次 `collection.delete(ids=...)`；空列表 `True` 且**不触发 `init()`**；异常 `False` 不抛。
 
-- [ ] **Step 1: 写失败测试**（新建 `tests/unit/test_store_delete_many.py`，完整内容）
+- [ ] **Step 1: 写失败测试**（新建 `tests/unit/test_store_delete_lot.py`，完整内容）
 
 ```python
 """VectorStore.delete_notes_batch() 单元测试（#387：孤儿向量一次批量删除）。"""
@@ -288,7 +288,7 @@ class TestDeleteNotesBatch:
 
 - [ ] **Step 2: 运行确认失败**
 
-Run: `uv run --extra dev --extra embed pytest tests/unit/test_store_delete_many.py -q`
+Run: `uv run --extra dev --extra embed pytest tests/unit/test_store_delete_lot.py -q`
 Expected: FAIL — `AttributeError: 'VectorStore' object has no attribute 'delete_notes_batch'`
 
 - [ ] **Step 3: 实现**（紧随 `delete_note()` 之后）
@@ -318,13 +318,13 @@ Expected: FAIL — `AttributeError: 'VectorStore' object has no attribute 'delet
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `uv run --extra dev --extra embed pytest tests/unit/test_store_delete_many.py -q`
+Run: `uv run --extra dev --extra embed pytest tests/unit/test_store_delete_lot.py -q`
 Expected: 4 passed
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add jfox/vector_store.py tests/unit/test_store_delete_many.py
+git add jfox/vector_store.py tests/unit/test_store_delete_lot.py
 git commit -m "feat(vector_store): add delete_notes_batch for orphan cleanup (#387)"
 ```
 
@@ -372,7 +372,7 @@ def _verify(missing=None, orphaned=None, **extra):
 
 
 class TestPlanRepair:
-    def test_missing_only_with_embedding(self):
+    def test_missing_only_when_encode_available(self):
         plan = plan_repair(_verify(missing=["a", "b"]), embedding_available=True)
         assert plan.to_index == ["a", "b"]
         assert plan.to_remove == []
@@ -396,18 +396,18 @@ class TestPlanRepair:
         assert plan.noop is True
         assert plan.to_index == [] and plan.to_remove == []
 
-    def test_no_embedding_moves_missing_to_skipped(self):
+    def test_no_encode_moves_missing_to_skipped(self):
         plan = plan_repair(_verify(missing=["a", "b"]), embedding_available=False)
         assert plan.to_index == []
         assert plan.skipped_no_embedding == ["a", "b"]
         assert plan.noop is False  # 有 skipped 不算 noop
 
-    def test_no_embedding_still_removes_orphans(self):
+    def test_no_encode_still_removes_orphans(self):
         plan = plan_repair(_verify(missing=["a"], orphaned=["x"]), embedding_available=False)
         assert plan.to_remove == ["x"]
         assert plan.skipped_no_embedding == ["a"]
 
-    def test_no_embedding_orphan_zero_is_not_noop(self):
+    def test_no_encode_orphan_zero_is_not_noop(self):
         """本机真实形态：无编码能力 + orphan=0 + missing 非空 → 不得判 noop（R2-G1）。"""
         plan = plan_repair(_verify(missing=["a"]), embedding_available=False)
         assert plan.noop is False
@@ -772,7 +772,7 @@ class TestExecuteRepair:
         assert report.duplicate_ids == [{"id": "d"}]
         assert report.unreadable_files == ["u.md"]
 
-    def test_orphan_removal_does_not_load_embedding(self, monkeypatch, patched_note_loader):
+    def test_orphan_removal_does_not_call_encode(self, monkeypatch, patched_note_loader):
         """A3：orphan 路径纯 ID 删除，backend.encode 必须零调用。"""
         encode = MagicMock()
         monkeypatch.setattr("jfox.embedding_backend.get_backend", lambda: SimpleNamespace(encode=encode))
@@ -836,7 +836,7 @@ class TestExecuteRepair:
         assert report.failed[0]["stage"] == "index"
         assert "encode failed" in report.failed[0]["error"]
 
-    def test_vector_delete_failure_marks_whole_batch_failed(self, patched_note_loader):
+    def test_store_delete_failure_marks_whole_lot_failed(self, patched_note_loader):
         vs, bm = FakeVectorStore(), FakeBM25()
         vs.delete_ok = False
         plan = RepairPlan(to_remove=["x", "y"])
@@ -849,7 +849,7 @@ class TestExecuteRepair:
         # 向量删失败时 BM25 仍同步删，避免幽灵关键词结果
         assert bm.removed == [["x", "y"]]
 
-    def test_bm25_add_failure_keeps_vector_fixes(self, patched_note_loader):
+    def test_bm25_add_failure_keeps_store_fixes(self, patched_note_loader):
         vs, bm = FakeVectorStore(), FakeBM25()
         bm.add_ok = False
         plan = RepairPlan(to_index=["a"])
@@ -1137,7 +1137,7 @@ class TestRepairCli:
         v = runner.invoke(app, ["index", "verify", "--kb", cli.kb_name, "--json"])
         assert json.loads(v.output)["healthy"] is True
 
-    def test_no_embedding_skips_missing_but_still_writes_state(self, cli):
+    def test_no_encode_skips_missing_but_still_writes_state(self, cli):
         """无编码能力：missing 全进 skipped、noop:false、success:true。"""
         _reset_global_config_cache()
         nid = _add_note(cli, "skip-me", "body")
@@ -1223,7 +1223,7 @@ class TestRepairCli:
         assert "向量差集已一致" in r.output
         assert "BM25" in r.output  # 固定覆盖范围提示
 
-    def test_table_mode_no_embedding_wording(self, cli):
+    def test_table_mode_no_encode_wording(self, cli):
         _reset_global_config_cache()
         nid = _add_note(cli, "skip-table", "body")
         from jfox.config import use_kb
@@ -1511,7 +1511,7 @@ git commit -m "docs(index): document index repair and last_repair contract (#387
 
 - [ ] **Step 1: 本 issue 相关全部测试**
 
-Run: `uv run --extra dev --extra embed pytest tests/unit/test_bm25_remove_many.py tests/unit/test_store_delete_many.py tests/unit/test_index_repair_plan.py tests/unit/test_index_repair_execute.py tests/unit/test_index_repair_report.py tests/unit/test_index_state.py tests/unit/test_index_status_payload.py tests/integration/test_index_repair_cli.py tests/integration/test_index_status_persist.py tests/test_json_schema_contract.py tests/unit/schema_contract/ tests/integration/test_cli_reference_generation.py -q`
+Run: `uv run --extra dev --extra embed pytest tests/unit/test_bm25_remove_lot.py tests/unit/test_store_delete_lot.py tests/unit/test_index_repair_plan.py tests/unit/test_index_repair_execute.py tests/unit/test_index_repair_report.py tests/unit/test_index_state.py tests/unit/test_index_status_payload.py tests/integration/test_index_repair_cli.py tests/integration/test_index_status_persist.py tests/test_json_schema_contract.py tests/unit/schema_contract/ tests/integration/test_cli_reference_generation.py -q`
 Expected: 全部 passed
 
 - [ ] **Step 2: Fast CI 等价命令**（本地全量，约 3–5 分钟）
@@ -1542,9 +1542,9 @@ Expected: 无错误
 | A1 | 3 | `test_index_repair_plan.py` |
 | A2 | 3, 5 | `test_index_repair_plan.py`、`test_index_repair_execute.py` |
 | A3 | 5 | `test_index_repair_execute.py` |
-| A4 | 1 | `test_bm25_remove_many.py` |
-| A5 | 1 | `test_bm25_remove_many.py` |
-| A6 | 2 | `test_store_delete_many.py` |
+| A4 | 1 | `test_bm25_remove_lot.py` |
+| A5 | 1 | `test_bm25_remove_lot.py` |
+| A6 | 2 | `test_store_delete_lot.py` |
 | A7 | 5 | `test_index_repair_execute.py` |
 | A8 | 3, 5 | `test_index_repair_plan.py`、`test_index_repair_execute.py` |
 | A9 | 5 | `test_index_repair_execute.py` |
