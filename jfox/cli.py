@@ -3145,8 +3145,6 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
 
             if output_format == "json":
                 print(output_json(result))
-                if not result["success"]:
-                    raise typer.Exit(1)
             else:
                 if result["success"]:
                     console.print("[green]✓[/green] Index repair finished")
@@ -3200,6 +3198,10 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                 console.print(
                     "[dim]BM25 自身漂移不在本次覆盖范围，见 `jfox index bm25-status`[/dim]"
                 )
+
+            # D12：success:false → exit 1，与输出格式无关（JSON 先打印再退出）
+            if not result["success"]:
+                raise typer.Exit(1)
 
         else:
             console.print(
