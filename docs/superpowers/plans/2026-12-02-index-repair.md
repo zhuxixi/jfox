@@ -363,7 +363,7 @@ def _verify(missing=None, orphaned=None, **extra):
         "unreadable_files": [],
         "duplicate_ids": [],
         "missing_from_index": list(missing or []),
-        "orphaned_in_index": list(orphaned []),
+        "orphaned_in_index": list(orphaned or []),
         "healthy": not missing and not orphaned,
         "checked": "vector_store",
     }
