@@ -1,0 +1,91 @@
+"""plan_repair 纯函数单测（#387：verify 差集 → 修复计划分类）。"""
+
+import pytest
+
+from jfox.indexer import RepairPlan, plan_repair  # noqa: F401 — 验证 RepairPlan 可导出
+
+
+def _verify(missing=None, orphaned=None, **extra):
+    base = {
+        "total_files": 3,
+        "valid_files": 3,
+        "unique_ids": 3,
+        "total_indexed": 3,
+        "unreadable_files": [],
+        "duplicate_ids": [],
+        "missing_from_index": list(missing or []),
+        "orphaned_in_index": list(orphaned or []),
+        "healthy": not missing and not orphaned,
+        "checked": "vector_store",
+    }
+    base.update(extra)
+    return base
+
+
+class TestPlanRepair:
+    def test_missing_only_when_encode_available(self):
+        plan = plan_repair(_verify(missing=["a", "b"]), embedding_available=True)
+        assert plan.to_index == ["a", "b"]
+        assert plan.to_remove == []
+        assert plan.skipped_no_embedding == []
+        assert plan.noop is False
+
+    def test_orphaned_only(self):
+        plan = plan_repair(_verify(orphaned=["x"]), embedding_available=True)
+        assert plan.to_index == []
+        assert plan.to_remove == ["x"]
+        assert plan.noop is False
+
+    def test_mixed(self):
+        plan = plan_repair(_verify(missing=["a"], orphaned=["x"]), embedding_available=True)
+        assert plan.to_index == ["a"]
+        assert plan.to_remove == ["x"]
+        assert plan.noop is False
+
+    def test_empty_diff_is_noop(self):
+        plan = plan_repair(_verify(), embedding_available=True)
+        assert plan.noop is True
+        assert plan.to_index == [] and plan.to_remove == []
+
+    def test_no_encode_moves_missing_to_skipped(self):
+        plan = plan_repair(_verify(missing=["a", "b"]), embedding_available=False)
+        assert plan.to_index == []
+        assert plan.skipped_no_embedding == ["a", "b"]
+        assert plan.noop is False  # 有 skipped 不算 noop
+
+    def test_no_encode_still_removes_orphans(self):
+        plan = plan_repair(_verify(missing=["a"], orphaned=["x"]), embedding_available=False)
+        assert plan.to_remove == ["x"]
+        assert plan.skipped_no_embedding == ["a"]
+
+    def test_no_encode_orphan_zero_is_not_noop(self):
+        """本机真实形态：无编码能力 + orphan=0 + missing 非空 → 不得判 noop（R2-G1）。"""
+        plan = plan_repair(_verify(missing=["a"]), embedding_available=False)
+        assert plan.noop is False
+
+    def test_error_raises_value_error(self):
+        with pytest.raises(ValueError, match="Notes directory not found"):
+            plan_repair({"error": "Notes directory not found"}, embedding_available=True)
+
+    def test_duplicate_and_unreadable_pass_through(self):
+        dup = [{"id": "d1", "files": ["p1", "p2"]}]
+        plan = plan_repair(
+            _verify(missing=["a"], duplicate_ids=dup, unreadable_files=["u.md"]),
+            embedding_available=True,
+        )
+        assert plan.duplicate_ids == dup
+        assert plan.unreadable_files == ["u.md"]
+        assert "d1" not in plan.to_index
+        assert "u.md" not in plan.to_index
+
+    def test_missing_keys_default_to_empty(self):
+        plan = plan_repair({"missing_from_index": ["a"]}, embedding_available=True)
+        assert plan.to_remove == []
+        assert plan.duplicate_ids == []
+        assert plan.unreadable_files == []
+
+    def test_archived_note_id_stays_in_missing_not_orphan(self):
+        """D4：archived 是 frontmatter 软删除，文件仍在；其 id 出现在 missing 时按普通 missing 处理。"""
+        plan = plan_repair(_verify(missing=["archived-1"]), embedding_available=True)
+        assert plan.to_index == ["archived-1"]
+        assert plan.to_remove == []

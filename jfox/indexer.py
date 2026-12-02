@@ -36,6 +36,18 @@ class IndexStats:
     errors: List[str] = field(default_factory=list)
 
 
+@dataclass
+class RepairPlan:
+    """#387 增量修复计划：由 verify 差集分类得出，纯数据，不含 IO。"""
+
+    to_index: List[str] = field(default_factory=list)  # 需重嵌的 note id
+    to_remove: List[str] = field(default_factory=list)  # 需删除的孤儿 id
+    skipped_no_embedding: List[str] = field(default_factory=list)  # 无编码能力时跳过
+    duplicate_ids: List[Dict[str, Any]] = field(default_factory=list)
+    unreadable_files: List[str] = field(default_factory=list)
+    noop: bool = False
+
+
 class NoteEventHandler(FileSystemEventHandler):
     """
     Handles file system events for note files.
@@ -337,6 +349,41 @@ class Indexer:
             "healthy": not missing_from_index and not orphaned_in_index,
             "checked": "vector_store",
         }
+
+
+def plan_repair(verification: Dict[str, Any], embedding_available: bool) -> RepairPlan:
+    """把 verify_index() 的结果分类为修复计划（#387，纯函数：不读磁盘、不碰索引、不加载模型）。
+
+    Args:
+        verification: verify_index() 的返回 dict
+        embedding_available: 语义组件是否可用；False 时 missing 全部进 skipped_no_embedding
+
+    Returns:
+        RepairPlan
+
+    Raises:
+        ValueError: verification 含 "error" 键（目录不可读等执行错误）
+    """
+    if verification.get("error"):
+        raise ValueError(str(verification["error"]))
+
+    missing = list(verification.get("missing_from_index") or [])
+    to_remove = list(verification.get("orphaned_in_index") or [])
+
+    if embedding_available:
+        to_index, skipped = missing, []
+    else:
+        to_index, skipped = [], missing
+
+    return RepairPlan(
+        to_index=to_index,
+        to_remove=to_remove,
+        skipped_no_embedding=skipped,
+        duplicate_ids=list(verification.get("duplicate_ids") or []),
+        unreadable_files=list(verification.get("unreadable_files") or []),
+        # 无编码能力时 missing 全进 skipped：此时不是「索引已一致」，不得判 noop
+        noop=not to_index and not to_remove and not skipped,
+    )
 
 
 class IndexerDaemon:
