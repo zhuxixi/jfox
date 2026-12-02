@@ -132,9 +132,11 @@ class TestRepairCli:
         data = json.loads(r.output)
         assert data == {"success": False, "error": "Notes directory not found"}
 
-    @pytest.mark.embedding
-    def test_failed_repair_exit_1_and_state_unchanged(self, cli, monkeypatch):
-        """A13：BM25 批量写失败 → success:false + error 非空 + exit 1；state 不被覆盖。"""
+    def test_failed_repair_exit_1_and_state_unchanged(self, cli):
+        """A13：BM25 批量写失败 → success:false + error 非空 + exit 1；state 不被覆盖。
+
+        encode-free：mock 成功路径直到 BM25 批量写，不加载模型，Fast CI 可选中。
+        """
         _reset_global_config_cache()
         nid = _add_note(cli, "fail-me", "body")
         from jfox.config import use_kb
@@ -144,7 +146,11 @@ class TestRepairCli:
 
             VectorStore().delete_note(nid)
 
-        with patch("jfox.bm25_index.BM25Index.add_documents_batch", return_value=False):
+        with (
+            patch("jfox.embedding_backend.is_embedding_service_available", return_value=True),
+            patch("jfox.vector_store.VectorStore.add_or_update_note", return_value=True),
+            patch("jfox.bm25_index.BM25Index.add_documents_batch", return_value=False),
+        ):
             r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name, "--json"])
         assert r.exit_code == 1
         data = json.loads(r.output)
@@ -155,9 +161,8 @@ class TestRepairCli:
         # 失败路径不写 state
         assert _load_state(cli.kb_name) is None
 
-    @pytest.mark.embedding
     def test_table_mode_partial_failure_exits_1(self, cli):
-        """D12：table 模式部分失败同样 exit 1（与 --format json 一致）。"""
+        """D12：table 模式部分失败同样 exit 1（与 --format json 一致）；encode-free。"""
         _reset_global_config_cache()
         nid = _add_note(cli, "fail-table", "body")
         from jfox.config import use_kb
@@ -167,10 +172,22 @@ class TestRepairCli:
 
             VectorStore().delete_note(nid)
 
-        with patch("jfox.bm25_index.BM25Index.add_documents_batch", return_value=False):
+        with (
+            patch("jfox.embedding_backend.is_embedding_service_available", return_value=True),
+            patch("jfox.vector_store.VectorStore.add_or_update_note", return_value=True),
+            patch("jfox.bm25_index.BM25Index.add_documents_batch", return_value=False),
+        ):
             r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name])
         assert r.exit_code == 1
         assert "repair finished with 1 failed entry(ies)" in r.output
+
+    def test_execute_abort_emits_json_error(self, cli):
+        """execute_repair 抛异常 → JSON 错误契约 repair aborted，exit 1（不逃逸 traceback）。"""
+        _reset_global_config_cache()
+        with patch("jfox.indexer.execute_repair", side_effect=RuntimeError("boom")):
+            r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name, "--format", "json"])
+        assert r.exit_code == 1
+        assert json.loads(r.output) == {"success": False, "error": "repair aborted: boom"}
 
     def test_table_mode_shows_two_noop_wordings(self, cli):
         _reset_global_config_cache()
