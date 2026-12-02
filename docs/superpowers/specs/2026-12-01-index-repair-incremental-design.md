@@ -43,7 +43,7 @@ embedding 模型后维度不匹配（#161），但日常的漏索引与孤儿数
 | D2 | 对账口径 | 只用 `verify_index()` 的向量差集 | 用户已确认 A 方案；BM25 对账拆 #616 |
 | D3 | 批量层形态 | 对称补两个批量 API（`BM25Index.remove_documents_batch` + `VectorStore.delete_notes_batch`） | 改动局部、语义对称、各自可独立测；混合场景多一次落盘（~1.1 s）相对 20 分钟可忽略。用户已确认 |
 | D4 | archived 笔记 | 计入 missing，**不当孤儿** | archived 是 frontmatter 软删除（`models.py:81`），文件留在原地；`verify_index()` 与 `index_all()` 均不过滤，`rebuild` 用 `include_archived=True` |
-| D5 | duplicate / unreadable | 原样透传进报告；unreadable 不参与修复 | verify 把 duplicate 单列但**不**将其排除出差集——重复 id 若未入索引会出现在 missing_from_index，repair 会按 find_note_file 返回的第一个文件索引（与 rebuild 的 last-wins 歧义一致）；duplicate_ids 原样透传供用户自行解决。unreadable 文件不产生 id，天然不参与修复。 |
+| D5 | duplicate / unreadable | 原样透传进报告；unreadable 不参与修复 | verify 把 duplicate 单列但**不**将其排除出差集——重复 id 若未入索引会出现在 missing_from_index，repair 会按 find_note_file 返回的第一个文件索引（与 rebuild 的 last-wins 同属任意选择，二者可能选中不同文件）；duplicate_ids 原样透传供用户自行解决。unreadable 文件不产生 id，天然不参与修复。 |
 | D6 | 无编码能力（#519） | 只清 orphan，missing 全部进 `skipped_no_embedding` | 绝不删除或清空既有向量行，遵守 `add_or_update_note()` 的 #519 不变量 |
 | D7 | 输入来源 | verify 差集 + `NoteManager.find_note_file()` 定位文件 | 绕开 `list_notes(limit=10000)`（#563）；定位面窄于 verify 的 rglob，保证边界见 §10.6 |
 | D8 | 执行顺序 | 先清 orphan，再补 missing | 差集保证两集合不相交；先删后补避免同 id 顺序歧义 |
@@ -221,7 +221,7 @@ jfox index repair [--kb X] [--format json]
 | 单条编码失败 | 记 failed 继续 | 同上 |
 | Chroma 批量删除失败 | 整批记 failed | `failed[{id:null, stage:"vector_remove"}]` |
 | BM25 批量失败 | 不回滚向量，标 `bm25_saved:false` | `failed[{id:null, stage:"bm25_*"}]` |
-| duplicate / unreadable | 不修复，透传 | 对应字段原样列出 |
+| duplicate / unreadable | 不猜文件：unreadable 不修复；duplicate 若在 missing 按普通 missing 索引（取 find_note_file 首个） | 对应字段原样列出 |
 
 **失败输出形状**：任何 `success:false` 都必带非空顶层 `error`（见 §4.4 `to_dict()`），满足
 `docs/json-schemas.md` 分流规则与 `tests/test_json_schema_contract.py` 的 `assert_json_shape`。
@@ -336,4 +336,4 @@ jfox index repair [--kb X] [--format json]
    本次不改 `find_note_file`、也不让 verify 透传路径（避免扩范围）；实测真实 KB 无嵌套目录，今日零影响。
 7. **duplicate id 不被排除出差集（D5）**：verify 的 `duplicate_ids` 只是单列提示；重复 id 若未入索引
    仍会出现在 `missing_from_index`，repair 按 `find_note_file` 返回的第一个文件索引
-   （与 rebuild 的 last-wins 歧义一致）；用户仍需按 `duplicate_ids` 自行解决重复文件。
+   （与 rebuild 的 last-wins 同属任意选择，二者可能选中不同文件）；用户仍需按 `duplicate_ids` 自行解决重复文件。
