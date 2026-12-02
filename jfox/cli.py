@@ -207,7 +207,19 @@ def _index_status_payload(vs_stats: dict, bm25_stats: dict, state: Optional[dict
         "vector_store": vs_stats,
         "bm25_indexed": bm25_stats.get("indexed", 0),
         "last_rebuild": (state or {}).get("last_rebuild"),
+        "last_repair": (state or {}).get("last_repair"),
     }
+
+
+def _print_repair_id_list(label: str, ids: List[str]) -> None:
+    """repair table 输出的 id 列表（最多 5 条，与 verify 一致）。"""
+    if not ids:
+        return
+    console.print(f"\n[green]{label} ({len(ids)}):[/green]")
+    for nid in ids[:5]:
+        console.print(f"  - {nid}")
+    if len(ids) > 5:
+        console.print(f"  ... and {len(ids) - 5} more")
 
 
 def _embed_warning_payload(engine) -> dict:
@@ -2933,6 +2945,10 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                 )
                 table.add_row("BM25 Indexed", str(payload["bm25_indexed"]))
                 table.add_row("Last Rebuild", str(payload["last_rebuild"] or "Never"))
+                table.add_row(
+                    "Last Repair",
+                    str(payload.get("last_repair") or "Never"),
+                )
                 console.print(table)
 
         elif action == "rebuild":
@@ -3080,10 +3096,115 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                     for nid in verification["orphaned_in_index"][:5]:
                         console.print(f"  - {nid}")
 
+        elif action == "repair":
+            from .bm25_index import get_bm25_index
+            from .embedding_backend import is_embedding_service_available
+            from .index_state import (
+                build_repair_state,
+                load_index_state,
+                merge_repair_state,
+                save_index_state,
+            )
+            from .indexer import execute_repair, plan_repair
+
+            verification = indexer.verify_index()
+            try:
+                plan = plan_repair(verification, is_embedding_service_available())
+            except ValueError as e:
+                # 本分支内按 output_format 发射 JSON：通用处理器只认 --json 不认 --format json
+                if output_format == "json":
+                    print(output_json({"success": False, "error": str(e)}))
+                else:
+                    console.print(f"[red]✗[/red] {e}")
+                raise typer.Exit(1)
+
+            bm25_index = get_bm25_index()
+            try:
+                report = execute_repair(plan, indexer.vector_store, bm25_index, config)
+            except Exception as e:
+                # execute_repair 不捕获批量 API 抛出的异常；CLI 是契约边界，
+                # success:false 不得以 traceback 形式逃逸
+                if output_format == "json":
+                    print(output_json({"success": False, "error": f"repair aborted: {e}"}))
+                else:
+                    console.print(f"[red]✗[/red] repair aborted: {e}")
+                raise typer.Exit(1)
+            result = report.to_dict()
+
+            if result["success"]:
+                # 成功路径才落盘；merge 保证不丢 last_rebuild（#539 的 rebuild 留下的键）
+                save_index_state(
+                    merge_repair_state(
+                        load_index_state(config),
+                        build_repair_state(
+                            repaired=len(report.repaired), removed=len(report.removed)
+                        ),
+                    ),
+                    config,
+                )
+
+            if output_format == "json":
+                print(output_json(result))
+                if not result["success"]:
+                    raise typer.Exit(1)
+            else:
+                if result["success"]:
+                    console.print("[green]✓[/green] Index repair finished")
+                else:
+                    console.print(f"[red]✗[/red] {result['error']}")
+
+                console.print(f"  Repaired: {len(report.repaired)}")
+                console.print(f"  Removed:  {len(report.removed)}")
+                console.print(f"  Failed:   {len(report.failed)}")
+                console.print(f"  Skipped (no embedding): {len(report.skipped_no_embedding)}")
+
+                _print_repair_id_list("Repaired", report.repaired)
+                _print_repair_id_list("Removed", report.removed)
+                _print_repair_id_list("Skipped", report.skipped_no_embedding)
+                if report.failed:
+                    console.print("\n[yellow]Failed entries:[/yellow]")
+                    for f in report.failed[:5]:
+                        console.print(
+                            f"  - {f['stage']}: {f.get('id') or '(batch)'} — {f['error']}"
+                        )
+                    if len(report.failed) > 5:
+                        console.print(f"  ... and {len(report.failed) - 5} more")
+                if report.duplicate_ids:
+                    console.print(
+                        f"\n[yellow]Duplicate IDs ({len(report.duplicate_ids)}):[/yellow]"
+                    )
+                    for d in report.duplicate_ids[:5]:
+                        console.print(f"  - {d['id']}")
+                if report.unreadable_files:
+                    console.print(
+                        f"\n[yellow]Unreadable files ({len(report.unreadable_files)}):[/yellow]"
+                    )
+                    for p in report.unreadable_files[:5]:
+                        console.print(f"  - {p}")
+
+                # noop 文案分两种情形（R2-G1）
+                if report.noop:
+                    if not report.skipped_no_embedding:
+                        console.print("[green]向量差集已一致，无需修复[/green]")
+                        if report.duplicate_ids or report.unreadable_files:
+                            console.print(
+                                f"[yellow]另有 {len(report.duplicate_ids)} 条重复 id / "
+                                f"{len(report.unreadable_files)} 个不可读文件，见 `index verify`[/yellow]"
+                            )
+                elif not report.repaired and not report.removed and report.skipped_no_embedding:
+                    console.print(
+                        f"[yellow]无可执行的修复：{len(report.skipped_no_embedding)} 条 missing "
+                        f"因语义组件不可用被跳过（见 skipped_no_embedding）[/yellow]"
+                    )
+
+                console.print(
+                    "[dim]BM25 自身漂移不在本次覆盖范围，见 `jfox index bm25-status`[/dim]"
+                )
+
         else:
             console.print(
                 f"[red]Unknown action: {action}. "
-                "Use: status, rebuild, verify, rebuild-bm25, bm25-status[/red]"
+                "Use: status, rebuild, verify, repair, rebuild-bm25, bm25-status[/red]"
             )
             raise typer.Exit(1)
 
@@ -3091,7 +3212,7 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
 @app.command()
 def index(
     action: str = typer.Argument(
-        "status", help="操作: status, rebuild, verify, rebuild-bm25, bm25-status"
+        "status", help="操作: status, rebuild, verify, repair, rebuild-bm25, bm25-status"
     ),
     kb: Optional[str] = typer.Option(None, "--kb", "-k", help="目标知识库名称"),
     output_format: str = typer.Option("table", "--format", "-f", help="输出格式: json, table"),
