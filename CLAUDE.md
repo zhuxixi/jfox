@@ -68,7 +68,7 @@ Notes are Markdown files with YAML frontmatter stored under `~/.zettelkasten/<kb
 | `git_extractor.py` | Git 仓库数据提取器（ingest 功能） |
 | `model_downloader.py` | Embedding 模型下载与缓存管理 |
 | `note_index.py` | 笔记索引管理（文件名↔ID 映射） |
-| `indexer.py` | File monitoring (watchdog) + incremental indexing |
+| `indexer.py` | File monitoring (watchdog) + incremental indexing；`index repair` 的 plan/execute（#387）：`plan_repair` 纯函数把 `verify_index()` 差集分类成 `RepairPlan`（无 IO、不加载模型），`execute_repair` 按计划先批量清孤儿再逐条重嵌 missing |
 | `index_state.py` | 索引状态持久层（#539）：`.zk/index_state.json` 原子写；`index rebuild`/`rebuild-bm25`/`repair` 成功后落盘，`index status` 的 `last_rebuild`/`bm25_indexed`/`last_repair` 事实来源（watcher 内存计数器已删，status 只报持久化真实状态） |
 | `note.py` | Markdown file CRUD with YAML frontmatter |
 | `models.py` | `Note` data model with frontmatter serialization |
@@ -218,6 +218,7 @@ JFox ships as a Claude Code plugin. Two-tier structure:
 - backlinks 批量写回统一走 `note.apply_backlinks()` 窄写原语（#561/#562）：定位（快照钉住路径优先）→ 重读 fresh → 与快照序列化比对，发现并发分歧即本轮跳过（返回 `"skipped"` 属正常竞态非故障，下轮 rebuild 自愈）→ 零写入守卫 → 原子写；`index rebuild --backlinks` 不得用 `save_note` 从陈旧快照整条覆盖（曾静默吞并发 edit 的正文），调用方也别原地改快照的 `links`/`backlinks`（分歧检测以快照为比对基准）；rebuild JSON 统计含 `backlinks_skipped`
 - `HybridSearchEngine` 构造时仅对自取的 BM25 单例做一次 stale 检查并 reload（磁盘被其他进程写过则刷新快照）；显式传入的 `bm25_index` 实例归调用方所有、不隐式 reload——长驻进程须自行周期重建引擎或调 `check_stale_and_reload`（#391）
 - `jfox index verify` 以 frontmatter 真实 `id` 对账向量库，文件名格式无关——legacy `14位时间戳-6位微秒-slug` 文件名不再误报 orphan；frontmatter 缺 id/解析失败的文件计入 `unreadable_files` 不参与对账，同 id 多文件报 `duplicate_ids`（#407/#408）
+- `jfox index repair` 增量修复（#387）：吃 `verify` 差集做 plan/execute 两段——先批量清孤儿（`VectorStore.delete_notes_batch` 一次 collection.delete；`BM25Index.remove_documents_batch` 去重 id 后一次重建+落盘，失败锁内回滚），再逐条重嵌 missing；逐条失败不中断，BM25 同步失败不回滚向量侧已成功修复（report `success:false` 必带 error）；无语义组件时 missing 全进 `skipped_no_embedding` 不判 noop（orphan-only 可修，#519 降级语义）
 - CPU 默认 embedding 模型已从 `all-MiniLM-L6-v2`（384 维）切到 `BAAI/bge-small-zh-v1.5`（512 维，#442）：旧 KB 向量库维度不匹配时 search/add 显式告警不静默失败（`vector_store.last_dimension_warning`），按提示 `jfox index rebuild` 重建该 KB；CI 模型缓存 key 也随模型名（#453）
 - 语义组件缺失降级（#519）：无本地 sentence-transformers 且无 daemon 时，写路径降级继续——`save_note`/`update_note` typed catch `EmbedDependencyMissingError`（文件+BM25 照写、跳过向量索引），`update_note` 改走 `add_or_update_note` 守卫原语（服务不可用不删既有行），`index rebuild` 降级 BM25-only 不重置向量库，add/edit JSON 出 `semantic_index_warning`；读路径显式拒绝——search/query/suggest-links 的 semantic/hybrid 模式 exit 1 + 安装提示；`jfox status` JSON 含 `embedding` 探测节（local_package/daemon_running/service_available）
 - `jfox status` 的 `backend` 块 daemon 真相优先（#363/#593）：daemon 在跑即用 `/health` 自报值覆盖本地快照，新增 `backend.source`（`daemon`/`local`/`unloaded`）；`unloaded` 时 `dimension` 为 `null`（`get_daemon_status()` 不再缺省伪造 512），消费方勿假定 dimension 恒为 int
