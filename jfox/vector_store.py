@@ -274,6 +274,27 @@ class VectorStore:
             logger.error(f"Failed to delete note {note_id}: {e}")
             return False
 
+    def delete_notes_batch(self, note_ids: List[str]) -> bool:
+        """批量删除笔记（#387 索引修复的孤儿清理路径，一次 collection.delete 调用）
+
+        空列表直接返回 True 且不触发 init()；不存在的 id 由 Chroma 静默忽略。
+        """
+        if not note_ids:
+            return True
+
+        if self.collection is None:
+            self.init()
+
+        try:
+            collection = self.collection
+            assert collection is not None
+            collection.delete(ids=list(note_ids))
+            logger.debug(f"Deleted {len(note_ids)} notes from vector store")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to delete notes {note_ids[:5]}...: {e}")
+            return False
+
     def add_or_update_note(self, note: Note) -> bool:
         """添加或更新笔记（如果已存在则更新）"""
         # #519 不变量：编码成功前不得删除既有行。服务不可用时直接走 add_note

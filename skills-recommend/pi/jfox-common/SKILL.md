@@ -390,6 +390,7 @@ jfox graph --stats --json                    # 图谱指标（与 --orphans 互�
 jfox graph --orphans --json                  # 孤立笔记列表
 jfox index verify                            # 索引完整性验证
 jfox index rebuild                           # 重建索引
+jfox index repair                            # 按 verify 差集只修漏索引/孤儿（日常首选；切换 embedding 模型才用 rebuild）
 jfox inbox --json --limit <N>                # 未处理笔记
 ```
 

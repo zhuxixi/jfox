@@ -12,7 +12,7 @@ DOC = REPO_ROOT / "docs" / "json-schemas.md"
 
 def test_index_status_fields_documented():
     text = DOC.read_text(encoding="utf-8")
-    assert "`status`：`success, vector_store, bm25_indexed, last_rebuild`" in text
+    assert "`status`：`success, vector_store, bm25_indexed, last_rebuild, last_repair`" in text
 
 
 def test_index_status_dead_fields_removed_from_doc():

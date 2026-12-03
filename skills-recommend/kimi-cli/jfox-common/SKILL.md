@@ -325,6 +325,7 @@ jfox graph --stats --json
 jfox graph --orphans --json
 jfox index verify
 jfox index rebuild
+jfox index repair                                     # Fix only verify-reported gaps/orphans (preferred; rebuild only after switching embedding models)
 jfox inbox --json --limit <N>
 
 # Daemon

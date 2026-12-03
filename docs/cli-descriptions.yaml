@@ -82,7 +82,7 @@ commands:
   "jfox inbox":
     description: "Show fleeting notes and session notes that need attention."
   "jfox index":
-    description: "Inspect, rebuild, or verify the local note indexes."
+    description: "Inspect, rebuild, verify, or repair the local note indexes."
   "jfox ingest-log":
     description: "Import Git commit history from a repository as notes."
   "jfox init":

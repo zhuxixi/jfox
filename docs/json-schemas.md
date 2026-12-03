@@ -54,7 +54,7 @@ else:
 | `daily` | `success, date, total, notes[]` | 列表 `notes` | `{success, error}` |
 | `inbox` | `success, total, notes[]` | 列表 `notes` | `{success, error}` |
 | `suggest-links` | `success, content, total_suggestions, threshold, suggestions[]` + 可选 `warnings[]`（#519 降级为关键词匹配时） | 列表 `suggestions` | `{success, error}` |
-| `index <action>` | `rebuild`：`success, indexed, semantic_skipped, bm25_rebuilt, bm25_indexed[, backlinks_*]` + 可选 `warnings[]`（#519 无语义服务时 `semantic_skipped:true`、仅重建 BM25）；`rebuild-bm25`：`success, indexed`；`status`：`success, vector_store, bm25_indexed, last_rebuild`；`bm25-status`：`success, bm25_index{...}`；`verify`：`success`（语义见特殊语义说明）+ 透传字段 | 平铺 | `{success, error}`（错误分支需显式 `--json` 开启，见特殊语义说明） |
+| `index <action>` | `rebuild`：`success, indexed, semantic_skipped, bm25_rebuilt, bm25_indexed[, backlinks_*]` + 可选 `warnings[]`（#519 无语义服务时 `semantic_skipped:true`、仅重建 BM25）；`rebuild-bm25`：`success, indexed`；`status`：`success, vector_store, bm25_indexed, last_rebuild, last_repair`；`bm25-status`：`success, bm25_index{...}`；`verify`：`success`（语义见特殊语义说明）+ 透传字段；`repair`：`success, checked, noop, repaired[], removed[], failed[]{id,stage,error}, skipped_no_embedding[], duplicate_ids[], unreadable_files[], bm25_added, bm25_removed, bm25_saved` + 失败时 `error` | 平铺 | `{success, error}`（错误分支需显式 `--json` 开启，见特殊语义说明；**例外**：`repair` 的 verify-error 与 execute-abort 分支在 `--format json` 下也输出 JSON） |
 | `kb <action>` | `list`：`success, current, knowledge_bases[]`；`create/switch/use/remove/delete/rename`：`success, message`；`current/info`：`success, name, path, total_notes, by_type, created, last_used, description, is_current` | 平铺实体 | `{success, error}`（错误分支需显式 `--json` 开启，见特殊语义说明） |
 | `ingest-log` | `success, repo_path, commits_extracted, imported, failed, total`（空仓库带 `message`） | 平铺计数 | `{success, error}`；缺语义组件拒绝：`{success, code:"embed_dependency_missing", error}`（#519） |
 | `bulk-import` | `success, imported, failed, total`（`--json` 默认开启） | 平铺计数 | `{success, error}`；缺语义组件拒绝：`{success, code:"embed_dependency_missing", error}`（#519） |
@@ -158,10 +158,11 @@ else:
 3. **`index verify` 的 `success`**：表示「校验过程本身无执行错误」（如目录不可读）；索引数据是否健康看透传的 `healthy` 字段。`success:true, healthy:false` = 命令成功执行且发现数据不一致。
 4. **`backup verify` 的 `success` 与 `ok`**：同值。`ok` 是本轮统一前的原始字段，为兼容保留；新代码请读 `success`。
 5. **`kb` 错误分支的触发条件**：`kb` 的错误 JSON 由 `--json` 标志（`json_output`）触发；仅 `--format json` 不带 `--json` 时错误走 console 文本。这是全库 `json_output` 快捷方式约定的一部分。
-6. **`prompts config --set` 成功输出**：仅 console 确认文本，无 JSON 成功形状（失败时有 `{success, error}`）。
-7. **`prompts` 动作命令成功无 JSON**：`promote` 等五个动作命令成功时只输出 console 确认文本（历史行为，未纳入本轮统一范围）。
-8. **`candidates promote/reject` 正常失败无 `error` 键**：service 层拒绝（如校验不通过）返回 `{promoted:false, success:false, kb}`（promote，#584 起；reject 为 `{rejected:false, success:false}` 无 `kb`）而无 `error`；仅异常失败带 `error`。已知例外，后续版本收敛。
-9. **`update` 成功时的 `error` 键**：恒存在但成功时为空字符串 `""`——判断成败请以 `success` 布尔为准，勿以 `error` 是否为 `null` 判断。
+6. **`index repair` 的错误分支例外**：其余 `index` 动作的错误 JSON 由 `--json` 标志触发；`repair` 的 verify-error（目录不可读等）与 execute-abort（`repair aborted: …`）分支在 `--format json` 不带 `--json` 时同样输出 `{success:false, error}` 并 exit 1。`repair` 内部部分失败（`failed[]` 非空或 `bm25_saved:false`）走正常 JSON 输出，顶层 `success:false` 且 `error` 非空，退出码 1。
+7. **`prompts config --set` 成功输出**：仅 console 确认文本，无 JSON 成功形状（失败时有 `{success, error}`）。
+8. **`prompts` 动作命令成功无 JSON**：`promote` 等五个动作命令成功时只输出 console 确认文本（历史行为，未纳入本轮统一范围）。
+9. **`candidates promote/reject` 正常失败无 `error` 键**：service 层拒绝（如校验不通过）返回 `{promoted:false, success:false, kb}`（promote，#584 起；reject 为 `{rejected:false, success:false}` 无 `kb`）而无 `error`；仅异常失败带 `error`。已知例外，后续版本收敛。
+10. **`update` 成功时的 `error` 键**：恒存在但成功时为空字符串 `""`——判断成败请以 `success` 布尔为准，勿以 `error` 是否为 `null` 判断。
 
 ## 统一引入的破坏性变更
 

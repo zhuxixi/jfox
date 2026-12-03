@@ -58,3 +58,23 @@ def build_rebuild_state(semantic: bool, notes: int, now: Optional[datetime] = No
     """构造一次成功 rebuild 的状态记录（纯函数，now 可注入便于测试）。"""
     ts = now or datetime.now()
     return {"last_rebuild": ts.isoformat(), "semantic": semantic, "notes": notes}
+
+
+def build_repair_state(repaired: int, removed: int, now: Optional[datetime] = None) -> dict:
+    """构造一次成功 repair 的状态片段（#387，纯函数，now 可注入便于测试）。
+
+    只含 repair 自己的键；与既有 state 的合并见 merge_repair_state。
+    """
+    ts = now or datetime.now()
+    return {"last_repair": ts.isoformat(), "repaired": repaired, "removed": removed}
+
+
+def merge_repair_state(existing: Optional[dict], fragment: dict) -> dict:
+    """把 repair 状态片段合并进既有 index_state（#387，纯函数）。
+
+    返回新 dict，不修改入参；existing 为 None / 非 dict 时按 {} 处理。
+    保证 repair 写入不会丢掉 rebuild 留下的 last_rebuild / semantic / notes。
+    """
+    base = dict(existing) if isinstance(existing, dict) else {}
+    base.update(fragment)
+    return base

@@ -28,7 +28,13 @@ class TestIndexStatusFields:
         assert result.exit_code == 0, result.output
         data = json.loads(result.output)
         assert data["success"] is True
-        assert set(data) == {"success", "vector_store", "bm25_indexed", "last_rebuild"}
+        assert set(data) == {
+            "success",
+            "vector_store",
+            "bm25_indexed",
+            "last_rebuild",
+            "last_repair",
+        }
         assert "total_indexed" not in data
         assert "pending_changes" not in data
         assert "last_indexed" not in data
@@ -40,6 +46,7 @@ class TestIndexStatusFields:
         result = runner.invoke(app, ["index", "status", "--kb", cli.kb_name])
         assert result.exit_code == 0, result.output
         assert "Last Rebuild" in result.output
+        assert "Last Repair" in result.output
         assert "Total Indexed" not in result.output
 
 

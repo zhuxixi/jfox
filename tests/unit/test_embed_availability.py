@@ -92,7 +92,7 @@ class TestHintAndError:
         assert "UV_TORCH_BACKEND=cpu" in hint
         assert "jfox-cli[embed]" in hint
         assert "https://download.pytorch.org/whl/cpu" in hint
-        assert "index rebuild" in hint
+        assert "index repair" in hint
         assert "语义检索" in hint  # context 前缀拼入
 
     def test_hint_default_context(self):

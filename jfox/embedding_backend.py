@@ -74,7 +74,7 @@ def format_embed_hint(context: str = "") -> str:
         '  pip 用户:  pip install "jfox-cli[embed]"\n'
         "             （CPU 机器先执行: pip install torch --index-url "
         "https://download.pytorch.org/whl/cpu）\n"
-        "补装后运行 `jfox index rebuild` 可补建语义索引。"
+        "补装后运行 `jfox index repair` 可补建语义索引（无需全量 rebuild）。"
     )
 
 

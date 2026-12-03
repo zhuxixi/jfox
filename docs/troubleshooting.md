@@ -31,12 +31,14 @@ If search results seem stale or incomplete:
 # Check index status
 jfox index status
 
-# Full rebuild
-jfox index rebuild
-
 # Verify integrity
 jfox index verify
+
+# Repair only the missing/orphaned entries reported by verify (preferred)
+jfox index repair
 ```
+
+`jfox index repair` fixes only the missing-index entries and orphans reported by `index verify`, with cost proportional to the number of bad entries (repairing N entries triggers one BM25 rebuild per batch — a mixed orphan+missing run rebuilds and saves twice); prefer `repair` for everyday index inconsistency. Use `jfox index rebuild` for a full rebuild after switching the embedding model, or when ChromaDB reports `Error finding id` corruption.
 
 ## ChromaDB Lock File
 

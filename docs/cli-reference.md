@@ -668,7 +668,7 @@ jfox inbox [OPTIONS]
 
 ## `jfox index`
 
-Inspect, rebuild, or verify the local note indexes.
+Inspect, rebuild, verify, or repair the local note indexes.
 
 **Usage**:
 

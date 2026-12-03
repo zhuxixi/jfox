@@ -719,6 +719,72 @@ class BM25Index:
                 )
                 return False
 
+    def remove_documents_batch(self, note_ids: List[str]) -> bool:
+        """
+        批量移除文档（#387 索引修复的孤儿清理路径）
+
+        与逐条调用 remove_document() 不同，此方法收集全部变更后只执行一次索引重建和一次保存。
+        失败语义同 add_documents_batch：save 失败时**回滚**内存与 pending 到批次前快照。
+
+        Args:
+            note_ids: 待移除的笔记 ID 列表
+
+        Returns:
+            是否成功移除（并落盘）；空列表或全部 id 不存在时返回 True 且不触发重建/落盘
+        """
+        if not note_ids:
+            return True
+
+        with self._mem_lock:
+            # 去重且保序：重复 id 会让降序索引循环 pop 到过期索引，误删未请求的文档
+            present = list(dict.fromkeys(nid for nid in note_ids if nid in self.doc_mapping))
+            if not present:
+                return True
+
+            # 快照当前状态，失败时恢复（回滚必须在锁内执行，防半回滚状态被并发读）
+            saved_docs = list(self.documents)
+            saved_ids = list(self.doc_ids)
+            saved_types = list(self.doc_types)
+            saved_mapping = dict(self.doc_mapping)
+            saved_bm25 = self.bm25
+            saved_pending_len = len(self._pending_ops)
+            saved_needs_rebuild = self.needs_rebuild
+            saved_loaded_version = self._loaded_write_version
+
+            try:
+                # 按 doc_mapping 索引降序移除，避免 pop 后索引漂移
+                for idx in sorted((self.doc_mapping[nid] for nid in present), reverse=True):
+                    del self.doc_mapping[self.doc_ids[idx]]
+                    self.documents.pop(idx)
+                    self.doc_ids.pop(idx)
+                    self.doc_types.pop(idx)
+                for nid in present:
+                    self._pending_ops.append(("remove", nid, "", None))
+                self.doc_mapping = {doc_id: i for i, doc_id in enumerate(self.doc_ids)}
+
+                # 一次性重建 + 一次性保存
+                self._rebuild_index()
+                if not self._save():
+                    raise RuntimeError("BM25 batch remove save failed")
+
+                logger.info(f"Batch removed {len(present)} documents from BM25 index")
+                return True
+
+            except Exception:
+                self.documents = saved_docs
+                self.doc_ids = saved_ids
+                self.doc_types = saved_types
+                self.doc_mapping = saved_mapping
+                self.bm25 = saved_bm25
+                self.needs_rebuild = saved_needs_rebuild
+                self._loaded_write_version = saved_loaded_version
+                del self._pending_ops[saved_pending_len:]
+                logger.error(
+                    f"Failed to batch remove {len(present)} documents from BM25 index",
+                    exc_info=True,
+                )
+                return False
+
     def search(self, query: str, top_k: int = 5, note_type: Optional[str] = None) -> List[Dict]:
         """
         搜索文档

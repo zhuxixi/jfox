@@ -80,6 +80,8 @@ pip install "jfox-cli[embed]"
 
 Starting with 2.0, the default install no longer bundles the semantic search component. An in-place upgrade (pip/uv do not uninstall existing packages) usually keeps working unchanged; after rebuilding an environment, jfox prints the same install hint the first time a semantic feature is used. After installing the component, run `jfox index rebuild` to backfill the semantic index.
 
+`jfox index repair` fixes only the missing-index entries and orphans reported by `index verify`, with cost proportional to the number of bad entries (repairing N entries triggers one BM25 rebuild per batch — a mixed orphan+missing run rebuilds and saves twice); prefer `repair` for everyday index inconsistency and use `rebuild` only when switching the embedding model or when ChromaDB reports `Error finding id` corruption.
+
 For local development, see [Installation and Development](#installation-and-development).
 
 ### Initialize a knowledge base
