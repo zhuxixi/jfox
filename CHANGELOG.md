@@ -2,6 +2,14 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
+## [1.19.0] - 2026-12-04
+
+### Features
+
+- **index**: add jfox index repair — incremental vector-diff repair with batched BM25 sync (#387) (#618)
+
+[1.19.0]: https://github.com/zhuxixi/jfox/compare/v1.18.0...v1.19.0
+
 ## [1.18.0] - 2026-11-30
 
 ### Features
