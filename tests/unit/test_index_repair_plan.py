@@ -90,3 +90,16 @@ class TestPlanRepair:
         plan = plan_repair(_verify(missing=["archived-1"]), embedding_available=True)
         assert plan.to_index == ["archived-1"]
         assert plan.to_remove == []
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Notes directory read failed: [Errno 13] Permission denied: '/notes'",
+            "Note file read failed: [Errno 13] Permission denied: '/notes/a.md'",
+            "Vector store read failed: chroma boom",
+        ],
+    )
+    def test_verify_read_failure_messages_propagate(self, message):
+        with pytest.raises(ValueError) as excinfo:
+            plan_repair({"error": message}, embedding_available=True)
+        assert str(excinfo.value) == message
