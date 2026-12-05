@@ -312,8 +312,13 @@ class VectorStore:
         # 添加新的
         return self.add_note(note)
 
-    def get_all_ids(self) -> List[str]:
-        """获取所有索引的笔记 ID"""
+    def get_all_ids(self, strict: bool = False) -> List[str]:
+        """获取所有索引的笔记 ID。
+
+        Args:
+            strict: True 时读取失败直接上抛（verify 对账用 fail-closed）；
+                False（默认）保持历史语义：记日志并返回空列表。
+        """
         if self.collection is None:
             self.init()
 
@@ -322,8 +327,10 @@ class VectorStore:
             collection = self.collection
             assert collection is not None
             result = collection.get(include=[])
-            return result.get("ids", [])
+            return result.get("ids") or []
         except Exception as e:
+            if strict:
+                raise
             logger.error(f"Failed to get all IDs: {e}")
             return []
 
