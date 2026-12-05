@@ -8,6 +8,8 @@ Provides:
 - Index status and statistics
 """
 
+import fnmatch
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -390,6 +392,25 @@ class Indexer:
             "healthy": not missing_from_index and not orphaned_in_index,
             "checked": "vector_store",
         }
+
+
+def _list_note_files(notes_dir: Path) -> List[Path]:
+    """递归列出笔记文件；任一目录枚举失败即抛 OSError（#622 fail-closed）。
+
+    Path.rglob() 在子目录不可读时静默跳过该子树（实测 Python 3.13），把
+    「读不到」伪装成「没有笔记」，repair 据此会把整棵子树的 id 判成孤儿。
+    os.walk 的 onerror 能拿到 PermissionError，因此用它枚举并 fail-closed。
+    """
+    errors: List[OSError] = []
+    files: List[Path] = []
+    for root, _dirs, names in os.walk(notes_dir, onerror=errors.append):
+        for name in names:
+            if fnmatch.fnmatch(name, "*.md"):
+                files.append(Path(root) / name)
+    if errors:
+        raise errors[0]
+    files.sort()
+    return files
 
 
 def plan_repair(verification: Dict[str, Any], embedding_available: bool) -> RepairPlan:

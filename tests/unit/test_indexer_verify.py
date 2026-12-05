@@ -5,10 +5,12 @@ Issue #407: legacy 文件名（14位时间戳-6位微秒-slug）无法从文件�
 导致 candidate/legacy permanent 全部误报 orphaned。
 """
 
+import os
+
 import pytest
 
 from jfox.config import ZKConfig
-from jfox.indexer import Indexer
+from jfox.indexer import Indexer, _list_note_files
 from jfox.vector_store import VectorStore
 
 
@@ -157,3 +159,41 @@ class TestTrueDiff:
         idx = Indexer(cfg, FakeVectorStore([]))
         result = idx.verify_index()
         assert result == {"error": "Notes directory not found"}
+
+
+class TestNoteFileEnumeration:
+    """_list_note_files：递归枚举 + 失败即抛（#622 路径 B）"""
+
+    def test_nested_sorted(self, tmp_path):
+        (tmp_path / "permanent").mkdir()
+        (tmp_path / "permanent" / "b.md").write_text("x", encoding="utf-8")
+        (tmp_path / "sub" / "deep").mkdir(parents=True)
+        (tmp_path / "sub" / "deep" / "a.md").write_text("x", encoding="utf-8")
+        (tmp_path / "skip.txt").write_text("x", encoding="utf-8")
+
+        files = _list_note_files(tmp_path)
+        assert files == sorted(
+            [tmp_path / "permanent" / "b.md", tmp_path / "sub" / "deep" / "a.md"]
+        )
+
+    def test_walk_error_raises(self, tmp_path, monkeypatch):
+        import jfox.indexer as ix
+
+        def fake_walk(path, onerror=None, **kwargs):
+            onerror(PermissionError(13, "Permission denied", str(path)))
+            return iter(())
+
+        monkeypatch.setattr(ix.os, "walk", fake_walk)
+        with pytest.raises(PermissionError):
+            _list_note_files(tmp_path)
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX 大小写敏感断言")
+    def test_uppercase_extension_posix_only(self, tmp_path):
+        (tmp_path / "NOTE.MD").write_text("x", encoding="utf-8")
+        assert _list_note_files(tmp_path) == []
+
+    def test_windows_semantics_via_normcase(self, tmp_path, monkeypatch):
+        """模拟 Windows 的 normcase：fnmatch 实现通过，字面 endswith('.md') 实现失败。"""
+        (tmp_path / "NOTE.MD").write_text("x", encoding="utf-8")
+        monkeypatch.setattr(os.path, "normcase", str.lower)
+        assert _list_note_files(tmp_path) == [tmp_path / "NOTE.MD"]
