@@ -1,7 +1,7 @@
 """#387 index repair CLI 集成测试（in-process runner，模式同 test_index_status_persist）。"""
 
 import json
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from typer.testing import CliRunner
@@ -209,6 +209,28 @@ class TestRepairCli:
             r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name])
         assert "语义组件不可用" in r.output
         assert "向量差集已一致" not in r.output
+
+    def test_verify_error_never_calls_execute_repair(self, cli, monkeypatch):
+        """A9：verify 返回 error 时 repair 必须零写入（不进入 execute_repair）。"""
+        _reset_global_config_cache()
+        import jfox.indexer as ix
+
+        calls = MagicMock()
+        monkeypatch.setattr(ix, "execute_repair", calls)
+        monkeypatch.setattr(
+            ix.Indexer,
+            "verify_index",
+            lambda self: {"error": "Vector store read failed: boom"},
+        )
+
+        r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name, "--json"])
+
+        assert r.exit_code == 1
+        assert json.loads(r.output) == {
+            "success": False,
+            "error": "Vector store read failed: boom",
+        }
+        assert calls.call_count == 0
 
     def test_help_lists_repair(self):
         r = runner.invoke(app, ["index", "--help"])

@@ -5,20 +5,25 @@ Issue #407: legacy 文件名（14位时间戳-6位微秒-slug）无法从文件�
 导致 candidate/legacy permanent 全部误报 orphaned。
 """
 
+import os
+
 import pytest
 
 from jfox.config import ZKConfig
-from jfox.indexer import Indexer
+from jfox.indexer import Indexer, _list_note_files
 from jfox.vector_store import VectorStore
 
 
 class FakeVectorStore(VectorStore):
     """verify_index 只调用 get_all_ids()；假对象避开 ChromaDB/embedding 依赖"""
 
-    def __init__(self, ids):
+    def __init__(self, ids, strict_error=None):
         self._ids = list(ids)
+        self._strict_error = strict_error
 
-    def get_all_ids(self):
+    def get_all_ids(self, strict=False):
+        if strict and self._strict_error is not None:
+            raise self._strict_error
         return list(self._ids)
 
 
@@ -157,3 +162,109 @@ class TestTrueDiff:
         idx = Indexer(cfg, FakeVectorStore([]))
         result = idx.verify_index()
         assert result == {"error": "Notes directory not found"}
+
+
+class TestNoteFileEnumeration:
+    """_list_note_files：递归枚举 + 失败即抛（#622 路径 B）"""
+
+    def test_nested_sorted(self, tmp_path):
+        (tmp_path / "permanent").mkdir()
+        (tmp_path / "permanent" / "b.md").write_text("x", encoding="utf-8")
+        (tmp_path / "sub" / "deep").mkdir(parents=True)
+        (tmp_path / "sub" / "deep" / "a.md").write_text("x", encoding="utf-8")
+        (tmp_path / "skip.txt").write_text("x", encoding="utf-8")
+
+        files = _list_note_files(tmp_path)
+        assert files == sorted(
+            [tmp_path / "permanent" / "b.md", tmp_path / "sub" / "deep" / "a.md"]
+        )
+
+    def test_walk_error_raises(self, tmp_path, monkeypatch):
+        import jfox.indexer as ix
+
+        def fake_walk(path, onerror=None, **kwargs):
+            onerror(PermissionError(13, "Permission denied", str(path)))
+            return iter(())
+
+        monkeypatch.setattr(ix.os, "walk", fake_walk)
+        with pytest.raises(PermissionError):
+            _list_note_files(tmp_path)
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX 大小写敏感断言")
+    def test_uppercase_extension_posix_only(self, tmp_path):
+        (tmp_path / "NOTE.MD").write_text("x", encoding="utf-8")
+        assert _list_note_files(tmp_path) == []
+
+    def test_uppercase_extension_under_windows_normcase(self, tmp_path, monkeypatch):
+        """模拟 Windows 的 normcase：fnmatch 实现通过，字面 endswith('.md') 实现失败。"""
+        (tmp_path / "NOTE.MD").write_text("x", encoding="utf-8")
+        monkeypatch.setattr(os.path, "normcase", str.lower)
+        assert _list_note_files(tmp_path) == [tmp_path / "NOTE.MD"]
+
+
+class TestReadFailureFailsClosed:
+    """#622：读取失败返回 error，绝不返回可被 repair 消费的差集"""
+
+    def test_store_read_failure(self, indexer):
+        indexer.vector_store = FakeVectorStore([], strict_error=RuntimeError("chroma read failed"))
+        result = indexer.verify_index()
+        assert result["error"].startswith("Vector store read failed:")
+        assert "missing_from_index" not in result
+
+    def test_dir_read_failure(self, indexer, monkeypatch):
+        import jfox.indexer as ix
+
+        def fake_walk(path, onerror=None, **kwargs):
+            onerror(PermissionError(13, "Permission denied", str(path)))
+            return iter(())
+
+        monkeypatch.setattr(ix.os, "walk", fake_walk)
+        result = indexer.verify_index()
+        assert result["error"].startswith("Notes directory read failed:")
+        assert "orphaned_in_index" not in result
+
+    def test_file_read_failure(self, indexer, monkeypatch):
+        import jfox.note_index as ni
+
+        write_note(indexer.config.notes_dir, "permanent/a.md", "202601010000000001")
+
+        def boom(*args, **kwargs):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(ni, "_parse_frontmatter_only", boom)
+        result = indexer.verify_index()
+        assert result["error"].startswith("Note file read failed:")
+        assert "orphaned_in_index" not in result
+
+    def test_dir_failure_wins_over_store_failure(self, indexer, monkeypatch):
+        import jfox.indexer as ix
+
+        def fake_walk(path, onerror=None, **kwargs):
+            onerror(PermissionError(13, "Permission denied", str(path)))
+            return iter(())
+
+        monkeypatch.setattr(ix.os, "walk", fake_walk)
+        indexer.vector_store = FakeVectorStore([], strict_error=RuntimeError("boom"))
+        result = indexer.verify_index()
+        assert result["error"].startswith("Notes directory read failed:")
+
+    def test_notes_dir_is_file(self, tmp_path):
+        import shutil
+
+        cfg = ZKConfig(base_dir=tmp_path)
+        cfg.ensure_dirs()
+        shutil.rmtree(cfg.notes_dir)
+        cfg.notes_dir.write_text("not a dir", encoding="utf-8")
+        idx = Indexer(cfg, FakeVectorStore([]))
+        assert idx.verify_index() == {"error": "Notes directory not found"}
+
+    def test_parse_failure_orphans_indexed_id(self, indexer):
+        """内容不可用（无 id）不 fail-closed：与 rebuild 一致，其索引 id 判孤儿。"""
+        nid = "202601010000000002"
+        p = write_note(indexer.config.notes_dir, "permanent/x.md", nid)
+        indexer.vector_store = FakeVectorStore([nid])
+        p.write_text("---\ntitle: no id\ntype: permanent\n---\n\nbody\n", encoding="utf-8")
+
+        result = indexer.verify_index()
+        assert nid in result["orphaned_in_index"]
+        assert str(p) in result["unreadable_files"]
