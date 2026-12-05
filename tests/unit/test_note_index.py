@@ -614,9 +614,7 @@ class TestParseFrontmatterStrict:
 
     def _note(self, tmp_path, name="a.md"):
         p = tmp_path / name
-        p.write_text(
-            "---\nid: '1'\ntitle: t\ntype: permanent\n---\n\nbody\n", encoding="utf-8"
-        )
+        p.write_text("---\nid: '1'\ntitle: t\ntype: permanent\n---\n\nbody\n", encoding="utf-8")
         return p
 
     def test_strict_raises_on_oserror(self, tmp_path, monkeypatch):
