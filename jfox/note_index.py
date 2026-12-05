@@ -88,8 +88,13 @@ class NoteMeta:
 _MAX_FRONTMATTER_LINES = 50000
 
 
-def _parse_frontmatter_only(filepath: Path) -> Optional[dict]:
+def _parse_frontmatter_only(filepath: Path, strict: bool = False) -> Optional[dict]:
     """只读取 frontmatter 部分，不解析正文内容。
+
+    Args:
+        filepath: 笔记文件路径
+        strict: True 时读取失败（OSError）原样上抛（verify 对账用 fail-closed，
+            #622）；False（默认）任何异常都返回 None。
 
     Returns:
         解析后的 frontmatter dict，解析失败返回 None
@@ -123,7 +128,9 @@ def _parse_frontmatter_only(filepath: Path) -> Optional[dict]:
                 return None
             return result
 
-    except (yaml.YAMLError, UnicodeDecodeError, OSError, AttributeError):
+    except (yaml.YAMLError, UnicodeDecodeError, OSError, AttributeError) as e:
+        if strict and isinstance(e, OSError):
+            raise
         return None
 
 

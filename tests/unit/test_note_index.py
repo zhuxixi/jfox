@@ -607,3 +607,43 @@ class TestNoteIndexLargeFrontmatter:
             "超限丢弃应发出 WARNING 并点名文件，实际记录："
             f"{[r.getMessage() for r in caplog.records]}"
         )
+
+
+class TestParseFrontmatterStrict:
+    """#622：strict=True 只让读取失败上抛，内容失败仍返回 None"""
+
+    def _note(self, tmp_path, name="a.md"):
+        p = tmp_path / name
+        p.write_text(
+            "---\nid: '1'\ntitle: t\ntype: permanent\n---\n\nbody\n", encoding="utf-8"
+        )
+        return p
+
+    def test_strict_raises_on_oserror(self, tmp_path, monkeypatch):
+        p = self._note(tmp_path)
+
+        def boom(*args, **kwargs):
+            raise PermissionError(13, "Permission denied", str(p))
+
+        monkeypatch.setattr("builtins.open", boom)
+        with pytest.raises(PermissionError):
+            _parse_frontmatter_only(p, strict=True)
+
+    def test_default_swallows_oserror(self, tmp_path, monkeypatch):
+        p = self._note(tmp_path)
+
+        def boom(*args, **kwargs):
+            raise PermissionError(13, "Permission denied", str(p))
+
+        monkeypatch.setattr("builtins.open", boom)
+        assert _parse_frontmatter_only(p) is None
+
+    def test_strict_keeps_yaml_error_as_none(self, tmp_path):
+        p = tmp_path / "bad.md"
+        p.write_text("---\nid: [unclosed\ntype: permanent\n---\n\nbody\n", encoding="utf-8")
+        assert _parse_frontmatter_only(p, strict=True) is None
+
+    def test_strict_keeps_unicode_error_as_none(self, tmp_path):
+        p = tmp_path / "bad-encoding.md"
+        p.write_bytes(b"---\nid: \xff\xfe\ntype: permanent\n---\n\nbody\n")
+        assert _parse_frontmatter_only(p, strict=True) is None
