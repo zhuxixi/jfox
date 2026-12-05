@@ -170,10 +170,10 @@ verify_index() -> {"error": ...}
 | A3c | 后缀匹配：Windows 大小写不敏感语义（D8 的可区分断言） | 自动化（unit） | 同文件 `test_uppercase_extension_under_windows_normcase`：`monkeypatch.setattr(os.path, "normcase", str.lower)` 包住 `_list_note_files(tmp_path)` | 模拟语义下 `NOTE.MD` **入**列表；`fnmatch` 实现两分支全绿，字面 `endswith(".md")` 实现必然在 A3b/A3c 中至少一红 |
 | A4 | 任一子目录枚举失败 → 抛错 | 自动化（unit） | 同文件 `test_walk_error_raises`（monkeypatch `os.walk` 触发 `onerror`） | 抛 `PermissionError`，不返回部分列表 |
 | A5 | 目录读失败 → verify 返回 error | 自动化（unit） | `test_verify_returns_error_on_dir_read_failure`（monkeypatch `jfox.indexer.os.walk`） | `error` 前缀 `Notes directory read failed:` |
-| A6 | 向量库读失败 → verify 返回 error | 自动化（unit） | `TestReadFailureFailsClosed::test_vector_read_failure`，fake `get_all_ids(strict=True)` 抛 `RuntimeError` | `error` 前缀 `Vector store read failed:`，且无 `missing_from_index` 键 |
+| A6 | 向量库读失败 → verify 返回 error | 自动化（unit） | `TestReadFailureFailsClosed::test_store_read_failure`，fake `get_all_ids(strict=True)` 抛 `RuntimeError` | `error` 前缀 `Vector store read failed:`，且无 `missing_from_index` 键 |
 | A7 | `notes_dir` 非目录 → 既有错误不变 | 自动化（unit） | `test_notes_dir_is_file` | `{"error": "Notes directory not found"}` |
 | A11 | 单文件读失败 → verify 返回 error | 自动化（unit） | `test_verify_returns_error_on_file_read_failure`：monkeypatch **`jfox.note_index._parse_frontmatter_only`** 抛 `PermissionError`（`indexer.py:351` 是函数级 import，patch 源模块属性才生效） | `error` 前缀 `Note file read failed:`，且无 `orphaned_in_index` 键 |
-| A12 | 双失败短路顺序（D10） | 自动化（unit） | `test_dir_failure_wins_over_vector_failure`（同时让 `os.walk` 报错与 `get_all_ids(strict=True)` 抛错） | `error` 前缀为 `Notes directory read failed:` |
+| A12 | 双失败短路顺序（D10） | 自动化（unit） | `test_dir_failure_wins_over_store_failure`（同时让 `os.walk` 报错与 `get_all_ids(strict=True)` 抛错） | `error` 前缀为 `Notes directory read failed:` |
 | A14 | `_parse_frontmatter_only(strict=True)` 语义直测 | 自动化（unit） | `tests/unit/test_note_index.py` 追加 `test_strict_raises_on_oserror` / `test_default_swallows_oserror` | strict：`OSError` 上抛；默认：`OSError` → `None` 不抛；`YAMLError` / `UnicodeDecodeError` 两分支两种模式都 → `None` |
 | A15 | 内容不可用（无 id）仍按 orphan 参与差集（§3 第 2 条，钉住现状） | 自动化（unit） | `tests/unit/test_indexer_verify.py::test_parse_failure_orphans_indexed_id`：已索引 id 对应文件改写为无 `id` frontmatter → verify | 该 id 出现在 `orphaned_in_index`，文件在 `unreadable_files`；注释说明与 `rebuild` 一致 |
 | A8 | 错误传导到 `plan_repair` | 自动化（unit） | `tests/unit/test_index_repair_plan.py` 追加参数化用例（三条新文案） | 抛 `ValueError`，消息等于 error 原文 |

@@ -381,7 +381,7 @@ class FakeVectorStore(VectorStore):
 class TestReadFailureFailsClosed:
     """#622：读取失败返回 error，绝不返回可被 repair 消费的差集"""
 
-    def test_vector_read_failure(self, indexer):
+    def test_store_read_failure(self, indexer):
         indexer.vector_store = FakeVectorStore(
             [], strict_error=RuntimeError("chroma read failed")
         )
@@ -414,7 +414,7 @@ class TestReadFailureFailsClosed:
         assert result["error"].startswith("Note file read failed:")
         assert "orphaned_in_index" not in result
 
-    def test_dir_failure_wins_over_vector_failure(self, indexer, monkeypatch):
+    def test_dir_failure_wins_over_store_failure(self, indexer, monkeypatch):
         import jfox.indexer as ix
 
         def fake_walk(path, onerror=None, **kwargs):
