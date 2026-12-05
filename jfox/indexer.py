@@ -353,16 +353,23 @@ class Indexer:
         from .note_index import _parse_frontmatter_only
 
         notes_dir = Path(self.config.notes_dir)
-        if not notes_dir.exists():
+        if not notes_dir.is_dir():
             return {"error": "Notes directory not found"}
 
         # 按 frontmatter 真实 id 收集文件（文件名格式无关）
         # 解析失败的文件计入 unreadable，不参与对账
-        note_files = list(notes_dir.rglob("*.md"))
+        try:
+            note_files = _list_note_files(notes_dir)
+        except OSError as e:
+            return {"error": f"Notes directory read failed: {e}"}
+
         id_to_files: Dict[str, List[str]] = {}
         unreadable_files: List[str] = []
         for f in note_files:
-            fm = _parse_frontmatter_only(f)
+            try:
+                fm = _parse_frontmatter_only(f, strict=True)
+            except OSError as e:
+                return {"error": f"Note file read failed: {e}"}
             if fm is None or not fm.get("id"):
                 unreadable_files.append(str(f))
                 continue
@@ -376,7 +383,10 @@ class Indexer:
         ]
         file_ids = set(id_to_files)
 
-        indexed_ids = set(self.vector_store.get_all_ids())
+        try:
+            indexed_ids = set(self.vector_store.get_all_ids(strict=True))
+        except Exception as e:
+            return {"error": f"Vector store read failed: {e}"}
         missing_from_index = sorted(file_ids - indexed_ids)
         orphaned_in_index = sorted(indexed_ids - file_ids)
 
