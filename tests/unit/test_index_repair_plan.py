@@ -94,9 +94,17 @@ class TestPlanRepair:
     @pytest.mark.parametrize(
         "message",
         [
-            "Notes directory read failed: [Errno 13] Permission denied: '/notes'",
-            "Note file read failed: [Errno 13] Permission denied: '/notes/a.md'",
-            "Vector store read failed: chroma boom",
+            # 显式 id：param 值里的 "vector" 会命中 conftest 的 nodeid 子串过滤，
+            # 被自动标成 embedding 后在 Fast CI（-m "not embedding and not slow"）里 deselect。
+            pytest.param(
+                "Notes directory read failed: [Errno 13] Permission denied: '/notes'",
+                id="dir-read-failure",
+            ),
+            pytest.param(
+                "Note file read failed: [Errno 13] Permission denied: '/notes/a.md'",
+                id="file-read-failure",
+            ),
+            pytest.param("Vector store read failed: chroma boom", id="store-read-failure"),
         ],
     )
     def test_verify_read_failure_messages_propagate(self, message):
