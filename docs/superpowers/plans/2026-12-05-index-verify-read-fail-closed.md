@@ -33,10 +33,12 @@
 ### Task 1: `VectorStore.get_all_ids(strict=)`（A1, A2）
 
 **Files:**
+
 - Modify: `jfox/vector_store.py:315-327`
 - Test: `tests/unit/test_vector_store_get_all_ids.py`（新建）
 
 **Interfaces:**
+
 - Produces: `VectorStore.get_all_ids(strict: bool = False) -> List[str]`；`strict=True` 时读取异常原样上抛，默认吞错返回 `[]`。
 
 - [ ] **Step 1: 写失败测试**
@@ -132,10 +134,12 @@ git commit -m "fix(index): add strict mode to VectorStore.get_all_ids (#622)"
 ### Task 2: `_list_note_files()` 枚举函数（A3, A3b, A3c, A4）
 
 **Files:**
+
 - Modify: `jfox/indexer.py:11-13`（imports）、`jfox/indexer.py` 模块级新增函数（放在 `plan_repair` 之前）
 - Test: `tests/unit/test_indexer_verify.py`（追加 `TestNoteFileEnumeration`）
 
 **Interfaces:**
+
 - Produces: `jfox.indexer._list_note_files(notes_dir: Path) -> List[Path]`；排序、只含 `.md`、任一目录枚举失败抛 `OSError`。
 
 - [ ] **Step 1: 写失败测试**
@@ -246,10 +250,12 @@ git commit -m "fix(index): add fail-closed note file enumeration (#622)"
 ### Task 3: `_parse_frontmatter_only(strict=)`（A14）
 
 **Files:**
+
 - Modify: `jfox/note_index.py:91-127`
 - Test: `tests/unit/test_note_index.py`（追加 `TestParseFrontmatterStrict`）
 
 **Interfaces:**
+
 - Produces: `_parse_frontmatter_only(filepath: Path, strict: bool = False) -> Optional[dict]`；`strict=True` 时 `OSError` 上抛，YAML / Unicode / AttributeError 仍返回 `None`。
 
 - [ ] **Step 1: 写失败测试**
@@ -342,10 +348,12 @@ git commit -m "fix(index): add strict mode to frontmatter-only parser (#622)"
 ### Task 4: `verify_index()` 接线（A5, A6, A7, A11, A12, A15）
 
 **Files:**
+
 - Modify: `jfox/indexer.py:342-395`（`verify_index`）
 - Test: `tests/unit/test_indexer_verify.py`（扩展 `FakeVectorStore`，追加 `TestReadFailureFailsClosed`）
 
 **Interfaces:**
+
 - Consumes: `_list_note_files`（Task 2）、`_parse_frontmatter_only(strict=True)`（Task 3）、`get_all_ids(strict=True)`（Task 1）。
 - Produces: `verify_index()` 在四类读失败下返回 `{"error": "<文案>: <原因>"}`；成功路径返回结构与现状一致。
 
@@ -497,10 +505,12 @@ git commit -m "fix(index): fail closed when verify cannot read dir/file/vector i
 ### Task 5: 传导链路测试（A8, A9）
 
 **Files:**
+
 - Test: `tests/unit/test_index_repair_plan.py`（追加参数化用例）
 - Test: `tests/integration/test_index_repair_cli.py`（追加 CLI 接线用例）
 
 **Interfaces:**
+
 - Consumes: `verify_index()` 的 error 文案（Task 4）、`plan_repair()` 现状、CLI repair 分支现状。
 
 - [ ] **Step 1: 写失败测试**
@@ -570,11 +580,13 @@ git commit -m "test(index): pin verify read-failure propagation and zero-write r
 - [ ] **Step 1: 相关测试套件**
 
 Run:
+
 ```bash
 uv run pytest tests/unit/test_indexer_verify.py tests/unit/test_vector_store_get_all_ids.py \
   tests/unit/test_note_index.py tests/unit/test_index_repair_plan.py \
   tests/unit/test_index_repair_execute.py tests/integration/test_index_repair_cli.py -q
 ```
+
 Expected: 全绿
 
 - [ ] **Step 2: lint + 格式 + 文档**
@@ -586,6 +598,7 @@ uv run python scripts/generate_docs.py && git diff --exit-code && \
   test -z "$(git ls-files --others --exclude-standard -- docs/cli-reference.md docs/plugin-inventory.md)"
 npx --yes markdownlint-cli2@0.23.2 "**/*.md" "#node_modules" "#.venv"
 ```
+
 Expected: 全部通过
 
 - [ ] **Step 3: 无改动则无需提交；若 black 自动修复过，单独提交**
