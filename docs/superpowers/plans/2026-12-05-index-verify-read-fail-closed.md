@@ -35,7 +35,7 @@
 **Files:**
 
 - Modify: `jfox/vector_store.py:315-327`
-- Test: `tests/unit/test_vector_store_get_all_ids.py`（新建）
+- Test: `tests/unit/test_get_all_ids_strict.py`（新建）
 
 **Interfaces:**
 
@@ -88,7 +88,7 @@ def test_returns_ids_when_available():
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `uv run pytest tests/unit/test_vector_store_get_all_ids.py -q`
+Run: `uv run pytest tests/unit/test_get_all_ids_strict.py -q`
 Expected: FAIL（`get_all_ids` 收到未知关键字 `strict`）
 
 - [ ] **Step 3: 实现**
@@ -119,13 +119,13 @@ Expected: FAIL（`get_all_ids` 收到未知关键字 `strict`）
 
 - [ ] **Step 4: 跑测试确认通过**
 
-Run: `uv run pytest tests/unit/test_vector_store_get_all_ids.py -q`
+Run: `uv run pytest tests/unit/test_get_all_ids_strict.py -q`
 Expected: 3 passed
 
 - [ ] **Step 5: 提交**
 
 ```bash
-git add jfox/vector_store.py tests/unit/test_vector_store_get_all_ids.py
+git add jfox/vector_store.py tests/unit/test_get_all_ids_strict.py
 git commit -m "fix(index): add strict mode to VectorStore.get_all_ids (#622)"
 ```
 
@@ -188,7 +188,7 @@ class TestNoteFileEnumeration:
         (tmp_path / "NOTE.MD").write_text("x", encoding="utf-8")
         assert _list_note_files(tmp_path) == []
 
-    def test_windows_semantics_via_normcase(self, tmp_path, monkeypatch):
+    def test_uppercase_extension_under_windows_normcase(self, tmp_path, monkeypatch):
         """模拟 Windows 的 normcase：fnmatch 实现通过，字面 endswith('.md') 实现失败。"""
         (tmp_path / "NOTE.MD").write_text("x", encoding="utf-8")
         monkeypatch.setattr(os.path, "normcase", str.lower)
@@ -582,7 +582,7 @@ git commit -m "test(index): pin verify read-failure propagation and zero-write r
 Run:
 
 ```bash
-uv run pytest tests/unit/test_indexer_verify.py tests/unit/test_vector_store_get_all_ids.py \
+uv run pytest tests/unit/test_indexer_verify.py tests/unit/test_get_all_ids_strict.py \
   tests/unit/test_note_index.py tests/unit/test_index_repair_plan.py \
   tests/unit/test_index_repair_execute.py tests/integration/test_index_repair_cli.py -q
 ```

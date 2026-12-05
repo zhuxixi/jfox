@@ -4,6 +4,7 @@ Drafted: deepseek/deepseek-flash (selected) · deepseek/deepseek-flash (physical
 Revised: deepseek/deepseek-flash (selected) · deepseek/deepseek-flash (physical) @ 2026-12-05T21:52:00+08:00
 Revised: deepseek/deepseek-flash (selected) · deepseek/deepseek-flash (physical) @ 2026-12-05T22:05:00+08:00
 Revised: deepseek/deepseek-flash (selected) · deepseek/deepseek-flash (physical) @ 2026-12-05T22:18:00+08:00
+> 最终评审修正（非设计变更）：验收测试改名以避开 conftest 的自动 `embedding` 标记（nodeid 含 `vector` / `semantic` 会被 Fast CI 的 `not embedding` 选择器排除）——`test_vector_store_get_all_ids.py` → `test_get_all_ids_strict.py`，`test_vector_read_failure` → `test_store_read_failure`，`test_dir_failure_wins_over_vector_failure` → `test_dir_failure_wins_over_store_failure`，`test_windows_semantics_via_normcase` → `test_uppercase_extension_under_windows_normcase`。
 
 Issue: <https://github.com/zhuxixi/jfox/issues/622>
 Related: #387 / PR #618（repair 本体）、#407（verify 对账口径）、#616（BM25 对账，非本次）
@@ -162,11 +163,11 @@ verify_index() -> {"error": ...}
 
 | ID | 功能点 | 验收方式 | 具体验证 | 通过标准 |
 |---|---|---|---|---|
-| A1 | `get_all_ids(strict=True)` 读取失败上抛 | 自动化（unit） | `tests/unit/test_vector_store_get_all_ids.py`（新增文件）`::test_strict_raises_on_collection_error` | 断言抛出原异常 |
+| A1 | `get_all_ids(strict=True)` 读取失败上抛 | 自动化（unit） | `tests/unit/test_get_all_ids_strict.py`（新增文件）`::test_strict_raises_on_collection_error` | 断言抛出原异常 |
 | A2 | `get_all_ids()` 默认语义不变 | 自动化（unit） | 同文件 `test_default_swallows_and_returns_empty` | 返回 `[]`，不抛 |
 | A3 | `_list_note_files` 枚举嵌套 `.md` 且排序 | 自动化（unit） | `tests/unit/test_indexer_verify.py::TestNoteFileEnumeration::test_nested_sorted` | 路径集合与顺序符合预期 |
 | A3b | 后缀匹配：POSIX 大小写敏感 | 自动化（unit） | 同文件 `test_uppercase_extension_posix_only`（`skipif os.name == "nt"`） | POSIX：`NOTE.MD` 不入列表 |
-| A3c | 后缀匹配：Windows 大小写不敏感语义（D8 的可区分断言） | 自动化（unit） | 同文件 `test_windows_semantics_via_normcase`：`monkeypatch.setattr(os.path, "normcase", str.lower)` 包住 `_list_note_files(tmp_path)` | 模拟语义下 `NOTE.MD` **入**列表；`fnmatch` 实现两分支全绿，字面 `endswith(".md")` 实现必然在 A3b/A3c 中至少一红 |
+| A3c | 后缀匹配：Windows 大小写不敏感语义（D8 的可区分断言） | 自动化（unit） | 同文件 `test_uppercase_extension_under_windows_normcase`：`monkeypatch.setattr(os.path, "normcase", str.lower)` 包住 `_list_note_files(tmp_path)` | 模拟语义下 `NOTE.MD` **入**列表；`fnmatch` 实现两分支全绿，字面 `endswith(".md")` 实现必然在 A3b/A3c 中至少一红 |
 | A4 | 任一子目录枚举失败 → 抛错 | 自动化（unit） | 同文件 `test_walk_error_raises`（monkeypatch `os.walk` 触发 `onerror`） | 抛 `PermissionError`，不返回部分列表 |
 | A5 | 目录读失败 → verify 返回 error | 自动化（unit） | `test_verify_returns_error_on_dir_read_failure`（monkeypatch `jfox.indexer.os.walk`） | `error` 前缀 `Notes directory read failed:` |
 | A6 | 向量库读失败 → verify 返回 error | 自动化（unit） | `TestReadFailureFailsClosed::test_vector_read_failure`，fake `get_all_ids(strict=True)` 抛 `RuntimeError` | `error` 前缀 `Vector store read failed:`，且无 `missing_from_index` 键 |
@@ -177,7 +178,7 @@ verify_index() -> {"error": ...}
 | A15 | 内容不可用（无 id）仍按 orphan 参与差集（§3 第 2 条，钉住现状） | 自动化（unit） | `tests/unit/test_indexer_verify.py::test_parse_failure_orphans_indexed_id`：已索引 id 对应文件改写为无 `id` frontmatter → verify | 该 id 出现在 `orphaned_in_index`，文件在 `unreadable_files`；注释说明与 `rebuild` 一致 |
 | A8 | 错误传导到 `plan_repair` | 自动化（unit） | `tests/unit/test_index_repair_plan.py` 追加参数化用例（三条新文案） | 抛 `ValueError`，消息等于 error 原文 |
 | A9 | `repair` 在 verify error 下零写入 | 自动化（integration） | `tests/integration/test_index_repair_cli.py` 追加 `test_verify_error_never_calls_execute_repair`：patch `Indexer.verify_index` 返回 error + patch `jfox.indexer.execute_repair`（模块属性），`CliRunner` 跑 `index repair --json` | exit 1；`{success:false,error}`；`execute_repair` mock `call_count == 0` |
-| A10 | 既有行为无回归 | 自动化（unit + static） | `uv run pytest tests/unit/test_indexer_verify.py tests/unit/test_vector_store_get_all_ids.py tests/unit/test_note_index.py tests/unit/test_index_repair_plan.py tests/unit/test_index_repair_execute.py tests/integration/test_index_repair_cli.py -q`；`uv run ruff check jfox/ tests/`；`uv run black --check jfox/ tests/`；`npx --yes markdownlint-cli2@0.23.2 "**/*.md" "#node_modules" "#.venv"`；`uv run python scripts/generate_docs.py && git diff --exit-code && test -z "$(git ls-files --others --exclude-standard -- docs/cli-reference.md docs/plugin-inventory.md)"` | 全部通过（与 CI lint job 逐项一致：ruff / black / markdownlint / **全仓** diff + 两文件 untracked 检查） |
+| A10 | 既有行为无回归 | 自动化（unit + static） | `uv run pytest tests/unit/test_indexer_verify.py tests/unit/test_get_all_ids_strict.py tests/unit/test_note_index.py tests/unit/test_index_repair_plan.py tests/unit/test_index_repair_execute.py tests/integration/test_index_repair_cli.py -q`；`uv run ruff check jfox/ tests/`；`uv run black --check jfox/ tests/`；`npx --yes markdownlint-cli2@0.23.2 "**/*.md" "#node_modules" "#.venv"`；`uv run python scripts/generate_docs.py && git diff --exit-code && test -z "$(git ls-files --others --exclude-standard -- docs/cli-reference.md docs/plugin-inventory.md)"` | 全部通过（与 CI lint job 逐项一致：ruff / black / markdownlint / **全仓** diff + 两文件 untracked 检查） |
 
 编号说明：**A13 保留给 #387 / #618 既有矩阵**（`tests/integration/test_index_repair_cli.py:123` 等 docstring 已用「A13：」指代另一条验收），本 spec 不复用该编号，避免跨 spec 同 ID 指两条测试。
 
@@ -206,7 +207,7 @@ verify_index() -> {"error": ...}
 - 无新增依赖、无配置项、无数据迁移。
 - 影响面：`jfox/indexer.py`（模块级 `import os` + 枚举函数 + verify 的三处 try/except）、
   `jfox/vector_store.py`（一个关键字参数）、`jfox/note_index.py`（一个关键字参数）、
-  **五个测试文件（1 新 4 改）**：`tests/unit/test_vector_store_get_all_ids.py`（新增）、
+  **五个测试文件（1 新 4 改）**：`tests/unit/test_get_all_ids_strict.py`（新增）、
   `tests/unit/test_indexer_verify.py`、`tests/unit/test_note_index.py`、
   `tests/unit/test_index_repair_plan.py`、`tests/integration/test_index_repair_cli.py`。
 - `docs/json-schemas.md` 无需改动：`verify` / `repair` 的 `error` 字段与退出码契约已存在
