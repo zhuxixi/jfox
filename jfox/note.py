@@ -578,6 +578,14 @@ def unarchive_note(note_id: str) -> bool:
     return update_note(n)
 
 
+def _format_unresolved_targets(targets: List[str]) -> str:
+    """把未命中的链接原文渲染为 ``[[a]]、[[b]]``（保持出现顺序去重）。
+
+    #579：promote_note 的未命中目标聚合渲染抽成纯函数，便于独立单测去重/顺序/格式。
+    """
+    return "、".join(f"[[{t}]]" for t in dict.fromkeys(targets))
+
+
 def promote_note(note_id: str) -> bool:
     """candidate → permanent：改 type、清 candidate 生命周期字段（保留溯源）、移文件、回填 links/backlinks。
 
@@ -607,28 +615,44 @@ def promote_note(note_id: str) -> bool:
     # 首个命中即止——不能把两个候选都当独立标题试，否则前缀可能额外命中别的笔记（#458）。
     idx = get_note_index()
     target_ids: List[str] = []
+    unresolved: List[str] = []  # 候选全部未命中的链接原文（聚合后一条 warning，见 #579）
     for candidates in extract_wiki_link_targets(_strip_wiki_link_exclusions(n.content)):
+        resolved = False
         for candidate in candidates:
             if not candidate:
                 continue
             tm = idx.find_by_title(candidate)
-            if (
-                tm is None or tm.id == n.id
-            ):  # 自链过滤（既有行为）：命中本笔记视同未命中，试下一候选
+            if tm is None:
+                continue
+            resolved = True  # 命中即目标存在（含自链），不再计入未解析
+            if tm.id == n.id:
+                # 自链过滤（既有行为）：命中本笔记视同未命中，试下一候选
                 continue
             if tm.id not in target_ids:
                 target_ids.append(tm.id)
             break
+        if not resolved and candidates and candidates[0]:
+            unresolved.append(candidates[0])
     for raw in list(n.grounded_by or []):
         if (
             not isinstance(raw, str) or not raw
         ):  # 过滤非 str/空串（YAML null/int/bool、LLM 脏数据）防 .lower() 崩
             continue
         tm = idx.find_by_title(raw)
-        if tm is None or tm.id == n.id:  # 自链过滤（既有行为，与正文链接口径一致）
+        if tm is None:
+            unresolved.append(raw)
+            continue
+        if tm.id == n.id:  # 自链过滤（既有行为，与正文链接口径一致）
             continue
         if tm.id not in target_ids:
             target_ids.append(tm.id)
+    if unresolved:
+        # spec §6：链接目标不存在 → 警告不阻塞（round-4 issue-5）。#579 恢复迁移时丢失的
+        # 排障信号：同一次 promote 内聚合为一条，按出现顺序去重，避免逐条刷屏。
+        # 在字段变更与落盘之前发出——即使 update_note 失败，未命中信息也已留在日志里。
+        logger.warning(
+            f"promote {note_id}: 链接目标 {_format_unresolved_targets(unresolved)} 不存在，跳过"
+        )
 
     # 改 type + 清 candidate 生命周期字段；**保留 source_fragments/grounded_by 做溯源**
     # （to_markdown 在非空时跨类型写入，promoted permanent 仍可追溯到来源碎片）。

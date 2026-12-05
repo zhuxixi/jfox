@@ -1,5 +1,8 @@
 """candidate promote/reject 单元测试。目标模块: jfox.note"""
 
+import logging
+import re
+
 import pytest
 from utils.temp_kb import temp_kb_registered
 
@@ -343,3 +346,78 @@ def test_promote_backfill_preserves_concurrent_update():
             t = load_note_by_id(target.id)
             assert c.id in t.backlinks, "promote 回填应完成"
             assert "concurrent-tag" in t.tags, "并发方的更新不应被回填覆盖丢失"
+
+
+def test_promote_warns_on_unresolved_link_target(caplog):
+    """#579 A1：正文链接目标未命中时必须留下排障信号，前缀带 note_id（D3）。"""
+    with temp_kb_registered() as kb_name:
+        with use_kb(kb_name):
+            c = _make_candidate("引用不存在", "讲讲 [[这个标题不存在]] 的事")
+            with caplog.at_level(logging.WARNING, logger="jfox.note"):
+                assert promote_note(c.id) is True
+            assert "[[这个标题不存在]]" in caplog.text
+            assert re.search(rf"promote {c.id}: 链接目标 .*不存在，跳过", caplog.text)
+
+
+def test_promote_aggregates_unresolved_warnings(caplog):
+    """#579 A2：多条未命中聚合/去重，顺序正文在前（D2），已解析/自链/空链接不误报（D4/D5/D7）。"""
+    with temp_kb_registered() as kb_name:
+        with use_kb(kb_name):
+            target = create_note("目标内容", title="目标笔记", note_type=NoteType.PERMANENT)
+            save_note(target, add_to_index=False)
+            c = _make_candidate(
+                "引用混合",
+                "[[目标笔记]]、[[目标笔记#小节]]、[[缺一号]]、[[]]、[[缺一号]]、[[引用混合]]",
+                grounded_by=["缺二号"],
+            )
+            with caplog.at_level(logging.WARNING, logger="jfox.note"):
+                assert promote_note(c.id) is True
+
+            warnings = [r.getMessage() for r in caplog.records if "不存在，跳过" in r.getMessage()]
+            assert len(warnings) == 1, f"应聚合为一条 warning，实际 {len(warnings)} 条：{warnings}"
+            msg = warnings[0]
+            assert msg.count("[[缺一号]]") == 1, "重复未命中目标应去重"
+            assert "[[缺二号]]" in msg
+            assert msg.index("[[缺一号]]") < msg.index(
+                "[[缺二号]]"
+            ), "正文链接应排在 grounded_by 之前"
+            assert "目标笔记" not in msg, "已解析目标不应误报"
+            assert "引用混合" not in msg, "自链不应误报为不存在"
+            assert "[[]]" not in msg, "空链接不应进聚合"
+
+            assert target.id in load_note_by_id(c.id).links
+
+
+def test_format_unresolved_targets():
+    """#579 A3：纯函数去重保序与空列表。"""
+    from jfox.note import _format_unresolved_targets
+
+    assert _format_unresolved_targets(["b", "a", "b"]) == "[[b]]、[[a]]"
+    assert _format_unresolved_targets([]) == ""
+    assert _format_unresolved_targets(["单个"]) == "[[单个]]"
+
+
+def test_promote_no_warning_when_all_resolved(caplog):
+    """#579 A4：全部链接解析成功时不产生「不存在」warning。"""
+    with temp_kb_registered() as kb_name:
+        with use_kb(kb_name):
+            target = create_note("目标内容", title="目标笔记", note_type=NoteType.PERMANENT)
+            save_note(target, add_to_index=False)
+            c = _make_candidate("引用目标", "讲讲 [[目标笔记]] 的事", grounded_by=["目标笔记"])
+            with caplog.at_level(logging.WARNING, logger="jfox.note"):
+                assert promote_note(c.id) is True
+            assert "不存在，跳过" not in caplog.text
+
+
+def test_promote_warns_before_update_failure(caplog, monkeypatch):
+    """#579 A7：落盘失败时 warning 仍已发出（warning 在 update_note 之前）。"""
+    import jfox.note as note_module
+
+    with temp_kb_registered() as kb_name:
+        with use_kb(kb_name):
+            c = _make_candidate("引用不存在", "讲讲 [[这个标题不存在]] 的事")
+            monkeypatch.setattr(note_module, "update_note", lambda note: False)
+            with caplog.at_level(logging.WARNING, logger="jfox.note"):
+                assert promote_note(c.id) is False
+            assert "[[这个标题不存在]]" in caplog.text
+            assert "不存在，跳过" in caplog.text
