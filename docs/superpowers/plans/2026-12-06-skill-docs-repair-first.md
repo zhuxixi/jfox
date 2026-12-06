@@ -4,7 +4,7 @@
 
 **Goal:** 让 9 份 SKILL.md、README、`docs/installation.md`、`docs/troubleshooting.md` 对「索引不一致该跑什么」只有一个 repair-first 口径，并用一条静态测试守住被删掉的旧措辞不再回来。
 
-**Architecture:** 纯文档逐句替换（rebuild 的触发条件统一为三项）+ 新增一个只做子串匹配的静态测试模块 `tests/unit/test_skill_docs_repair_first.py`：纯函数 `find_stale_lines` 负责匹配，`iter_skill_docs` / `EXTRA_DOCS` 负责文件集，两个 static 断言先汇总全部违规再一次断言。无运行时代码改动，无 JSON / CLI 契约变更。
+**Architecture:** 纯文档逐句替换（repair-first 口径 + repair 的边界与 rebuild 的保留场景，按文件类型分层；终审后见 spec v3 §8）+ 新增一个静态测试模块 `tests/unit/test_skill_docs_repair_first.py`：纯函数 `find_stale_lines` 负责旧措辞的子串匹配，`iter_skill_docs` / `EXTRA_DOCS` 负责文件集，正面断言用逐文件子串与「命令 + 注释」多行 regex 成对钉住，先汇总全部违规再一次断言。无运行时代码改动，无 JSON / CLI 契约变更。
 
 **Tech Stack:** Markdown、markdownlint-cli2 v0.23.2、pytest（unit + static 断言）、black / ruff。
 

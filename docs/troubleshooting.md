@@ -38,7 +38,7 @@ jfox index verify
 jfox index repair
 ```
 
-If `index verify` passes but results are still stale, the notes changed outside the CLI with their IDs unchanged (verify compares IDs only): re-save them with `jfox edit`, or run `jfox index rebuild`; BM25-only drift is covered by `jfox index rebuild-bm25`.
+If `index verify` passes but results are still stale, verify cannot see the cause (it compares IDs only): notes changed outside the CLI with their IDs unchanged need `jfox edit` (one note) or `jfox index rebuild` (many notes); BM25-only drift is covered by `jfox index rebuild-bm25`.
 
 `jfox index repair` fixes only the missing-index entries and orphans reported by `index verify`, with cost proportional to the number of bad entries (repairing N entries triggers one BM25 rebuild per batch — a mixed orphan+missing run rebuilds and saves twice); prefer `repair` for everyday index inconsistency. Use `jfox index rebuild` for a full rebuild after switching the embedding model, when `repair` reports `vector_dimension_warning` (confirm the embedding model is consistent first), on ChromaDB `Error finding id` corruption, or when notes were changed outside the CLI with their IDs unchanged.
 

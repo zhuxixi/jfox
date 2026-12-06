@@ -9,7 +9,7 @@ Search and retrieve notes from the Zettelkasten knowledge base.
 
 ## Prerequisites
 
-Knowledge base must be initialized (`jfox init`). If `jfox index verify` reports missing entries or orphans, run `jfox index repair` first (it fixes only those). Verify compares IDs, not content: if it passes but results are stale, the notes changed outside the CLI with their IDs unchanged — re-save them with `jfox edit`, or run `jfox index rebuild` to re-embed everything. `jfox index rebuild` is also for switching the embedding model, a `vector_dimension_warning` from repair (confirm the embedding model is consistent first), or ChromaDB `Error finding id`; BM25-only drift goes to `jfox index rebuild-bm25`.
+Knowledge base must be initialized (`jfox init`). If `jfox index verify` reports missing entries or orphans, run `jfox index repair` first (it fixes only those). Verify compares IDs, not content, and cannot tell why results are stale: if notes were changed outside the CLI with their IDs unchanged, re-save them with `jfox edit`, or run `jfox index rebuild` to re-embed everything; if only keyword results are stale, run `jfox index rebuild-bm25`. `jfox index rebuild` is also for switching the embedding model, a `vector_dimension_warning` from repair (confirm the embedding model is consistent first), or ChromaDB `Error finding id`.
 
 ## Search Strategy Selection
 

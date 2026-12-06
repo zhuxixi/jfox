@@ -15,6 +15,7 @@ Related: #387 / PR #618（repair 本体与 README / troubleshooting 口径）、
 > 采纳 R2-D3，§8.1 注明注释列以各文件现有清单为准（jfox-manage 的列更宽）；
 > 采纳 R2-D4 并扩一步，rebuild 触发条件统一为三项（新增 D7），README:83 与 troubleshooting.md:41 各补一个子句，范围 11 → 12 个文件。
 > 修订说明（终审后，v3）：采纳 P1-1 / P1-2 / P2-1 / P2-2——repair 的边界（verify 执行报错 / 同 ID 外部修改 / BM25-only 漂移）写进定句；rebuild 的触发条件不再是排他的三项；README:81 的「no full rebuild needed」改为限定「缺失条目」；测试把命令 + 注释成对钉住并钉 using-jfox 速查顺序；D4 语言描述订正。
+> 修订说明（复审后，v3.1）：NB-1 / NB-2 / P2-1 残余 / M-1 / M-2 ——「verify 通过但检索陈旧」改为条件句；README:81 不再写排他的 only needed if；troubleshooting 钉 repair-first 句；regex 不跨行；语言描述与摘要句订正。
 
 ## 1. 背景
 
@@ -108,9 +109,11 @@ id 含 `skills/search/` 会命中 `search`，所以文件遍历放在测试函�
 
 **D7｜repair 的边界 + rebuild 的保留场景，README:83 与 troubleshooting.md:41 各补限定子句。**
 
-repair 的边界（修不了的三种情况）与 rebuild 的保留场景合并写进每一份文档的定句（中文三句 ZH_SCOPE / ZH_LIMITS / ZH_REBUILD、
-英文三句 EN_SCOPE / EN_LIMITS / EN_REBUILD，见 §8），不按受众裁剪；rebuild 的场景不再是排他的三项，
-还包括「笔记在 CLI 之外被改动而 ID 未变、需全量重嵌」这一 repair 修不了的情况。
+repair 的边界（修不了的三种情况）与 rebuild 的保留场景按文件类型分层写入（见 §8）：manage 类的「索引失效」修复行承载完整三段
+（中文 ZH_SCOPE / ZH_LIMITS / ZH_REBUILD、英文 EN_SCOPE / EN_LIMITS / EN_REBUILD），错误处理表拆成五行逐场景给出口；
+search 类在前置条件承载完整三段、错误行只限定「补齐缺失的向量索引条目」；using-jfox 与 troubleshooting 用紧凑句。
+rebuild 的场景不再是排他的三项，还包括「笔记在 CLI 之外被改动而 ID 未变、需全量重嵌」这一 repair 修不了的情况；
+「verify 通过但检索陈旧」只说明 verify 看不到原因，不把它断言为外部修改（BM25 漂移也会造成同样症状）。
 切换模型与维度告警不能互相替代：切换模型后索引若仍一致，repair 是 no-op、不会报维度告警，只有 rebuild 能重嵌
 （运行时迁移提示 `jfox/cli.py:1285-1289` 也直接要求 rebuild）；反之，维度告警也可能在没切换模型时出现
 （索引由另一套模型配置的进程构建），此时先确认 embedding 模型一致再 rebuild。
