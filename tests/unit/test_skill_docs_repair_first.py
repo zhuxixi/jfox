@@ -34,6 +34,10 @@ STALE_PHRASES: tuple[str, ...] = (
     "run `jfox index rebuild` only after switching the embedding model",
     "the notes changed outside the CLI with their IDs unchanged — re-save",
     "a full `jfox index rebuild` is only needed if",
+    "`jfox edit` 重新保存该笔记",
+    "re-save the note with `jfox edit`",
+    "re-save them with `jfox edit`",
+    "`jfox edit` re-saves a single note",
 )
 
 # 只扫这两棵技能子树：不从 REPO_ROOT 整树 rglob，否则主 checkout 下

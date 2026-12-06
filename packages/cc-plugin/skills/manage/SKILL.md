@@ -259,7 +259,7 @@ jfox inbox --json --limit 100 [--kb <name>]
 
 - **信号**：`jfox index verify` 报告漏索引 / 孤儿
 - **原因**：文件在 jfox CLI 之外被添加或删除
-- **修复**：`jfox index repair` 按 verify 差集只修漏索引/孤儿（日常首选）。repair 修不了的三种情况：`jfox index verify` 本身执行报错——repair 不会运行，先按报错修好文件 / 目录 / 锁等读取问题；verify 通过但检索结果陈旧——verify 看不到原因（只对账 ID、不比对内容）：若内容在 CLI 之外被改过而 ID 未变，用 `jfox edit` 重新保存该笔记，批量则 `jfox index rebuild`；仅 BM25 关键词索引漂移——`jfox index bm25-status` 查看，`jfox index rebuild-bm25` 重建。`jfox index rebuild` 另用于：切换 embedding 模型；repair 报 `vector_dimension_warning`（先确认 embedding 模型一致）；ChromaDB 报 `Error finding id`。
+- **修复**：`jfox index repair` 按 verify 差集只修漏索引/孤儿（日常首选）。repair 修不了的三种情况：`jfox index verify` 本身执行报错——repair 不会运行，先按报错修好文件 / 目录 / 锁等读取问题；verify 通过但检索结果陈旧——verify 看不到原因（只对账 ID、不比对内容）：若内容在 CLI 之外被改过而 ID 未变，用 `jfox edit <id> --content-file <笔记路径>` 重新保存该笔记，批量则 `jfox index rebuild`；仅 BM25 关键词索引漂移——`jfox index bm25-status` 查看，`jfox index rebuild-bm25` 重建。`jfox index rebuild` 另用于：切换 embedding 模型；repair 报 `vector_dimension_warning`（先确认 embedding 模型一致）；ChromaDB 报 `Error finding id`。
 
 #### 5. Hub 依赖（图谱结构脆弱）
 
@@ -407,7 +407,7 @@ jfox daemon status                           # 查看状态
 | `jfox: command not found` | 安装：`uv tool install jfox-cli` |
 | `jfox index verify` 报告漏索引 / 孤儿 | 运行 `jfox index repair`（只修 verify 报出的漏索引/孤儿；日常首选） |
 | `jfox index verify` 本身执行报错 | repair 不会运行：先按报错修复文件 / 目录 / 锁等读取问题，再 verify → repair |
-| verify 通过但检索结果陈旧 | verify 看不到原因（只对账 ID、不比对内容）：若内容在 CLI 之外被改过而 ID 未变，`jfox edit` 重新保存该笔记，批量则 `jfox index rebuild`；若只有关键词结果陈旧，见下一行 |
+| verify 通过但检索结果陈旧 | verify 看不到原因（只对账 ID、不比对内容）：若内容在 CLI 之外被改过而 ID 未变，`jfox edit <id> --content-file <笔记路径>` 重新保存该笔记，批量则 `jfox index rebuild`；若只有关键词结果陈旧，见下一行 |
 | 仅 BM25 关键词索引漂移 | `jfox index bm25-status` 查看，`jfox index rebuild-bm25` 重建 |
 | 需要 `jfox index rebuild` 的场景 | 切换 embedding 模型；repair 报 `vector_dimension_warning`（先确认 embedding 模型一致）；ChromaDB 报 `Error finding id` |
 | `ingest-log` 报 "Not a git repository" | 提供正确的 Git 仓库路径（详见 `/jfox:ingest`） |
