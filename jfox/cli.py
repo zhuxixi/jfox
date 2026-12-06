@@ -211,6 +211,21 @@ def _index_status_payload(vs_stats: dict, bm25_stats: dict, state: Optional[dict
     }
 
 
+def _write_path_warnings(vs) -> dict:
+    """#620 写路径告警字段（add / repair JSON 共用；条件写入，空值不出现）。
+
+    入参 duck-typed：缺属性或值为 None 视为无告警。
+    """
+    warnings = {}
+    dim_warning = getattr(vs, "last_dimension_warning", None)
+    if dim_warning:
+        warnings["vector_dimension_warning"] = dim_warning
+    embed_warning = getattr(vs, "last_embed_warning", None)
+    if embed_warning:
+        warnings["semantic_index_warning"] = embed_warning
+    return warnings
+
+
 def _print_repair_id_list(label: str, ids: List[str]) -> None:
     """repair table 输出的 id 列表（最多 5 条，与 verify 一致）。"""
     if not ids:
@@ -893,14 +908,8 @@ def _add_note_impl(
         from .vector_store import get_vector_store
 
         if output_format == "json":
-            dim_warning = get_vector_store().last_dimension_warning
-            if dim_warning:
-                # 并入 JSON 字段而非 stderr print：stderr 在 2>&1 管道里同样污染解析流
-                result["vector_dimension_warning"] = dim_warning
-            # #519 语义组件缺失提示（对齐 vector_dimension_warning 的读取模式）
-            embed_warning = get_vector_store().last_embed_warning
-            if embed_warning:
-                result["semantic_index_warning"] = embed_warning
+            # 合并而非 stderr print：stderr 在 2>&1 管道里同样污染解析流
+            result.update(_write_path_warnings(get_vector_store()))
             print(output_json(result))
         else:
             _print_action_table(
