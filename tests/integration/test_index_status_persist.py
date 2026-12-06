@@ -34,12 +34,17 @@ class TestIndexStatusFields:
             "bm25_indexed",
             "last_rebuild",
             "last_repair",
+            "last_repair_repaired",
+            "last_repair_removed",
         }
         assert "total_indexed" not in data
         assert "pending_changes" not in data
         assert "last_indexed" not in data
         # 全新临时库无 rebuild 记录
         assert data["last_rebuild"] is None
+        # 全新临时库无 repair 计数记录（缺失键为 None，非 0）
+        assert data["last_repair_repaired"] is None
+        assert data["last_repair_removed"] is None
 
     def test_status_table_mode_renders(self, cli):
         self._reset_global_config_cache()
@@ -48,6 +53,32 @@ class TestIndexStatusFields:
         assert "Last Rebuild" in result.output
         assert "Last Repair" in result.output
         assert "Total Indexed" not in result.output
+
+    def test_status_table_shows_repair_counts(self, cli):
+        self._reset_global_config_cache()
+        from jfox.config import config, use_kb
+
+        with use_kb(cli.kb_name):
+            from jfox.index_state import save_index_state
+
+            save_index_state(
+                {"last_repair": "2026-12-03T08:45:00", "repaired": 12, "removed": 0}, config
+            )
+        r = runner.invoke(app, ["index", "status", "--kb", cli.kb_name])
+        assert "(12 repaired, 0 removed)" in r.output
+
+    def test_status_table_legacy_state_without_counts(self, cli):
+        self._reset_global_config_cache()
+        from jfox.config import config, use_kb
+
+        with use_kb(cli.kb_name):
+            from jfox.index_state import save_index_state
+
+            save_index_state({"last_repair": "2026-12-03T08:45:00"}, config)
+        r = runner.invoke(app, ["index", "status", "--kb", cli.kb_name])
+        assert "2026-12-03T08:45:00" in r.output
+        assert "None repaired" not in r.output
+        assert "None removed" not in r.output
 
 
 class TestIndexRebuildState:

@@ -203,11 +203,14 @@ def _display_dimension(value: Optional[int]) -> str:
 
 def _index_status_payload(vs_stats: dict, bm25_stats: dict, state: Optional[dict]) -> dict:
     """#539 组装 index status 输出（纯函数，JSON/table 两态共用取数源）。"""
+    state = state or {}
     return {
         "vector_store": vs_stats,
         "bm25_indexed": bm25_stats.get("indexed", 0),
-        "last_rebuild": (state or {}).get("last_rebuild"),
-        "last_repair": (state or {}).get("last_repair"),
+        "last_rebuild": state.get("last_rebuild"),
+        "last_repair": state.get("last_repair"),
+        "last_repair_repaired": state.get("repaired"),
+        "last_repair_removed": state.get("removed"),
     }
 
 
@@ -2954,10 +2957,14 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                 )
                 table.add_row("BM25 Indexed", str(payload["bm25_indexed"]))
                 table.add_row("Last Rebuild", str(payload["last_rebuild"] or "Never"))
-                table.add_row(
-                    "Last Repair",
-                    str(payload.get("last_repair") or "Never"),
-                )
+                repaired = payload.get("last_repair_repaired")
+                removed = payload.get("last_repair_removed")
+                last_repair = payload.get("last_repair")
+                if last_repair and repaired is not None and removed is not None:
+                    last_repair_display = f"{last_repair} ({repaired} repaired, {removed} removed)"
+                else:
+                    last_repair_display = str(last_repair or "Never")
+                table.add_row("Last Repair", last_repair_display)
                 console.print(table)
 
         elif action == "rebuild":

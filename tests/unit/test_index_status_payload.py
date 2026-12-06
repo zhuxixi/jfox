@@ -7,7 +7,14 @@ def test_payload_fields_and_none_state():
     vs = {"total_notes": 5, "persist_directory": "/tmp/x"}
     bm25 = {"indexed": 4, "version": 2, "index_path": "p", "index_exists": True}
     payload = _index_status_payload(vs, bm25, None)
-    assert set(payload) == {"vector_store", "bm25_indexed", "last_rebuild", "last_repair"}
+    assert set(payload) == {
+        "vector_store",
+        "bm25_indexed",
+        "last_rebuild",
+        "last_repair",
+        "last_repair_repaired",
+        "last_repair_removed",
+    }
     assert payload["vector_store"] is vs
     assert payload["bm25_indexed"] == 4
     assert payload["last_rebuild"] is None
@@ -33,3 +40,17 @@ def test_status_payload_last_repair_defaults_none():
 def test_status_payload_last_repair_from_state():
     payload = _index_status_payload({}, {}, {"last_repair": "2026-12-02T12:00:00"})
     assert payload["last_repair"] == "2026-12-02T12:00:00"
+
+
+def test_payload_repair_counts_default_none():
+    payload = _index_status_payload({}, {}, None)
+    assert payload["last_repair_repaired"] is None
+    assert payload["last_repair_removed"] is None
+
+
+def test_payload_repair_counts_from_state():
+    payload = _index_status_payload(
+        {}, {}, {"last_repair": "2026-12-02T12:00:00", "repaired": 3, "removed": 1}
+    )
+    assert payload["last_repair_repaired"] == 3
+    assert payload["last_repair_removed"] == 1
