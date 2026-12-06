@@ -31,7 +31,7 @@ class TestAddDocumentsBatch:
         ]
         result = bm25.add_documents_batch(docs)
 
-        assert result is True
+        assert result == 3
         assert len(bm25.doc_ids) == 3
         assert "id1" in bm25.doc_mapping
         assert "id2" in bm25.doc_mapping
@@ -61,12 +61,12 @@ class TestAddDocumentsBatch:
         bm25._rebuild_index.assert_called_once()
         bm25._save.assert_called_once()
 
-    def test_empty_batch_returns_true(self, bm25):
-        """空批次不触发 rebuild，直接返回 True"""
+    def test_empty_batch_returns_zero(self, bm25):
+        """空批次不触发 rebuild，直接返回 0"""
         bm25._rebuild_index = MagicMock()
         result = bm25.add_documents_batch([])
 
-        assert result is True
+        assert result == 0
         bm25._rebuild_index.assert_not_called()
 
     def test_handles_duplicate_ids(self, bm25):
@@ -78,14 +78,14 @@ class TestAddDocumentsBatch:
         results = bm25.search("new content", top_k=1)
         assert results[0]["note_id"] == "id1"
 
-    def test_returns_false_on_error(self, bm25):
-        """异常时返回 False 并恢复索引状态（包括 bm25 对象）"""
+    def test_returns_none_on_error(self, bm25):
+        """异常时返回 None 并恢复索引状态（包括 bm25 对象）"""
         bm25.add_documents_batch([("id1", "first doc")])  # add something first
         count_before = len(bm25.doc_ids)
         original_tokenize = bm25._tokenize
         bm25._tokenize = MagicMock(side_effect=RuntimeError("boom"))
         result = bm25.add_documents_batch([("id2", "test")])
-        assert result is False
+        assert result is None
         # 恢复原始 _tokenize 以便搜索正常工作
         bm25._tokenize = original_tokenize
         # 状态应恢复到错误前
@@ -102,7 +102,7 @@ class TestAddDocumentsBatch:
         # 让 _save 失败
         bm25._save = MagicMock(return_value=False)
         result = bm25.add_documents_batch([("id2", "gamma delta")])
-        assert result is False
+        assert result is None
 
         # 索引应回滚到只有 id1 的状态
         assert len(bm25.doc_ids) == 1
@@ -164,7 +164,7 @@ class TestBulkImportBM25Integration:
 
         # mock BM25
         mock_bm25 = MagicMock()
-        mock_bm25.add_documents_batch.return_value = True
+        mock_bm25.add_documents_batch.return_value = 1
         mock_get_bm25.return_value = mock_bm25
 
         notes_data = [{"title": "测试笔记", "content": "这是测试内容"}]
@@ -256,7 +256,7 @@ class TestBulkImportBM25Integration:
         mock_get_vs.return_value = mock_vs
 
         mock_bm25 = MagicMock()
-        mock_bm25.add_documents_batch.return_value = True
+        mock_bm25.add_documents_batch.return_value = 1
         mock_get_bm25.return_value = mock_bm25
 
         notes_data = [{"title": f"笔记{i}", "content": f"内容{i}"} for i in range(5)]
@@ -297,7 +297,7 @@ class TestBulkImportBM25Integration:
 
         # mock BM25
         mock_bm25 = MagicMock()
-        mock_bm25.add_documents_batch.return_value = True
+        mock_bm25.add_documents_batch.return_value = 1
         mock_get_bm25.return_value = mock_bm25
 
         # 使用 context manager 代替 decorator mock，精细控制 collection 的初始状态

@@ -203,12 +203,30 @@ def _display_dimension(value: Optional[int]) -> str:
 
 def _index_status_payload(vs_stats: dict, bm25_stats: dict, state: Optional[dict]) -> dict:
     """#539 组装 index status 输出（纯函数，JSON/table 两态共用取数源）。"""
+    state = state or {}
     return {
         "vector_store": vs_stats,
         "bm25_indexed": bm25_stats.get("indexed", 0),
-        "last_rebuild": (state or {}).get("last_rebuild"),
-        "last_repair": (state or {}).get("last_repair"),
+        "last_rebuild": state.get("last_rebuild"),
+        "last_repair": state.get("last_repair"),
+        "last_repair_repaired": state.get("repaired"),
+        "last_repair_removed": state.get("removed"),
     }
+
+
+def _write_path_warnings(vs) -> dict:
+    """#620 写路径告警字段（add / repair JSON 共用；条件写入，空值不出现）。
+
+    入参 duck-typed：缺属性或值为 None 视为无告警。
+    """
+    warnings = {}
+    dim_warning = getattr(vs, "last_dimension_warning", None)
+    if dim_warning:
+        warnings["vector_dimension_warning"] = dim_warning
+    embed_warning = getattr(vs, "last_embed_warning", None)
+    if embed_warning:
+        warnings["semantic_index_warning"] = embed_warning
+    return warnings
 
 
 def _print_repair_id_list(label: str, ids: List[str]) -> None:
@@ -893,14 +911,8 @@ def _add_note_impl(
         from .vector_store import get_vector_store
 
         if output_format == "json":
-            dim_warning = get_vector_store().last_dimension_warning
-            if dim_warning:
-                # 并入 JSON 字段而非 stderr print：stderr 在 2>&1 管道里同样污染解析流
-                result["vector_dimension_warning"] = dim_warning
-            # #519 语义组件缺失提示（对齐 vector_dimension_warning 的读取模式）
-            embed_warning = get_vector_store().last_embed_warning
-            if embed_warning:
-                result["semantic_index_warning"] = embed_warning
+            # 合并而非 stderr print：stderr 在 2>&1 管道里同样污染解析流
+            result.update(_write_path_warnings(get_vector_store()))
             print(output_json(result))
         else:
             _print_action_table(
@@ -2945,10 +2957,14 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                 )
                 table.add_row("BM25 Indexed", str(payload["bm25_indexed"]))
                 table.add_row("Last Rebuild", str(payload["last_rebuild"] or "Never"))
-                table.add_row(
-                    "Last Repair",
-                    str(payload.get("last_repair") or "Never"),
-                )
+                repaired = payload.get("last_repair_repaired")
+                removed = payload.get("last_repair_removed")
+                last_repair = payload.get("last_repair")
+                if last_repair and repaired is not None and removed is not None:
+                    last_repair_display = f"{last_repair} ({repaired} repaired, {removed} removed)"
+                else:
+                    last_repair_display = str(last_repair or "Never")
+                table.add_row("Last Repair", last_repair_display)
                 console.print(table)
 
         elif action == "rebuild":
@@ -3130,6 +3146,7 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                     console.print(f"[red]✗[/red] repair aborted: {e}")
                 raise typer.Exit(1)
             result = report.to_dict()
+            result.update(_write_path_warnings(vector_store))
 
             if result["success"]:
                 # 成功路径才落盘；merge 保证不丢 last_rebuild（#539 的 rebuild 留下的键）
@@ -3155,6 +3172,16 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                 console.print(f"  Removed:  {len(report.removed)}")
                 console.print(f"  Failed:   {len(report.failed)}")
                 console.print(f"  Skipped (no embedding): {len(report.skipped_no_embedding)}")
+
+                for warning in result.get("vector_dimension_warning"), result.get(
+                    "semantic_index_warning"
+                ):
+                    if warning:
+                        console.print(f"  [yellow]⚠ {warning}[/yellow]")
+                if result.get("vector_dimension_warning"):
+                    console.print(
+                        "  [yellow]向量索引写入被拒绝，需 `jfox index rebuild`（先确认 embedding 模型一致）[/yellow]"
+                    )
 
                 _print_repair_id_list("Repaired", report.repaired)
                 _print_repair_id_list("Removed", report.removed)

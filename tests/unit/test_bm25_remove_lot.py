@@ -23,7 +23,7 @@ class TestRemoveDocumentsLot:
         bm25.add_documents_batch([("a", "alpha text"), ("b", "beta text"), ("c", "gamma text")])
         bm25._save.reset_mock()
 
-        assert bm25.remove_documents_batch(["a", "c"]) is True
+        assert bm25.remove_documents_batch(["a", "c"]) == 2
 
         assert bm25.doc_ids == ["b"]
         assert set(bm25.doc_mapping) == {"b"}
@@ -44,7 +44,7 @@ class TestRemoveDocumentsLot:
         bm25._rebuild_index = MagicMock()
         bm25._save = MagicMock(return_value=True)
 
-        assert bm25.remove_documents_batch([]) is True
+        assert bm25.remove_documents_batch([]) == 0
         bm25._rebuild_index.assert_not_called()
         bm25._save.assert_not_called()
 
@@ -53,7 +53,7 @@ class TestRemoveDocumentsLot:
         bm25._rebuild_index = MagicMock()
         bm25._save = MagicMock(return_value=True)
 
-        assert bm25.remove_documents_batch(["x", "y"]) is True
+        assert bm25.remove_documents_batch(["x", "y"]) == 0
         bm25._rebuild_index.assert_not_called()
         bm25._save.assert_not_called()
         assert bm25.doc_ids == ["a"]
@@ -63,7 +63,7 @@ class TestRemoveDocumentsLot:
         bm25._rebuild_index = MagicMock()
         bm25._save = MagicMock(return_value=True)
 
-        assert bm25.remove_documents_batch(["a", "zzz"]) is True
+        assert bm25.remove_documents_batch(["a", "zzz"]) == 1
         bm25._rebuild_index.assert_called_once()
         assert bm25.doc_ids == ["b"]
 
@@ -79,7 +79,7 @@ class TestRemoveDocumentsLot:
         bm25.add_documents_batch([("a", "alpha"), ("b", "beta"), ("c", "gamma")])
         bm25._save = MagicMock(return_value=True)
 
-        assert bm25.remove_documents_batch(["a", "a", "c"]) is True
+        assert bm25.remove_documents_batch(["a", "a", "c"]) == 2
         assert bm25.doc_ids == ["b"]
         bm25._save.assert_called_once()
 
@@ -92,7 +92,7 @@ class TestRemoveDocumentsLot:
         pending_len = len(bm25._pending_ops)
         bm25._save = MagicMock(return_value=False)
 
-        assert bm25.remove_documents_batch(["a", "c"]) is False
+        assert bm25.remove_documents_batch(["a", "c"]) is None
 
         assert bm25.documents == saved_docs
         assert bm25.doc_ids == saved_ids
@@ -113,7 +113,7 @@ class TestRemoveDocumentsLot:
 
         bm25._save = MagicMock(side_effect=save_bumps_token_then_fails)
 
-        assert bm25.remove_documents_batch(["a"]) is False
+        assert bm25.remove_documents_batch(["a"]) is None
 
         assert bm25._loaded_write_version == saved_version
         assert bm25.bm25 is saved_bm25

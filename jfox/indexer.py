@@ -492,13 +492,14 @@ def execute_repair(
                     "error": f"vector delete failed for {len(plan.to_remove)} id(s)",
                 }
             )
-        if bm25_index.remove_documents_batch(plan.to_remove):
-            report.bm25_removed = len(plan.to_remove)
-        else:
+        removed_count = bm25_index.remove_documents_batch(plan.to_remove)
+        if removed_count is None:
             report.bm25_saved = False
             report.failed.append(
                 {"id": None, "stage": "bm25_remove", "error": "BM25 remove failed"}
             )
+        else:
+            report.bm25_removed = removed_count
 
     # ---- missing：逐条重嵌，收集后一次批量写 BM25 ----
     docs: List[tuple] = []
@@ -525,11 +526,12 @@ def execute_repair(
             report.failed.append({"id": note_id, "stage": "index", "error": str(e)})
 
     if docs:
-        if bm25_index.add_documents_batch(docs):
-            report.bm25_added = len(docs)
-        else:
+        added_count = bm25_index.add_documents_batch(docs)
+        if added_count is None:
             report.bm25_saved = False
             report.failed.append({"id": None, "stage": "bm25_add", "error": "BM25 add failed"})
+        else:
+            report.bm25_added = added_count
 
     return report
 
