@@ -625,7 +625,7 @@ class BM25Index:
     def add_documents_batch(
         self,
         documents: List[Union[Tuple[str, str], Tuple[str, str, Optional[str]]]],
-    ) -> bool:
+    ) -> Optional[int]:
         """
         批量添加文档到索引（高效版本）
 
@@ -641,10 +641,12 @@ class BM25Index:
             documents: [(note_id, content), ...] 或 [(note_id, content, note_type), ...] 列表
 
         Returns:
-            是否成功添加
+            实际写入索引的文档数（分词为空而跳过的文档不计；覆盖已有 id 计一次写入，
+            但覆盖时新内容分词为空等价于移除，计 0）；失败返回 None（已回滚到批次前状态）。
+            空输入返回 0。
         """
         if not documents:
-            return True
+            return 0
 
         with self._mem_lock:
             # 快照当前状态，失败时恢复（回滚必须在锁内执行，防半回滚状态被并发读）
@@ -657,6 +659,7 @@ class BM25Index:
             saved_needs_rebuild = self.needs_rebuild
             saved_loaded_version = self._loaded_write_version
 
+            written = 0
             try:
                 for doc in documents:
                     note_id = doc[0]
@@ -690,6 +693,7 @@ class BM25Index:
                     self.doc_mapping[note_id] = idx
                     # 记录 pending（save 失败回滚时会截断）
                     self._pending_ops.append(("add", note_id, content, note_type))
+                    written += 1
 
                 # 一次性重建索引
                 self._rebuild_index()
@@ -698,8 +702,8 @@ class BM25Index:
                 if not self._save():
                     raise RuntimeError("BM25 batch save failed")
 
-                logger.info(f"Batch added {len(documents)} documents to BM25 index")
-                return True
+                logger.info(f"Batch added {written} documents to BM25 index")
+                return written
 
             except Exception:
                 # 恢复到批次前的状态（锁内执行）
@@ -717,9 +721,9 @@ class BM25Index:
                     f"Failed to batch add {len(documents)} documents to BM25 index",
                     exc_info=True,
                 )
-                return False
+                return None
 
-    def remove_documents_batch(self, note_ids: List[str]) -> bool:
+    def remove_documents_batch(self, note_ids: List[str]) -> Optional[int]:
         """
         批量移除文档（#387 索引修复的孤儿清理路径）
 
@@ -730,16 +734,17 @@ class BM25Index:
             note_ids: 待移除的笔记 ID 列表
 
         Returns:
-            是否成功移除（并落盘）；空列表或全部 id 不存在时返回 True 且不触发重建/落盘
+            实际移除的文档数（提交列表中不存在的 id 不计）；空列表或全部 id 不存在时
+            返回 0 且不触发重建/落盘；失败返回 None（已回滚到批次前状态）。
         """
         if not note_ids:
-            return True
+            return 0
 
         with self._mem_lock:
             # 去重且保序：重复 id 会让降序索引循环 pop 到过期索引，误删未请求的文档
             present = list(dict.fromkeys(nid for nid in note_ids if nid in self.doc_mapping))
             if not present:
-                return True
+                return 0
 
             # 快照当前状态，失败时恢复（回滚必须在锁内执行，防半回滚状态被并发读）
             saved_docs = list(self.documents)
@@ -768,7 +773,7 @@ class BM25Index:
                     raise RuntimeError("BM25 batch remove save failed")
 
                 logger.info(f"Batch removed {len(present)} documents from BM25 index")
-                return True
+                return len(present)
 
             except Exception:
                 self.documents = saved_docs
@@ -783,7 +788,7 @@ class BM25Index:
                     f"Failed to batch remove {len(present)} documents from BM25 index",
                     exc_info=True,
                 )
-                return False
+                return None
 
     def search(self, query: str, top_k: int = 5, note_type: Optional[str] = None) -> List[Dict]:
         """

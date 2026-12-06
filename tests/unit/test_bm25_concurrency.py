@@ -213,7 +213,7 @@ class TestCrRound1Fixes:
         assert b.add_document("x", "hello x", "session")  # v1（磁盘较新）
         # merge 分支 reload 会把令牌推进到 1，随后写盘失败 → 回滚必须恢复令牌
         with patch.object(a, "_atomic_write_bytes", side_effect=OSError("disk full")):
-            assert a.add_documents_batch([("y", "hello y", "session")]) is False
+            assert a.add_documents_batch([("y", "hello y", "session")]) is None
         assert a._loaded_write_version == 0  # 令牌已回退（bug 时 =1）
         # 磁盘恢复后，下一次 save 必须走 merge（reload），而不是快路径覆盖
         assert a.add_document("z", "hello z", "session") is True
