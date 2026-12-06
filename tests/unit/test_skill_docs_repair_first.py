@@ -38,6 +38,8 @@ STALE_PHRASES: tuple[str, ...] = (
     "re-save the note with `jfox edit`",
     "re-save them with `jfox edit`",
     "`jfox edit` re-saves a single note",
+    "need `jfox edit` (one note)",
+    "`jfox edit` 重存",
 )
 
 # 只扫这两棵技能子树：不从 REPO_ROOT 整树 rglob，否则主 checkout 下
