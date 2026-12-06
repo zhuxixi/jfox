@@ -78,7 +78,7 @@ def test_overwrite_with_empty_tokens_counts_zero(idx):
     assert idx.doc_ids == []
 
 
-def test_add_empty_batch_returns_zero(idx):
+def test_add_empty_input_returns_zero(idx):
     idx._rebuild_index = MagicMock()
     assert idx.add_documents_batch([]) == 0
     idx._rebuild_index.assert_not_called()
