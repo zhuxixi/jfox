@@ -182,7 +182,7 @@ JSON/table 形状只在 CLI 集成证明。不在 CLI 测试里重新证明计�
 
 | 风险 | 处置 |
 |---|---|
-| 残留 `if api(...)` truthiness 调用 → 0 变更被当失败 | 生产读返回值调用点 3 处（`indexer.py:495`、`:528`、`performance.py:280` 忽略返回值）+ 测试断言点（`test_bm25_concurrency.py:216` 等）；改前用 `rg -n "(add|remove)_documents_batch" jfox tests` 与 `rg -n "is (True|False)" tests/unit/test_bm25_*.py` 全量枚举，逐一改 `is None`；D1 写进 docstring |
+| 残留 `if api(...)` truthiness 调用 → 0 变更被当失败 | 生产读返回值调用点 3 处（`indexer.py:495`、`:528`、`performance.py:280` 忽略返回值）+ 测试断言点（`test_bm25_concurrency.py:216` 等）；改前用 `rg -n "(add\|remove)_documents_batch" jfox tests` 与 `rg -n "is (True\|False)" tests/unit/test_bm25_*.py` 全量枚举，逐一改 `is None`；D1 写进 docstring |
 | 既有测试 `return_value=False` 变成「成功但 0 条」而静默失去测试意义 | A3/A6 明确要求改成 `None`；PR 描述里点名这两个用例 |
 | status 精确集合断言（2 文件 + 1 契约行）漏改 → Fast CI 红 | A8/A9/A10 作为同一 task 的验证命令 |
 | 测试命名撞 conftest 自动标记被 Fast CI 排除 | D10；新文件命名 `test_index_write_warnings.py` |
