@@ -38,7 +38,9 @@ jfox index verify
 jfox index repair
 ```
 
-`jfox index repair` fixes only the missing-index entries and orphans reported by `index verify`, with cost proportional to the number of bad entries (repairing N entries triggers one BM25 rebuild per batch — a mixed orphan+missing run rebuilds and saves twice); prefer `repair` for everyday index inconsistency. Use `jfox index rebuild` for a full rebuild after switching the embedding model, when `repair` reports `vector_dimension_warning`, or when ChromaDB reports `Error finding id` corruption.
+If `index verify` passes but results are still stale, the notes changed outside the CLI with their IDs unchanged (verify compares IDs only): re-save them with `jfox edit`, or run `jfox index rebuild`; BM25-only drift is covered by `jfox index rebuild-bm25`.
+
+`jfox index repair` fixes only the missing-index entries and orphans reported by `index verify`, with cost proportional to the number of bad entries (repairing N entries triggers one BM25 rebuild per batch — a mixed orphan+missing run rebuilds and saves twice); prefer `repair` for everyday index inconsistency. Use `jfox index rebuild` for a full rebuild after switching the embedding model, when `repair` reports `vector_dimension_warning` (confirm the embedding model is consistent first), on ChromaDB `Error finding id` corruption, or when notes were changed outside the CLI with their IDs unchanged.
 
 ## ChromaDB Lock File
 

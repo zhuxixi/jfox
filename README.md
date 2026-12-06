@@ -78,9 +78,9 @@ pip install "jfox-cli[embed]"
 
 #### Upgrading from 1.x
 
-Starting with 2.0, the default install no longer bundles the semantic search component. An in-place upgrade (pip/uv do not uninstall existing packages) usually keeps working unchanged; after rebuilding an environment, jfox prints the same install hint the first time a semantic feature is used. After installing the component, run `jfox index repair` to backfill the semantic index (no full rebuild needed).
+Starting with 2.0, the default install no longer bundles the semantic search component. An in-place upgrade (pip/uv do not uninstall existing packages) usually keeps working unchanged; after rebuilding an environment, jfox prints the same install hint the first time a semantic feature is used. After installing the component, run `jfox index repair` to backfill the missing semantic index entries; a full `jfox index rebuild` is only needed if notes were edited while the component was missing (their old vectors stay in place) or if repair reports `vector_dimension_warning` (confirm the embedding model is consistent first).
 
-`jfox index repair` fixes only the missing-index entries and orphans reported by `index verify`, with cost proportional to the number of bad entries (repairing N entries triggers one BM25 rebuild per batch — a mixed orphan+missing run rebuilds and saves twice); prefer `repair` for everyday index inconsistency; use `rebuild` only when switching the embedding model, when `repair` reports `vector_dimension_warning`, or when ChromaDB reports `Error finding id` corruption.
+`jfox index repair` fixes only the missing-index entries and orphans reported by `index verify`, with cost proportional to the number of bad entries (repairing N entries triggers one BM25 rebuild per batch — a mixed orphan+missing run rebuilds and saves twice); prefer `repair` for everyday index inconsistency; use `rebuild` for a full re-embed after switching the embedding model, when `repair` reports `vector_dimension_warning` (confirm the embedding model is consistent first), on ChromaDB `Error finding id` corruption, or when notes were changed outside the CLI with their IDs unchanged (verify compares IDs only, so `repair` cannot refresh them; `jfox edit` re-saves a single note).
 
 For local development, see [Installation and Development](#installation-and-development).
 

@@ -12,6 +12,7 @@ vector/semantic/embedding → embedding+very_slow；bulk/batch/large/many → sl
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +27,11 @@ STALE_PHRASES: tuple[str, ...] = (
     "**修复**：`jfox index rebuild` 重建搜索索引",
     "`Index not found` / 索引异常 | `jfox index rebuild`",
     "run `jfox index rebuild` to backfill the semantic index",
+    "索引过时或 `jfox index verify` 异常",
+    "Index stale or verify failure",
+    "no full rebuild needed",
+    "时才 `jfox index rebuild`",
+    "run `jfox index rebuild` only after switching the embedding model",
 )
 
 # 只扫这两棵技能子树：不从 REPO_ROOT 整树 rglob，否则主 checkout 下
@@ -59,55 +65,45 @@ def iter_skill_docs() -> list[Path]:
 
 # ---- 期望子串（正面断言）----
 
-_ZH_CONDITION = (
-    "仅当切换了 embedding 模型、repair 报 `vector_dimension_warning`、"
-    "或 ChromaDB 报 `Error finding id` 时才 `jfox index rebuild`"
-)
-_EN_CONDITION = (
-    "run `jfox index rebuild` only after switching the embedding model, "
-    "if repair reports `vector_dimension_warning`, or if ChromaDB reports `Error finding id`"
-)
-
 _MANAGE_ZH = (
-    "- **修复**：`jfox index repair` 按 verify 差集只修漏索引/孤儿；" + _ZH_CONDITION,
-    "| 索引过时或 `jfox index verify` 异常 | 运行 `jfox index repair`（只修 verify 报出的漏索引/孤儿）；"
-    + _ZH_CONDITION
-    + " |",
-    "# 按 verify 差集只修漏索引/孤儿（日常首选）",
-    "# 全量重建（日常不用；仅切换 embedding 模型 / repair 报 vector_dimension_warning / "
-    "ChromaDB 报 Error finding id 时）",
+    "- **信号**：`jfox index verify` 报告漏索引 / 孤儿",
+    "- **修复**：`jfox index repair` 按 verify 差集只修漏索引/孤儿（日常首选）。repair 修不了的三种情况：",
+    "verify 通过但检索结果陈旧 | 内容在 CLI 之外被改过而 ID 未变（verify 只对账 ID、不比对内容）",
+    "| 仅 BM25 关键词索引漂移 | `jfox index bm25-status` 查看，`jfox index rebuild-bm25` 重建 |",
+    "| 需要 `jfox index rebuild` 的场景 | 切换 embedding 模型；repair 报 `vector_dimension_warning`（先确认 embedding 模型一致）",
 )
 _MANAGE_EN = (
-    "- Fix: `jfox index repair` (fixes only the verify-reported gaps/orphans); " + _EN_CONDITION,
-    "| Index stale or verify failure | Run `jfox index repair` (fixes only the verify-reported gaps/orphans); "
-    + _EN_CONDITION
-    + " |",
-    "# Fix only verify-reported gaps/orphans (preferred)\n",
-    "# Full rebuild (not for daily use: only after switching embedding models, when repair reports "
-    'vector_dimension_warning, or on ChromaDB "Error finding id" corruption)',
+    "- Signal: `jfox index verify` reports missing entries or orphans",
+    "- Fix: `jfox index repair` fixes only the verify-reported gaps/orphans (preferred). "
+    "repair cannot help in three cases:",
+    "| Verify passes but results are stale | Content changed outside the CLI with the ID unchanged "
+    "(verify compares IDs, not content)",
+    "| BM25-only drift | Inspect with `jfox index bm25-status`, rebuild with `jfox index rebuild-bm25` |",
+    "| When `jfox index rebuild` is needed | Switching the embedding model; repair reporting "
+    "`vector_dimension_warning` (confirm the embedding model is consistent first)",
 )
 _SEARCH_EN = (
-    "If `jfox index verify` reports mismatches, run `jfox index repair` first; "
-    + _EN_CONDITION
-    + ".",
-    "Run `jfox index repair` to backfill the missing index entries; "
-    "run `jfox index rebuild` only under the conditions listed in Prerequisites",
+    "If `jfox index verify` reports missing entries or orphans, run `jfox index repair` first "
+    "(it fixes only those). Verify compares IDs, not content:",
+    "Run `jfox index repair` to backfill the missing vector index entries; for BM25-only drift run "
+    "`jfox index rebuild-bm25`; see Prerequisites for the remaining `rebuild` cases",
 )
-_USING_JFOX = (
-    "\njfox index repair\n",
-    "| `Index not found` / 索引异常 | `jfox index repair`（只修 verify 报出的漏索引/孤儿）；"
-    + _ZH_CONDITION
-    + " |",
+_USING_JFOX_ROW = (
+    "| `Index not found` / 索引异常 | `jfox index repair` 补齐缺失的向量索引条目（只修 verify 报出的漏索引/孤儿）；",
 )
-_BACKFILL = "run `jfox index repair` to backfill the semantic index (no full rebuild needed)."
+_BACKFILL = (
+    "run `jfox index repair` to backfill the missing semantic index entries; a full `jfox index rebuild` "
+    "is only needed if notes were edited while the component was missing"
+)
 _README_83 = (
-    "prefer `repair` for everyday index inconsistency; use `rebuild` only when switching the embedding "
-    "model, when `repair` reports `vector_dimension_warning`, or when ChromaDB reports `Error finding id` "
-    "corruption."
+    "prefer `repair` for everyday index inconsistency; use `rebuild` for a full re-embed after switching "
+    "the embedding model, when `repair` reports `vector_dimension_warning` "
+    "(confirm the embedding model is consistent first)"
 )
-_TROUBLESHOOTING_41 = (
+_TROUBLESHOOTING = (
+    "If `index verify` passes but results are still stale",
     "Use `jfox index rebuild` for a full rebuild after switching the embedding model, when `repair` reports "
-    "`vector_dimension_warning`, or when ChromaDB reports `Error finding id` corruption."
+    "`vector_dimension_warning` (confirm the embedding model is consistent first)",
 )
 
 
@@ -125,23 +121,69 @@ EXPECTED_SUBSTRINGS: tuple[tuple[Path, tuple[str, ...]], ...] = (
     (_p("packages", "kimi-plugin", "skills", "jfox-search", "SKILL.md"), _SEARCH_EN),
     (_p("skills-recommend", "pi", "jfox-search", "SKILL.md"), _SEARCH_EN),
     (_p("skills-recommend", "kimi-cli", "jfox-search", "SKILL.md"), _SEARCH_EN),
-    (_p("packages", "kimi-plugin", "skills", "using-jfox", "SKILL.md"), _USING_JFOX),
+    (_p("packages", "kimi-plugin", "skills", "using-jfox", "SKILL.md"), _USING_JFOX_ROW),
     (REPO_ROOT / "README.md", (_BACKFILL, _README_83)),
     (_p("docs", "installation.md"), (_BACKFILL,)),
-    (_p("docs", "troubleshooting.md"), (_TROUBLESHOOTING_41,)),
+    (_p("docs", "troubleshooting.md"), _TROUBLESHOOTING),
 )
+
+# 命令 + 注释成对钉死（多行 regex，^ $ 锚定整行，\s+ 容忍对齐空格）：
+# 只匹配裸注释会被「命令互换、注释不动」绕过。
+_COMMAND_COMMENT_PINS: tuple[tuple[Path, str], ...] = (
+    (
+        _p("packages", "cc-plugin", "skills", "manage", "SKILL.md"),
+        r"^jfox index repair\s+# 按 verify 差集只修漏索引/孤儿（日常首选）$",
+    ),
+    (
+        _p("packages", "cc-plugin", "skills", "manage", "SKILL.md"),
+        r"^jfox index rebuild\s+# 全量重建（日常不用；",
+    ),
+    (
+        _p("packages", "kimi-plugin", "skills", "jfox-manage", "SKILL.md"),
+        r"^jfox index repair\s+# 按 verify 差集只修漏索引/孤儿（日常首选）$",
+    ),
+    (
+        _p("packages", "kimi-plugin", "skills", "jfox-manage", "SKILL.md"),
+        r"^jfox index rebuild\s+# 全量重建（日常不用；",
+    ),
+    (
+        _p("skills-recommend", "pi", "jfox-common", "SKILL.md"),
+        r"^jfox index repair\s+# 按 verify 差集只修漏索引/孤儿（日常首选）$",
+    ),
+    (
+        _p("skills-recommend", "pi", "jfox-common", "SKILL.md"),
+        r"^jfox index rebuild\s+# 全量重建（日常不用；",
+    ),
+    (
+        _p("skills-recommend", "kimi-cli", "jfox-common", "SKILL.md"),
+        r"^jfox index repair\s+# Fix only verify-reported gaps/orphans \(preferred\)$",
+    ),
+    (
+        _p("skills-recommend", "kimi-cli", "jfox-common", "SKILL.md"),
+        r"^jfox index rebuild\s+# Full rebuild \(not for daily use: ",
+    ),
+)
+
+# using-jfox 速查清单必须保持 verify → repair → rebuild 的顺序（钉顺序，不钉对齐）。
+_USING_JFOX_SEQUENCE = "jfox index verify\njfox index repair\njfox index rebuild\n"
 
 # 合法的 rebuild 保留句：防过度删除。
 KEEP_SUBSTRINGS: tuple[tuple[Path, tuple[str, ...]], ...] = (
     (
         _p("packages", "kimi-plugin", "skills", "jfox-manage", "SKILL.md"),
-        ("切换后向量维度可能变化，建议随后运行 `jfox index rebuild` 重建索引",),
-    ),
-    (
-        _p("packages", "kimi-plugin", "skills", "jfox-manage", "SKILL.md"),
-        ("jfox index rebuild-bm25",),
+        (
+            "切换后向量维度可能变化，建议随后运行 `jfox index rebuild` 重建索引",
+            "jfox index rebuild-bm25",
+        ),
     ),
     (REPO_ROOT / "README.md", ("prefer `repair` for everyday index inconsistency",)),
+    (
+        _p("docs", "troubleshooting.md"),
+        (
+            "Repair only the missing/orphaned entries reported by verify (preferred)",
+            "jfox index repair",
+        ),
+    ),
 )
 
 
@@ -175,4 +217,14 @@ def test_repair_first_sentences_present() -> None:
         for fragment in fragments:
             if fragment not in content:
                 missing.append(f"{path.relative_to(REPO_ROOT)}: 缺少 {fragment[:70]!r}")
+    for path, pattern in _COMMAND_COMMENT_PINS:
+        if not re.search(pattern, path.read_text(encoding="utf-8"), flags=re.MULTILINE):
+            missing.append(f"{path.relative_to(REPO_ROOT)}: 命令与注释未成对匹配 {pattern!r}")
+    using_jfox = _p("packages", "kimi-plugin", "skills", "using-jfox", "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    if _USING_JFOX_SEQUENCE not in using_jfox:
+        missing.append(
+            "packages/kimi-plugin/skills/using-jfox/SKILL.md: 速查清单不是 verify → repair → rebuild"
+        )
     assert missing == [], "repair-first 新句或保留句缺失:\n" + "\n".join(missing)

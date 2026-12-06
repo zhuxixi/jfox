@@ -10,11 +10,13 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-06-skill-docs-repair-first-design.md`
 
+> **Fix wave 1（终审后）**：Task 2 / Task 3 写入的措辞按 spec v3 §8 整体替换（见 `.superpowers/sdd/2026-12-06-skill-docs-repair-first/fix-wave-1-brief.md`，未入库）；下方任务块保留执行时的原文，仅作历史记录。
+
 ## Global Constraints
 
 - 基线 main@`96f8c2a`；行号以 spec §8 为准，动手前先 `rg -n` 复核。
 - rebuild 触发条件只有一份清单，中文定句与英文定句逐字取自 spec §8 开头，不得按受众裁剪。
-- 保持每个文件的原有语言与句末标点风格：cc-plugin manage 中文 / search 英文；kimi-plugin jfox-manage 中文 / jfox-search 英文 / using-jfox 中文；pi 版 jfox-common、jfox-search 英文；kimi-cli 两份英文。pi 与 kimi-cli 版 search 的错误列表不带句末句点，cc / kimi 版带。
+- 保持每个文件的原有语言与句末标点风格：cc-plugin manage 中文 / search 英文；kimi-plugin jfox-manage 中文 / jfox-search 英文 / using-jfox 中文；pi 版 jfox-common 中文、jfox-search 英文；kimi-cli 两份英文。pi 与 kimi-cli 版 search 的错误列表不带句末句点，cc / kimi 版带。
 - 健康检查命令清单的注释列宽度以该文件现有清单为准（jfox-manage 更宽）；`jfox index rebuild-bm25`（jfox-manage:484）与 `jfox-manage:433` 切换模型句不动。
 - 新增测试的文件名、函数名不得含 `vector` / `semantic` / `embedding` / `search` / `suggest` / `query` / `bulk` / `batch` / `large` / `many`（conftest 按 nodeid 子串自动打标，命中即被 Fast CI 静默 deselect）；不按被测文件 parametrize。
 - 技能子树只从 `REPO_ROOT/packages` 与 `REPO_ROOT/skills-recommend` rglob `SKILL.md`，不从 `REPO_ROOT` 整树 rglob。

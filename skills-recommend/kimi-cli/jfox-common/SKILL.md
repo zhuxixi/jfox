@@ -229,9 +229,9 @@ Analyze metrics to detect 5 decay patterns:
 
 **4. Index stale (out of sync)**
 
-- Signal: `jfox index verify` reports mismatches
-- Cause: Files modified outside jfox CLI
-- Fix: `jfox index repair` (fixes only the verify-reported gaps/orphans); run `jfox index rebuild` only after switching the embedding model, if repair reports `vector_dimension_warning`, or if ChromaDB reports `Error finding id`
+- Signal: `jfox index verify` reports missing entries or orphans
+- Cause: Files added or deleted outside jfox CLI
+- Fix: `jfox index repair` fixes only the verify-reported gaps/orphans (preferred). repair cannot help in three cases: `jfox index verify` itself errors — repair will not run, fix the reported file / directory / lock problem first; verify passes but results are stale — the content changed outside the CLI with the ID unchanged (verify compares IDs, not content): re-save the note with `jfox edit`, or run `jfox index rebuild` for many notes; BM25-only drift — inspect with `jfox index bm25-status`, rebuild with `jfox index rebuild-bm25`. `jfox index rebuild` is also for: switching the embedding model; repair reporting `vector_dimension_warning` (confirm the embedding model is consistent first); ChromaDB reporting `Error finding id`.
 
 **5. Hub dependency (fragile structure)**
 
@@ -325,7 +325,7 @@ jfox graph --stats --json
 jfox graph --orphans --json
 jfox index verify
 jfox index repair                                     # Fix only verify-reported gaps/orphans (preferred)
-jfox index rebuild                                    # Full rebuild (not for daily use: only after switching embedding models, when repair reports vector_dimension_warning, or on ChromaDB "Error finding id" corruption)
+jfox index rebuild                                    # Full rebuild (not for daily use: switching embedding models / repair reports vector_dimension_warning / ChromaDB "Error finding id" corruption / many notes changed outside the CLI)
 jfox inbox --json --limit <N>
 
 # Daemon
@@ -343,5 +343,9 @@ All commands support `--kb <name>` and `--format json` (or `--json`).
 | "Knowledge base already exists" | Use `jfox kb switch <name>` or create with a different name |
 | "Path is outside managed directory" | All KBs must be under `~/.zettelkasten/` |
 | `jfox: command not found` | Install: `uv tool install jfox-cli` |
-| Index stale or verify failure | Run `jfox index repair` (fixes only the verify-reported gaps/orphans); run `jfox index rebuild` only after switching the embedding model, if repair reports `vector_dimension_warning`, or if ChromaDB reports `Error finding id` |
+| `jfox index verify` reports missing entries or orphans | Run `jfox index repair` (fixes only the verify-reported gaps/orphans; preferred) |
+| `jfox index verify` itself errors | Repair will not run: fix the reported file / directory / lock problem first, then verify → repair |
+| Verify passes but results are stale | Content changed outside the CLI with the ID unchanged (verify compares IDs, not content): re-save the note with `jfox edit`, or run `jfox index rebuild` for many notes |
+| BM25-only drift | Inspect with `jfox index bm25-status`, rebuild with `jfox index rebuild-bm25` |
+| When `jfox index rebuild` is needed | Switching the embedding model; repair reporting `vector_dimension_warning` (confirm the embedding model is consistent first); ChromaDB reporting `Error finding id` |
 | `ingest-log` "Not a git repository" | Provide correct Git repository path |

@@ -16,7 +16,7 @@ Search and retrieve notes from the Zettelkasten knowledge base.
 
 ## Prerequisites
 
-Knowledge base must be initialized (`jfox init`). If `jfox index verify` reports mismatches, run `jfox index repair` first; run `jfox index rebuild` only after switching the embedding model, if repair reports `vector_dimension_warning`, or if ChromaDB reports `Error finding id`.
+Knowledge base must be initialized (`jfox init`). If `jfox index verify` reports missing entries or orphans, run `jfox index repair` first (it fixes only those). Verify compares IDs, not content: if it passes but results are stale, the notes changed outside the CLI with their IDs unchanged — re-save them with `jfox edit`, or run `jfox index rebuild` to re-embed everything. `jfox index rebuild` is also for switching the embedding model, a `vector_dimension_warning` from repair (confirm the embedding model is consistent first), or ChromaDB `Error finding id`; BM25-only drift goes to `jfox index rebuild-bm25`.
 
 ## Search Strategy Selection
 
@@ -114,6 +114,6 @@ jfox search "<query>" --kb work --json
 
 ## Error Handling
 
-- **"Index not found"**: Run `jfox index repair` to backfill the missing index entries; run `jfox index rebuild` only under the conditions listed in Prerequisites
+- **"Index not found"**: Run `jfox index repair` to backfill the missing vector index entries; for BM25-only drift run `jfox index rebuild-bm25`; see Prerequisites for the remaining `rebuild` cases
 - **Empty results**: Try broader query, switch to `hybrid` mode, or lower `--threshold`
 - **Slow search**: First search loads embedding model (30-60s). Subsequent searches are fast. Use `jfox daemon start` to avoid repeated loading.

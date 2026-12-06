@@ -2,6 +2,7 @@
 
 Drafted: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T21:14:00+08:00
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T21:31:00+08:00
+Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T22:16:00+08:00
 
 Issue: <https://github.com/zhuxixi/jfox/issues/621>
 Related: #387 / PR #618（repair 本体与 README / troubleshooting 口径）、#519 / PR #537（README 回填句来源）、#502（plugin_inventory）
@@ -13,6 +14,7 @@ Related: #387 / PR #618（repair 本体与 README / troubleshooting 口径）、
 > 采纳 R2-D2，§9 A1 的保留语境补 `jfox index rebuild-bm25`（jfox-manage:484）；
 > 采纳 R2-D3，§8.1 注明注释列以各文件现有清单为准（jfox-manage 的列更宽）；
 > 采纳 R2-D4 并扩一步，rebuild 触发条件统一为三项（新增 D7），README:83 与 troubleshooting.md:41 各补一个子句，范围 11 → 12 个文件。
+> 修订说明（终审后，v3）：采纳 P1-1 / P1-2 / P2-1 / P2-2——repair 的边界（verify 执行报错 / 同 ID 外部修改 / BM25-only 漂移）写进定句；rebuild 的触发条件不再是排他的三项；README:81 的「no full rebuild needed」改为限定「缺失条目」；测试把命令 + 注释成对钉住并钉 using-jfox 速查顺序；D4 语言描述订正。
 
 ## 1. 背景
 
@@ -43,6 +45,7 @@ README 与 `docs/troubleshooting.md` 已按此口径更新，但 SKILL.md 只追
 - 不改生成文档 `docs/cli-reference.md`、`docs/plugin-inventory.md`（由 `scripts/generate_docs.py` 产出）。
 - 不改 CLAUDE.md / AGENTS.md（其中的 rebuild 均为合法场景）。
 - 不改 "Index not found" 这个触发词本身：CLI 已不产生该字面量（全 `jfox/` 只有 `jfox/bm25_index.py:124` 的 INFO 日志），属另一议题。
+- troubleshooting.md 的改动范围注明为「Index Issues 小节加一段 + :41 句尾」。
 - 不 bump cc-plugin / kimi-plugin 版本号、不发版：版本在独立的发版 PR 里 bump（惯例见 #628）。
 - 不修 AGENTS.md 的 markdownlint 本地命令写法（已记 deferred-todos）。
 
@@ -56,10 +59,13 @@ README 与 `docs/troubleshooting.md` 已按此口径更新，但 SKILL.md 只追
 扩展三：`README.md:83` 与 `docs/troubleshooting.md:41` 各补一个子句（见 D7）。
 三处扩展都是「同一矛盾、同一验收意图」，不是功能夹带；每处都在 §8 逐句钉死，设计评审时可单独否掉。
 
-**D2｜口径以 README:83 + troubleshooting.md:41 + 运行时提示为准，rebuild 的触发条件只有一份清单（见 D7 与 §6）。**
+**D2｜口径以运行时行为为准：repair 是日常首选但有三类修不了的情况；rebuild 的保留场景只有一份清单（见 D7 与 §6）。**
 
-「索引过时 / verify 异常 / Index not found」→ 首选 `jfox index repair`。「切换 embedding 模型后」→ 保持 `rebuild`。
-「补装 embed 组件后回填」→ `repair`，与 `format_embed_hint()` 的「补装后运行 `jfox index repair` 可补建语义索引（无需全量 rebuild）」一致。
+「verify 报告漏索引 / 孤儿 / Index not found」→ 首选 `jfox index repair`（按 verify 差集只修漏索引/孤儿）。
+repair 修不了的三种情况：`jfox index verify` 本身执行报错——repair 不会运行，先按报错修好文件 / 目录 / 锁等读取问题；
+verify 通过但检索结果陈旧——内容在 CLI 之外被改过而 ID 未变（verify 只对账 ID、不比对内容），用 `jfox edit` 重新保存该笔记，批量则 `jfox index rebuild`；
+仅 BM25 关键词索引漂移——`jfox index bm25-status` 查看，`jfox index rebuild-bm25` 重建。
+「补装 embed 组件后回填」→ `repair` 补缺失的条目；但组件缺失期间被编辑过的笔记旧向量仍在原位，需要 `jfox index rebuild` 全量重嵌。
 「Index not found → repair」成立的前提已核：`VectorStore.init()`（`jfox/vector_store.py:131`）用
 `get_or_create_collection`，collection 缺失 → 空 id 集 → verify 把全部笔记判为 missing → repair 补嵌。
 
@@ -67,15 +73,15 @@ README 与 `docs/troubleshooting.md` 已按此口径更新，但 SKILL.md 只追
 
 现状是 `rebuild # 重建索引` 在前、`repair # …（日常首选；切换 embedding 模型才用 rebuild）` 在后：
 两行各自看都对，但顺序把次选放在前面。调整为首选在前，并把 rebuild 的注释从无条件的「重建索引」
-改成「全量重建（日常不用；仅切换 embedding 模型 / repair 报 vector_dimension_warning / ChromaDB 报 Error finding id 时）」。
+改成「全量重建（日常不用；切换 embedding 模型 / repair 报 vector_dimension_warning / ChromaDB 报 Error finding id 损坏 / CLI 之外改动过多时）」。
 注释列的对齐宽度以**各文件现有清单**为准：jfox-manage 的清单含 `rebuild-bm25` / `bm25-status` 等更长命令，注释列比
 cc manage 与 pi jfox-common 宽，替换时不要照抄别处的空格数。
 
 **D4｜保持各文件原有语言与句末标点风格，逐句替换、不改写段落。**
 
 issue「注意」里「cc/kimi-cli 英文，pi/kimi-plugin 中文」与实际不符。实际语言：cc-plugin 的 manage 中文、
-search 英文；kimi-plugin 的 jfox-manage 中文、jfox-search 英文、using-jfox 中文；pi 版 jfox-common 与
-jfox-search 均英文；kimi-cli 两份均英文。
+search 英文；kimi-plugin 的 jfox-manage 中文、jfox-search 英文、using-jfox 中文；pi 版 jfox-common 中文、
+jfox-search 英文；kimi-cli 两份均英文。
 pi 版与 kimi-cli 版 search 技能的错误列表不带句末句点，cc / kimi 版带。替换句按每个文件的实际风格在 §8 逐句钉死。
 
 **D5｜新增静态防漂移测试 `tests/unit/test_skill_docs_repair_first.py`，永久保留、进 Fast CI。**
@@ -83,7 +89,7 @@ pi 版与 kimi-cli 版 search 技能的错误列表不带句末句点，cc / kim
 两个断言面：
 
 - 负面：`packages/*/skills/**/SKILL.md`、`skills-recommend/**/SKILL.md`、`README.md`、`docs/installation.md`、
-  `docs/troubleshooting.md` 不含本次删除的 8 条旧措辞（逐行子串匹配，大小写敏感，清单见 §10）。
+  `docs/troubleshooting.md` 不含本次删除的 13 条旧措辞（逐行子串匹配，大小写敏感，清单见 §10）。
 - 正面：9 份范围内 SKILL.md 均含 `jfox index repair`；README / installation 含新回填句；
   README:83 与 troubleshooting.md:41 含 `vector_dimension_warning` 子句且仍含 repair-first 句；
   `jfox-manage:433` 的切换模型句仍在（防过度删除）。
@@ -100,25 +106,31 @@ Fast CI 跑 `not embedding and not slow`，命中即静默 deselect（#622 / #63
 文件名 `test_skill_docs_repair_first.py` 与三个函数名均不含上述子串。若按被测文件 parametrize，
 id 含 `skills/search/` 会命中 `search`，所以文件遍历放在测试函数内循环，汇总全部违规后一次断言。
 
-**D7｜rebuild 的触发条件统一为三项，README:83 与 troubleshooting.md:41 各补一个子句。**
+**D7｜repair 的边界 + rebuild 的保留场景，README:83 与 troubleshooting.md:41 各补限定子句。**
 
-三项是：切换 embedding 模型后；repair 报 `vector_dimension_warning`；ChromaDB 报 `Error finding id`。
-新写的每一句都原样使用这同一份清单（中文一句、英文一句，见 §8），不按受众裁剪。
-前两项不能互相替代：切换模型后索引若仍一致，repair 是 no-op、不会报维度告警，只有 rebuild 能重嵌
+repair 的边界（修不了的三种情况）与 rebuild 的保留场景合并写进每一份文档的定句（中文三句 ZH_SCOPE / ZH_LIMITS / ZH_REBUILD、
+英文三句 EN_SCOPE / EN_LIMITS / EN_REBUILD，见 §8），不按受众裁剪；rebuild 的场景不再是排他的三项，
+还包括「笔记在 CLI 之外被改动而 ID 未变、需全量重嵌」这一 repair 修不了的情况。
+切换模型与维度告警不能互相替代：切换模型后索引若仍一致，repair 是 no-op、不会报维度告警，只有 rebuild 能重嵌
 （运行时迁移提示 `jfox/cli.py:1285-1289` 也直接要求 rebuild）；反之，维度告警也可能在没切换模型时出现
-（索引由另一套模型配置的进程构建）。README:83 与 troubleshooting.md:41 现在只列两项且写的是 only when，
+（索引由另一套模型配置的进程构建），此时先确认 embedding 模型一致再 rebuild。
+README:83 与 troubleshooting.md:41 现在只列两项且写的是 only when，
 与 CLI repair table 的运行时提示（`jfox/cli.py:3183`「向量索引写入被拒绝，需 `jfox index rebuild`」）不一致，
-各补一个子句即对齐。这两份文件不在 issue 清单里，属一致性扩展，与 D1 的前两处同性质。
+各补限定子句即对齐；README:81 的「no full rebuild needed」过度承诺（组件缺失期间编辑过的笔记旧向量仍在），改为限定「缺失条目」。
+这两份文件不在 issue 清单里，属一致性扩展，与 D1 的前两处同性质。
 
 ## 6. 口径映射（变更前 → 变更后）
 
 | 场景 | 变更前 | 变更后 |
 |---|---|---|
-| 索引过时 / `index verify` 报告不匹配 / "Index not found" | `jfox index rebuild` | 首选 `jfox index repair`；`jfox index rebuild` 只在三项条件之一成立时用（见 D7） |
+| verify 报告漏索引 / 孤儿 / "Index not found" | `jfox index rebuild` | `jfox index repair`（日常首选，按 verify 差集只修漏索引/孤儿） |
+| `jfox index verify` 本身执行报错 | （未提） | repair 不会运行；先按报错修好文件 / 目录 / 锁等读取问题，再 verify → repair |
+| verify 通过但检索结果陈旧（CLI 之外改动、ID 未变） | （未提） | `jfox edit` 重存单篇；批量 `jfox index rebuild`（verify 只对账 ID、不比对内容） |
+| 仅 BM25 关键词索引漂移 | （未提） | `jfox index bm25-status` 查看，`jfox index rebuild-bm25` 重建 |
 | 切换 embedding_model 后 | `jfox index rebuild` | 不变 |
-| 补装 embed 组件后回填语义索引 | `jfox index rebuild` | `jfox index repair` |
+| 补装 embed 组件后回填语义索引 | `jfox index rebuild` | `jfox index repair` 补缺失条目；组件缺失期间被编辑过的笔记需 `jfox index rebuild` 全量重嵌 |
 | `index rebuild --backlinks` | 无 | 不变（backlinks 重算，非索引修复） |
-| README:83 / troubleshooting.md:41 列出的 rebuild 条件 | 两项：切换模型、`Error finding id` | 三项：切换模型、repair 报 `vector_dimension_warning`、`Error finding id` |
+| README:83 / troubleshooting.md:41 列出的 rebuild 条件 | 两项：切换模型、`Error finding id` | 切换模型、repair 报 `vector_dimension_warning`（先确认 embedding 模型一致）、`Error finding id`、CLI 之外改动过多 |
 
 契约影响：无 JSON / CLI 契约变更；纯文档替换 + 新增一个测试文件。
 
@@ -131,9 +143,18 @@ id 含 `skills/search/` 会命中 `search`，所以文件遍历放在测试函�
 
 ## 8. 涉及文件（实现级，逐句）
 
-以下 diff 块里行首 `-` 为现句、`+` 为新句；行号为 `96f8c2a` 基线。
-rebuild 触发条件的中文定句是「仅当切换了 embedding 模型、repair 报 `vector_dimension_warning`、或 ChromaDB 报 `Error finding id` 时才 `jfox index rebuild`」，
-英文定句是 "run `jfox index rebuild` only after switching the embedding model, if repair reports `vector_dimension_warning`, or if ChromaDB reports `Error finding id`"。
+以下 diff 块里行首 `-` 为 v2 现句（本分支 `ae0949e`）、`+` 为 v3 新句。
+v3 中文定句三句（ZH_SCOPE / ZH_LIMITS / ZH_REBUILD；写进文档时按「。」「。」顺序连成一段，中间不留空行）：
+
+- `jfox index repair` 按 verify 差集只修漏索引/孤儿（日常首选）。
+- repair 修不了的三种情况：`jfox index verify` 本身执行报错——repair 不会运行，先按报错修好文件 / 目录 / 锁等读取问题；verify 通过但检索结果陈旧——内容在 CLI 之外被改过而 ID 未变（verify 只对账 ID、不比对内容），用 `jfox edit` 重新保存该笔记，批量则 `jfox index rebuild`；仅 BM25 关键词索引漂移——`jfox index bm25-status` 查看，`jfox index rebuild-bm25` 重建。
+- `jfox index rebuild` 另用于：切换 embedding 模型；repair 报 `vector_dimension_warning`（先确认 embedding 模型一致）；ChromaDB 报 `Error finding id`。
+
+v3 英文定句三句（EN_SCOPE / EN_LIMITS / EN_REBUILD；同样连成一段）：
+
+- `jfox index repair` fixes only the verify-reported gaps/orphans (preferred).
+- repair cannot help in three cases: `jfox index verify` itself errors — repair will not run, fix the reported file / directory / lock problem first; verify passes but results are stale — the content changed outside the CLI with the ID unchanged (verify compares IDs, not content): re-save the note with `jfox edit`, or run `jfox index rebuild` for many notes; BM25-only drift — inspect with `jfox index bm25-status`, rebuild with `jfox index rebuild-bm25`.
+- `jfox index rebuild` is also for: switching the embedding model; repair reporting `vector_dimension_warning` (confirm the embedding model is consistent first); ChromaDB reporting `Error finding id`.
 
 ### 8.1 manage 类中文 3 份
 
@@ -141,28 +162,33 @@ rebuild 触发条件的中文定句是「仅当切换了 embedding 模型、repa
 `packages/kimi-plugin/skills/jfox-manage/SKILL.md`（:321 / :482-483 / :520；`:433` 切换模型行、`:484` `rebuild-bm25` 行不动）、
 `skills-recommend/pi/jfox-common/SKILL.md`（:270 / :392-393 / :418）。
 
-「索引失效」小节修复行：
+「索引失效」小节三行整体替换（修复行 = `- **修复**：` + ZH_SCOPE + ZH_LIMITS + ZH_REBUILD）：
 
 ```diff
--- **修复**：`jfox index rebuild` 重建搜索索引
-+- **修复**：`jfox index repair` 按 verify 差集只修漏索引/孤儿；仅当切换了 embedding 模型、repair 报 `vector_dimension_warning`、或 ChromaDB 报 `Error finding id` 时才 `jfox index rebuild`
+-- **信号**：`jfox index verify` 报告不匹配
+-- **原因**：文件在 jfox CLI 之外被添加或修改
+-- **修复**：`jfox index repair` 按 verify 差集只修漏索引/孤儿；仅当切换了 embedding 模型、repair 报 `vector_dimension_warning`、或 ChromaDB 报 `Error finding id` 时才 `jfox index rebuild`
++- **信号**：`jfox index verify` 报告漏索引 / 孤儿
++- **原因**：文件在 jfox CLI 之外被添加或删除
++- **修复**：`jfox index repair` 按 verify 差集只修漏索引/孤儿（日常首选）。repair 修不了的三种情况：`jfox index verify` 本身执行报错——repair 不会运行，先按报错修好文件 / 目录 / 锁等读取问题；verify 通过但检索结果陈旧——内容在 CLI 之外被改过而 ID 未变（verify 只对账 ID、不比对内容），用 `jfox edit` 重新保存该笔记，批量则 `jfox index rebuild`；仅 BM25 关键词索引漂移——`jfox index bm25-status` 查看，`jfox index rebuild-bm25` 重建。`jfox index rebuild` 另用于：切换 embedding 模型；repair 报 `vector_dimension_warning`（先确认 embedding 模型一致）；ChromaDB 报 `Error finding id`。
 ```
 
-健康检查命令清单（两行互换顺序并改写 rebuild 注释；jfox-manage 原 rebuild 注释为「重建向量索引」，其余两份为「重建索引」；
-新行的注释列宽度以该文件现有清单为准，jfox-manage 比 cc manage / pi jfox-common 宽）：
+健康检查清单的 rebuild 注释（repair 行不动；`#` 列保持各文件现状）：
 
 ```diff
--jfox index rebuild                           # 重建索引
--jfox index repair                            # 按 verify 差集只修漏索引/孤儿（日常首选；切换 embedding 模型才用 rebuild）
-+jfox index repair                            # 按 verify 差集只修漏索引/孤儿（日常首选）
-+jfox index rebuild                           # 全量重建（日常不用；仅切换 embedding 模型 / repair 报 vector_dimension_warning / ChromaDB 报 Error finding id 时）
+-jfox index rebuild                           # 全量重建（日常不用；仅切换 embedding 模型 / repair 报 vector_dimension_warning / ChromaDB 报 Error finding id 时）
++jfox index rebuild                           # 全量重建（日常不用；切换 embedding 模型 / repair 报 vector_dimension_warning / ChromaDB 报 Error finding id 损坏 / CLI 之外改动过多时）
 ```
 
-错误处理表行：
+错误处理表：一行换成五行（位置不变，仍在原行处）：
 
 ```diff
--| 索引过时或 `jfox index verify` 异常 | 运行 `jfox index rebuild` 重建搜索索引 |
-+| 索引过时或 `jfox index verify` 异常 | 运行 `jfox index repair`（只修 verify 报出的漏索引/孤儿）；仅当切换了 embedding 模型、repair 报 `vector_dimension_warning`、或 ChromaDB 报 `Error finding id` 时才 `jfox index rebuild` |
+-| 索引过时或 `jfox index verify` 异常 | 运行 `jfox index repair`（只修 verify 报出的漏索引/孤儿）；仅当切换了 embedding 模型、repair 报 `vector_dimension_warning`、或 ChromaDB 报 `Error finding id` 时才 `jfox index rebuild` |
++| `jfox index verify` 报告漏索引 / 孤儿 | 运行 `jfox index repair`（只修 verify 报出的漏索引/孤儿；日常首选） |
++| `jfox index verify` 本身执行报错 | repair 不会运行：先按报错修复文件 / 目录 / 锁等读取问题，再 verify → repair |
++| verify 通过但检索结果陈旧 | 内容在 CLI 之外被改过而 ID 未变（verify 只对账 ID、不比对内容）：`jfox edit` 重新保存该笔记，批量则 `jfox index rebuild` |
++| 仅 BM25 关键词索引漂移 | `jfox index bm25-status` 查看，`jfox index rebuild-bm25` 重建 |
++| 需要 `jfox index rebuild` 的场景 | 切换 embedding 模型；repair 报 `vector_dimension_warning`（先确认 embedding 模型一致）；ChromaDB 报 `Error finding id` |
 ```
 
 ### 8.2 manage 类英文 1 份
@@ -170,20 +196,30 @@ rebuild 触发条件的中文定句是「仅当切换了 embedding 模型、repa
 适用：`skills-recommend/kimi-cli/jfox-common/SKILL.md`（:234 / :327-328 / :346）。
 
 ```diff
--- Fix: `jfox index rebuild`
-+- Fix: `jfox index repair` (fixes only the verify-reported gaps/orphans); run `jfox index rebuild` only after switching the embedding model, if repair reports `vector_dimension_warning`, or if ChromaDB reports `Error finding id`
+-- Signal: `jfox index verify` reports mismatches
+-- Cause: Files modified outside jfox CLI
+-- Fix: `jfox index repair` (fixes only the verify-reported gaps/orphans); run `jfox index rebuild` only after switching the embedding model, if repair reports `vector_dimension_warning`, or if ChromaDB reports `Error finding id`
++- Signal: `jfox index verify` reports missing entries or orphans
++- Cause: Files added or deleted outside jfox CLI
++- Fix: `jfox index repair` fixes only the verify-reported gaps/orphans (preferred). repair cannot help in three cases: `jfox index verify` itself errors — repair will not run, fix the reported file / directory / lock problem first; verify passes but results are stale — the content changed outside the CLI with the ID unchanged (verify compares IDs, not content): re-save the note with `jfox edit`, or run `jfox index rebuild` for many notes; BM25-only drift — inspect with `jfox index bm25-status`, rebuild with `jfox index rebuild-bm25`. `jfox index rebuild` is also for: switching the embedding model; repair reporting `vector_dimension_warning` (confirm the embedding model is consistent first); ChromaDB reporting `Error finding id`.
 ```
 
-```diff
--jfox index rebuild
--jfox index repair                                     # Fix only verify-reported gaps/orphans (preferred; rebuild only after switching embedding models)
-+jfox index repair                                     # Fix only verify-reported gaps/orphans (preferred)
-+jfox index rebuild                                    # Full rebuild (not for daily use: only after switching embedding models, when repair reports vector_dimension_warning, or on ChromaDB "Error finding id" corruption)
-```
+清单 rebuild 注释（`#` 列与该文件 repair 行同列）：
 
 ```diff
--| Index stale or verify failure | Run `jfox index rebuild` |
-+| Index stale or verify failure | Run `jfox index repair` (fixes only the verify-reported gaps/orphans); run `jfox index rebuild` only after switching the embedding model, if repair reports `vector_dimension_warning`, or if ChromaDB reports `Error finding id` |
+-jfox index rebuild                                    # Full rebuild (not for daily use: only after switching embedding models, when repair reports vector_dimension_warning, or on ChromaDB "Error finding id" corruption)
++jfox index rebuild                                    # Full rebuild (not for daily use: switching embedding models / repair reports vector_dimension_warning / ChromaDB "Error finding id" corruption / many notes changed outside the CLI)
+```
+
+错误处理表：一行换成五行：
+
+```diff
+-| Index stale or verify failure | Run `jfox index repair` (fixes only the verify-reported gaps/orphans); run `jfox index rebuild` only after switching the embedding model, if repair reports `vector_dimension_warning`, or if ChromaDB reports `Error finding id` |
++| `jfox index verify` reports missing entries or orphans | Run `jfox index repair` (fixes only the verify-reported gaps/orphans; preferred) |
++| `jfox index verify` itself errors | Repair will not run: fix the reported file / directory / lock problem first, then verify → repair |
++| Verify passes but results are stale | Content changed outside the CLI with the ID unchanged (verify compares IDs, not content): re-save the note with `jfox edit`, or run `jfox index rebuild` for many notes |
++| BM25-only drift | Inspect with `jfox index bm25-status`, rebuild with `jfox index rebuild-bm25` |
++| When `jfox index rebuild` is needed | Switching the embedding model; repair reporting `vector_dimension_warning` (confirm the embedding model is consistent first); ChromaDB reporting `Error finding id` |
 ```
 
 ### 8.3 search 类 4 份
@@ -191,69 +227,67 @@ rebuild 触发条件的中文定句是「仅当切换了 embedding 模型、repa
 适用：`packages/cc-plugin/skills/search/SKILL.md`（:12 / :110）、`packages/kimi-plugin/skills/jfox-search/SKILL.md`（:12 / :110）、
 `skills-recommend/pi/jfox-search/SKILL.md`（:19 / :117）、`skills-recommend/kimi-cli/jfox-search/SKILL.md`（:15 / :113）。
 
-前置条件（4 份同句；本文件内完整的三项条件只在这里出现一次）：
+前置条件（4 份同句）：
 
 ```diff
--Knowledge base must be initialized (`jfox init`). If search index is stale, run `jfox index rebuild` first.
-+Knowledge base must be initialized (`jfox init`). If `jfox index verify` reports mismatches, run `jfox index repair` first; run `jfox index rebuild` only after switching the embedding model, if repair reports `vector_dimension_warning`, or if ChromaDB reports `Error finding id`.
+-Knowledge base must be initialized (`jfox init`). If `jfox index verify` reports mismatches, run `jfox index repair` first; run `jfox index rebuild` only after switching the embedding model, if repair reports `vector_dimension_warning`, or if ChromaDB reports `Error finding id`.
++Knowledge base must be initialized (`jfox init`). If `jfox index verify` reports missing entries or orphans, run `jfox index repair` first (it fixes only those). Verify compares IDs, not content: if it passes but results are stale, the notes changed outside the CLI with their IDs unchanged — re-save them with `jfox edit`, or run `jfox index rebuild` to re-embed everything. `jfox index rebuild` is also for switching the embedding model, a `vector_dimension_warning` from repair (confirm the embedding model is consistent first), or ChromaDB `Error finding id`; BM25-only drift goes to `jfox index rebuild-bm25`.
 ```
 
-错误处理 "Index not found" 行引用前置条件，不重复条件清单。cc / kimi 版带句末句点：
+错误处理 "Index not found" 行，cc / kimi 版带句末句点：
 
 ```diff
--- **"Index not found"**: Run `jfox index rebuild` to build the search index.
-+- **"Index not found"**: Run `jfox index repair` to backfill the missing index entries; run `jfox index rebuild` only under the conditions listed in Prerequisites.
+-- **"Index not found"**: Run `jfox index repair` to backfill the missing index entries; run `jfox index rebuild` only under the conditions listed in Prerequisites.
++- **"Index not found"**: Run `jfox index repair` to backfill the missing vector index entries; for BM25-only drift run `jfox index rebuild-bm25`; see Prerequisites for the remaining `rebuild` cases.
 ```
 
 pi / kimi-cli 版不带句末句点：
 
 ```diff
--- **"Index not found"**: Run `jfox index rebuild`
-+- **"Index not found"**: Run `jfox index repair` to backfill the missing index entries; run `jfox index rebuild` only under the conditions listed in Prerequisites
+-- **"Index not found"**: Run `jfox index repair` to backfill the missing index entries; run `jfox index rebuild` only under the conditions listed in Prerequisites
++- **"Index not found"**: Run `jfox index repair` to backfill the missing vector index entries; for BM25-only drift run `jfox index rebuild-bm25`; see Prerequisites for the remaining `rebuild` cases
 ```
 
 ### 8.4 README 与 installation
 
+`README.md:81` 与 `docs/installation.md:85` 句尾做同一替换（installation 句首 "After installing the `[embed]` component" 不动）：
+
 ```diff
--After installing the component, run `jfox index rebuild` to backfill the semantic index.
-+After installing the component, run `jfox index repair` to backfill the semantic index (no full rebuild needed).
+-After installing the component, run `jfox index repair` to backfill the semantic index (no full rebuild needed).
++After installing the component, run `jfox index repair` to backfill the missing semantic index entries; a full `jfox index rebuild` is only needed if notes were edited while the component was missing (their old vectors stay in place) or if repair reports `vector_dimension_warning` (confirm the embedding model is consistent first).
 ```
 
-`README.md:81` 与 `docs/installation.md:85` 做同一替换；installation 句首为 "After installing the `[embed]` component"，其余相同。
-
-### 8.5 README:83 与 troubleshooting.md:41 补条件子句（D7）
+### 8.5 README:83 与 troubleshooting.md 补限定子句（D7）
 
 `README.md:83` 句尾：
 
 ```diff
--prefer `repair` for everyday index inconsistency and use `rebuild` only when switching the embedding model or when ChromaDB reports `Error finding id` corruption.
-+prefer `repair` for everyday index inconsistency; use `rebuild` only when switching the embedding model, when `repair` reports `vector_dimension_warning`, or when ChromaDB reports `Error finding id` corruption.
+-prefer `repair` for everyday index inconsistency; use `rebuild` only when switching the embedding model, when `repair` reports `vector_dimension_warning`, or when ChromaDB reports `Error finding id` corruption.
++prefer `repair` for everyday index inconsistency; use `rebuild` for a full re-embed after switching the embedding model, when `repair` reports `vector_dimension_warning` (confirm the embedding model is consistent first), on ChromaDB `Error finding id` corruption, or when notes were changed outside the CLI with their IDs unchanged (verify compares IDs only, so `repair` cannot refresh them; `jfox edit` re-saves a single note).
 ```
 
-`docs/troubleshooting.md:41` 句尾：
+`docs/troubleshooting.md`「Index Issues」小节：在代码块（以 `jfox index repair` 结尾的 ```bash 块）之后、现有段落之前，插入一段（前后各留一个空行）：
+
+```markdown
+If `index verify` passes but results are still stale, the notes changed outside the CLI with their IDs unchanged (verify compares IDs only): re-save them with `jfox edit`, or run `jfox index rebuild`; BM25-only drift is covered by `jfox index rebuild-bm25`.
+```
+
+现有段落句尾：
 
 ```diff
--Use `jfox index rebuild` for a full rebuild after switching the embedding model, or when ChromaDB reports `Error finding id` corruption.
-+Use `jfox index rebuild` for a full rebuild after switching the embedding model, when `repair` reports `vector_dimension_warning`, or when ChromaDB reports `Error finding id` corruption.
+-Use `jfox index rebuild` for a full rebuild after switching the embedding model, when `repair` reports `vector_dimension_warning`, or when ChromaDB reports `Error finding id` corruption.
++Use `jfox index rebuild` for a full rebuild after switching the embedding model, when `repair` reports `vector_dimension_warning` (confirm the embedding model is consistent first), on ChromaDB `Error finding id` corruption, or when notes were changed outside the CLI with their IDs unchanged.
 ```
 
 两行各自的前半句（repair 的成本说明）不动。
 
 ### 8.6 using-jfox（kimi）
 
-适用：`packages/kimi-plugin/skills/using-jfox/SKILL.md`。命令速查在 verify 与 rebuild 之间插入 repair（该速查无注释风格，保持）：
+适用：`packages/kimi-plugin/skills/using-jfox/SKILL.md`。速查清单（verify / repair / rebuild 三行）不动。
 
 ```diff
- jfox index verify
-+jfox index repair
- jfox index rebuild
-```
-
-错误处理速查表行：
-
-```diff
--| `Index not found` / 索引异常 | `jfox index rebuild` |
-+| `Index not found` / 索引异常 | `jfox index repair`（只修 verify 报出的漏索引/孤儿）；仅当切换了 embedding 模型、repair 报 `vector_dimension_warning`、或 ChromaDB 报 `Error finding id` 时才 `jfox index rebuild` |
+-| `Index not found` / 索引异常 | `jfox index repair`（只修 verify 报出的漏索引/孤儿）；仅当切换了 embedding 模型、repair 报 `vector_dimension_warning`、或 ChromaDB 报 `Error finding id` 时才 `jfox index rebuild` |
++| `Index not found` / 索引异常 | `jfox index repair` 补齐缺失的向量索引条目（只修 verify 报出的漏索引/孤儿）；verify 通过但检索陈旧 = 内容在 CLI 之外被改过而 ID 未变，`jfox edit` 重存或 `jfox index rebuild`；仅 BM25 漂移用 `jfox index rebuild-bm25` |
 ```
 
 ### 8.7 新增测试
@@ -264,8 +298,8 @@ pi / kimi-cli 版不带句末句点：
 
 | ID | 功能点 | 验收方式 | 具体验证 | 通过标准 |
 |----|--------|----------|----------|----------|
-| A1 | 12 个文件不再含旧指引措辞（负面） | 自动化（static） | `uv run pytest tests/unit/test_skill_docs_repair_first.py -q` | `test_no_stale_rebuild_guidance` 通过；可人工复核 `rg -n 'index rebuild' <12 文件>`，剩余命中只落在保留语境：健康检查清单的 rebuild 行、`jfox index rebuild-bm25`（jfox-manage:484，BM25 重建，不在改动范围）、`jfox-manage:433` 切换模型句、带三项条件的新句、README:83 与 troubleshooting.md:41 的条件句 |
-| A2 | 新口径句逐文件存在、合法 rebuild 句未被误删、语言未切换（正面） | 自动化（static） | 同上文件 | `test_repair_first_sentences_present` 通过：9 份 SKILL.md 含 `jfox index repair`；README / installation 含 "run `jfox index repair` to backfill the semantic index"；README 与 troubleshooting 含 "`repair` reports `vector_dimension_warning`" 且 README 仍含 "prefer `repair` for everyday index inconsistency"；jfox-manage 仍含 `:433` 句 |
+| A1 | 12 个文件不再含旧指引措辞（负面） | 自动化（static） | `uv run pytest tests/unit/test_skill_docs_repair_first.py -q` | `test_no_stale_rebuild_guidance` 通过；可人工复核 `rg -n 'index rebuild' <12 文件>`，剩余命中只落在保留语境：健康检查清单的 rebuild 行、`jfox index rebuild-bm25`（BM25 重建，不在改动范围）、`jfox-manage:433` 切换模型句、v3 定句与 rebuild 场景句、README:83 与 troubleshooting.md 的条件句、troubleshooting.md「Index Issues」新段落 |
+| A2 | 新口径句逐文件存在、合法 rebuild 句未被误删、语言未切换（正面） | 自动化（static） | 同上文件 | `test_repair_first_sentences_present` 通过：12 份文档各自含 v3 定句子串；manage 类清单的命令 + 注释用多行 regex 成对钉住；using-jfox 速查保持 verify → repair → rebuild 顺序；troubleshooting 含 repair-first 子句；README 仍含 "prefer `repair` for everyday index inconsistency"；jfox-manage 仍含 `:433` 句 |
 | A3 | 旧措辞匹配器是纯函数 | 自动化（unit） | 同上文件 `-k pure` | 合成文本含一条旧句 → 返回该行号（1-based）；含多条 → 行号升序；替换后新句 → 空列表 |
 | A4 | 新测试在 Fast CI 可见、未被自动打标 deselect | 自动化（static） | `uv run pytest tests/unit/test_skill_docs_repair_first.py -m "not embedding and not slow" -q` | 汇总行含 `3 passed`，不含 `deselected` |
 | A5 | plugin_inventory 不漂移 | 自动化（integration） | `uv run pytest tests/integration/test_plugin_inventory.py -q` | 通过（issue 明确要求的门禁；SKILL.md 内容变更不影响目录枚举，此为守门） |
@@ -282,7 +316,7 @@ pi / kimi-cli 版不带句末句点：
 
    - 入参是文件全文；逐行对 `STALE_PHRASES` 做大小写敏感的子串匹配，返回命中行号（1-based，升序）。
    - 不读盘、不依赖仓库路径；A3 用合成字符串直测。
-   - `STALE_PHRASES` 是元组常量，恰为以下 8 条：
+   - `STALE_PHRASES` 是元组常量，恰为以下 13 条（原 8 条 + v3 追加 5 条，追加在末尾、原顺序不变）：
 
    ```python
    STALE_PHRASES = (
@@ -294,6 +328,11 @@ pi / kimi-cli 版不带句末句点：
        "**修复**：`jfox index rebuild` 重建搜索索引",
        "`Index not found` / 索引异常 | `jfox index rebuild`",
        "run `jfox index rebuild` to backfill the semantic index",
+       "索引过时或 `jfox index verify` 异常",
+       "Index stale or verify failure",
+       "no full rebuild needed",
+       "时才 `jfox index rebuild`",
+       "run `jfox index rebuild` only after switching the embedding model",
    )
    ```
 
@@ -310,6 +349,7 @@ pi / kimi-cli 版不带句末句点：
 
    - 先汇总全部违规再一次 `assert violations == []`，失败信息逐条列出 `文件:行: 原句`。
    - 正面断言的期望子串按文件语言分中 / 英两组常量；「保留项」断言（jfox-manage `:433`、README `:83`）单独成组。
+   - 命令 + 注释用多行 regex 成对钉死；using-jfox 钉速查三行顺序；troubleshooting 钉 repair-first 子句。
 
 4. 测试边界：匹配逻辑只在 A3 证明；文件内容只在 A1 / A2 证明；不在测试里证明「repair 比 rebuild 便宜」这类运行时事实。
 
