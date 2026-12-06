@@ -9,7 +9,7 @@ Search and retrieve notes from the Zettelkasten knowledge base.
 
 ## Prerequisites
 
-Knowledge base must be initialized (`jfox init`). If search index is stale, run `jfox index rebuild` first.
+Knowledge base must be initialized (`jfox init`). If `jfox index verify` reports mismatches, run `jfox index repair` first; run `jfox index rebuild` only after switching the embedding model, if repair reports `vector_dimension_warning`, or if ChromaDB reports `Error finding id`.
 
 ## Search Strategy Selection
 
@@ -107,6 +107,6 @@ jfox search "<query>" --kb work --format json
 
 ## Error Handling
 
-- **"Index not found"**: Run `jfox index rebuild` to build the search index.
+- **"Index not found"**: Run `jfox index repair` to backfill the missing index entries; run `jfox index rebuild` only under the conditions listed in Prerequisites.
 - **Empty results**: Try broader query, switch mode to `hybrid`, or lower `--threshold`.
 - **Slow search**: First search loads embedding model (30-60s). Subsequent searches are fast. 可通过 `jfox daemon start` 启动守护进程避免重复加载。

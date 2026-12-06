@@ -318,7 +318,7 @@ prompt_template: "执行命令 {{item}}，返回原始输出以及解析后的 J
 
 - **信号**：`jfox index verify` 报告不匹配
 - **原因**：文件在 jfox CLI 之外被添加或修改
-- **修复**：`jfox index rebuild` 重建搜索索引
+- **修复**：`jfox index repair` 按 verify 差集只修漏索引/孤儿；仅当切换了 embedding 模型、repair 报 `vector_dimension_warning`、或 ChromaDB 报 `Error finding id` 时才 `jfox index rebuild`
 
 #### 5. Hub 依赖（图谱结构脆弱）
 
@@ -479,8 +479,8 @@ jfox check --clean                             # 快速体检并清理空文件
 jfox graph --stats --json                      # 图谱指标（与 --orphans 互斥，分开运行）
 jfox graph --orphans --json                    # 孤立笔记列表
 jfox index verify                              # 索引完整性验证
-jfox index rebuild                             # 重建向量索引
-jfox index repair                              # 按 verify 差集只修漏索引/孤儿（日常首选；切换 embedding 模型才用 rebuild）
+jfox index repair                              # 按 verify 差集只修漏索引/孤儿（日常首选）
+jfox index rebuild                             # 全量重建（日常不用；仅切换 embedding 模型 / repair 报 vector_dimension_warning / ChromaDB 报 Error finding id 时）
 jfox index rebuild-bm25                        # 重建 BM25 关键词索引
 jfox index bm25-status                         # 查看 BM25 索引状态
 jfox inbox --json --limit <N>                  # 未处理笔记
@@ -517,5 +517,5 @@ jfox config set batch_size <int>               # 设置嵌入批大小
 | "Knowledge base not found" | 调用本技能（`/skill:jfox-manage`）创建知识库 |
 | "Path is outside managed directory" | 所有知识库必须在 `~/.zettelkasten/` 下 |
 | `jfox: command not found` | 安装：`uv tool install jfox-cli` |
-| 索引过时或 `jfox index verify` 异常 | 运行 `jfox index rebuild` 重建搜索索引 |
+| 索引过时或 `jfox index verify` 异常 | 运行 `jfox index repair`（只修 verify 报出的漏索引/孤儿）；仅当切换了 embedding 模型、repair 报 `vector_dimension_warning`、或 ChromaDB 报 `Error finding id` 时才 `jfox index rebuild` |
 | `ingest-log` 报 "Not a git repository" | 提供正确的 Git 仓库路径（详见 `/skill:jfox-ingest`） |

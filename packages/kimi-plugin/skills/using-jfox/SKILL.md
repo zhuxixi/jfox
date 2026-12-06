@@ -70,6 +70,7 @@ jfox graph --orphans --json
 jfox ingest-log <repo-path> --limit 50 --type fleeting
 jfox inbox --json --limit 50
 jfox index verify
+jfox index repair
 jfox index rebuild
 
 # Daemon
@@ -98,5 +99,5 @@ jfox daemon status
 | `jfox: command not found` | `uv tool install jfox-cli` |
 | `Knowledge base not found` | 调用 `/skill:jfox-manage` 创建知识库 |
 | `Knowledge base already exists` | `jfox kb switch <name>` 或换名称 |
-| `Index not found` / 索引异常 | `jfox index rebuild` |
+| `Index not found` / 索引异常 | `jfox index repair`（只修 verify 报出的漏索引/孤儿）；仅当切换了 embedding 模型、repair 报 `vector_dimension_warning`、或 ChromaDB 报 `Error finding id` 时才 `jfox index rebuild` |
 | 内容过长导致 shell 解析失败 | 改用 `--content-file` |
