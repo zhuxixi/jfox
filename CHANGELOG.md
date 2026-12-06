@@ -2,11 +2,16 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
-## [1.19.0] - 2026-12-04
+## [1.19.0] - 2026-12-06
 
 ### Features
 
 - **index**: add jfox index repair — incremental vector-diff repair with batched BM25 sync (#387) (#618)
+
+### Fixes
+
+- **index**: verify 读不到目录/文件/向量 id 时改为 fail-closed，不再静默通过 (#622) (#630)
+- **note**: 恢复 promote 的链接目标缺失告警 (#579) (#629)
 
 [1.19.0]: https://github.com/zhuxixi/jfox/compare/v1.18.0...v1.19.0
 
