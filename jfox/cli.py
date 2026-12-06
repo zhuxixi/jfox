@@ -3139,6 +3139,7 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                     console.print(f"[red]✗[/red] repair aborted: {e}")
                 raise typer.Exit(1)
             result = report.to_dict()
+            result.update(_write_path_warnings(vector_store))
 
             if result["success"]:
                 # 成功路径才落盘；merge 保证不丢 last_rebuild（#539 的 rebuild 留下的键）
@@ -3164,6 +3165,16 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                 console.print(f"  Removed:  {len(report.removed)}")
                 console.print(f"  Failed:   {len(report.failed)}")
                 console.print(f"  Skipped (no embedding): {len(report.skipped_no_embedding)}")
+
+                for warning in result.get("vector_dimension_warning"), result.get(
+                    "semantic_index_warning"
+                ):
+                    if warning:
+                        console.print(f"  [yellow]⚠ {warning}[/yellow]")
+                if result.get("vector_dimension_warning"):
+                    console.print(
+                        "  [yellow]向量索引写入被拒绝，需 `jfox index rebuild`（先确认 embedding 模型一致）[/yellow]"
+                    )
 
                 _print_repair_id_list("Repaired", report.repaired)
                 _print_repair_id_list("Removed", report.removed)

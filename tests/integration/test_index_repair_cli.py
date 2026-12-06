@@ -235,3 +235,80 @@ class TestRepairCli:
     def test_help_lists_repair(self):
         r = runner.invoke(app, ["index", "--help"])
         assert "repair" in r.output
+
+
+def _fake_execute_with_warnings(dim=None, embed=None):
+    from jfox.indexer import RepairReport
+
+    def fake(plan, vs, bm, cfg):
+        vs.last_dimension_warning = dim
+        vs.last_embed_warning = embed
+        return RepairReport(noop=True)
+
+    return fake
+
+
+class TestRepairWarnings:
+    def test_dim_warning_in_json(self, cli):
+        _reset_global_config_cache()
+        with patch(
+            "jfox.indexer.execute_repair", side_effect=_fake_execute_with_warnings(dim="维度不匹配")
+        ):
+            r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name, "--json"])
+        assert r.exit_code == 0, r.output
+        assert json.loads(r.output)["vector_dimension_warning"] == "维度不匹配"
+
+    def test_embed_warning_in_json(self, cli):
+        _reset_global_config_cache()
+        with patch(
+            "jfox.indexer.execute_repair", side_effect=_fake_execute_with_warnings(embed="无 torch")
+        ):
+            r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name, "--json"])
+        assert json.loads(r.output)["semantic_index_warning"] == "无 torch"
+
+    def test_no_warning_keys_when_clean(self, cli):
+        _reset_global_config_cache()
+        r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name, "--json"])
+        data = json.loads(r.output)
+        assert "vector_dimension_warning" not in data
+        assert "semantic_index_warning" not in data
+
+    def test_table_shows_dim_warning(self, cli):
+        _reset_global_config_cache()
+        with patch(
+            "jfox.indexer.execute_repair", side_effect=_fake_execute_with_warnings(dim="维度不匹配")
+        ):
+            r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name])
+        assert "维度不匹配" in r.output
+        assert "⚠" in r.output
+
+    def test_actual_count_in_json(self, cli):
+        """ghost orphan + BM25 实际删除 0 → bm25_removed 0，不虚报。"""
+        _reset_global_config_cache()
+
+        def fake_verify(self):
+            return {
+                "total_files": 0,
+                "valid_files": 0,
+                "unique_ids": 0,
+                "total_indexed": 1,
+                "unreadable_files": [],
+                "duplicate_ids": [],
+                "missing_from_index": [],
+                "orphaned_in_index": ["ghost"],
+                "healthy": False,
+                "checked": "vector_store",
+            }
+
+        with (
+            patch("jfox.indexer.Indexer.verify_index", fake_verify),
+            patch("jfox.vector_store.VectorStore.get_all_ids", return_value=["ghost"]),
+            patch("jfox.vector_store.VectorStore.delete_notes_batch", return_value=True),
+            patch("jfox.bm25_index.BM25Index.remove_documents_batch", return_value=0),
+            patch("jfox.embedding_backend.is_embedding_service_available", return_value=True),
+        ):
+            r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name, "--json"])
+        assert r.exit_code == 0, r.output
+        data = json.loads(r.output)
+        assert data["bm25_removed"] == 0
+        assert data["success"] is True
