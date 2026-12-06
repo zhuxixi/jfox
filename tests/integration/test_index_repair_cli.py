@@ -149,7 +149,7 @@ class TestRepairCli:
         with (
             patch("jfox.embedding_backend.is_embedding_service_available", return_value=True),
             patch("jfox.vector_store.VectorStore.add_or_update_note", return_value=True),
-            patch("jfox.bm25_index.BM25Index.add_documents_batch", return_value=False),
+            patch("jfox.bm25_index.BM25Index.add_documents_batch", return_value=None),
         ):
             r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name, "--json"])
         assert r.exit_code == 1
@@ -175,7 +175,7 @@ class TestRepairCli:
         with (
             patch("jfox.embedding_backend.is_embedding_service_available", return_value=True),
             patch("jfox.vector_store.VectorStore.add_or_update_note", return_value=True),
-            patch("jfox.bm25_index.BM25Index.add_documents_batch", return_value=False),
+            patch("jfox.bm25_index.BM25Index.add_documents_batch", return_value=None),
         ):
             r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name])
         assert r.exit_code == 1

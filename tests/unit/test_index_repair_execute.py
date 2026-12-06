@@ -30,16 +30,21 @@ class FakeBM25:
     def __init__(self):
         self.added = []
         self.removed = []
-        self.add_ok = True
-        self.remove_ok = True
+        # "auto" = 按提交数返回实际变更数；None = 失败；int = 指定实际变更数
+        self.add_result = "auto"
+        self.remove_result = "auto"
 
     def add_documents_batch(self, docs):
         self.added.append(list(docs))
-        return self.add_ok
+        if self.add_result is None:
+            return None
+        return len(docs) if self.add_result == "auto" else self.add_result
 
     def remove_documents_batch(self, ids):
         self.removed.append(list(ids))
-        return self.remove_ok
+        if self.remove_result is None:
+            return None
+        return len(ids) if self.remove_result == "auto" else self.remove_result
 
 
 def _note(nid, title="t", content="c", ntype="permanent"):
@@ -119,8 +124,8 @@ class TestExecuteRepair:
         vs, bm = FakeVectorStore(), FakeBM25()
         order = []
         vs.delete_notes_batch = lambda ids: order.append("vector_del") or True
-        bm.remove_documents_batch = lambda ids: order.append("bm25_rm") or True
-        bm.add_documents_batch = lambda docs: order.append("bm25_add") or True
+        bm.remove_documents_batch = lambda ids: order.append("bm25_rm") or "auto"
+        bm.add_documents_batch = lambda docs: order.append("bm25_add") or "auto"
 
         plan = RepairPlan(to_index=["a"], to_remove=["x"])
         execute_repair(plan, vs, bm, config=SimpleNamespace())
@@ -162,7 +167,7 @@ class TestExecuteRepair:
 
     def test_bm25_add_failure_keeps_store_fixes(self, patched_note_loader):
         vs, bm = FakeVectorStore(), FakeBM25()
-        bm.add_ok = False
+        bm.add_result = None
         plan = RepairPlan(to_index=["a"])
         report = execute_repair(plan, vs, bm, config=SimpleNamespace())
 
@@ -172,7 +177,7 @@ class TestExecuteRepair:
 
     def test_bm25_remove_failure_marks_not_saved(self, patched_note_loader):
         vs, bm = FakeVectorStore(), FakeBM25()
-        bm.remove_ok = False
+        bm.remove_result = None
         plan = RepairPlan(to_remove=["x"])
         report = execute_repair(plan, vs, bm, config=SimpleNamespace())
 
@@ -188,3 +193,25 @@ class TestExecuteRepair:
         report = execute_repair(plan, vs, bm, config=SimpleNamespace())
         assert report.skipped_no_embedding == ["a", "b"]
         assert report.removed == ["x"]
+
+    def test_remove_reports_actual_count_not_submitted(self, patched_note_loader):
+        """BM25 漂移：提交 2 条、实际只删 1 条 → 报告 1，且 success 仍为 true。"""
+        vs, bm = FakeVectorStore(), FakeBM25()
+        bm.remove_result = 1
+        plan = RepairPlan(to_remove=["x", "y"])
+        report = execute_repair(plan, vs, bm, config=SimpleNamespace())
+
+        assert report.removed == ["x", "y"]
+        assert report.bm25_removed == 1
+        assert report.bm25_saved is True
+        assert report.failed == []
+
+    def test_remove_zero_actual_keeps_success(self, patched_note_loader):
+        """实际删除 0 条不是失败：0 不得被 truthiness 误判。"""
+        vs, bm = FakeVectorStore(), FakeBM25()
+        bm.remove_result = 0
+        report = execute_repair(RepairPlan(to_remove=["ghost"]), vs, bm, config=SimpleNamespace())
+
+        assert report.bm25_removed == 0
+        assert report.bm25_saved is True
+        assert report.failed == []
