@@ -199,6 +199,7 @@ JFox ships as a Claude Code plugin. Two-tier structure:
 **Skill 多副本同步**: skill 文案/行为改动须同步所有镜像副本——`packages/cc-plugin/skills/`、`packages/kimi-plugin/skills/`、`skills-recommend/kimi-cli/`、`skills-recommend/pi/`，只改一处会各端行为分叉（#440 踩过同步模式）；例外：pi 的 session-to-permanent「codemode 加速」节（#585/#596）是 pi-only 能力，不得同步进 cc/kimi 副本——`tests/unit/test_pi_codemode_skill_docs.py` 静态契约锁定（含反向断言其他副本不得出现 "codemode"）
 **session-to-permanent S2 闸门已切 similarity check**（#586）：去重判定用 `jfox similarity check --title --content-file --json` 的 verdict（new/gray/covered/unavailable），不再用 `search --mode semantic` 原始 cosine 阈值；skill 文案被 `tests/unit/test_session_dedup_skill_docs.py` 静态锁定（必须含四 verdict token 与 similarity check 引用、不得残留 `--mode semantic`/`0.5–0.65`），改 S2 段落须过该测试
 **session-summary skill 文案静态锁定**（#578）: 四平台 session-summary skill 与参数清单（manage/jfox-common）须含 `--agent`/`--session-path`/`--agent-model` 说明，由 `tests/unit/test_session_summary_skill_docs.py` 断言，改这些 skill 文案须过该测试
+**skill 索引排障 repair-first 口径静态锁定**（#621）: 9 份 SKILL.md（manage/jfox-common + search 系列）与 README/installation/troubleshooting 的索引排障指引统一「verify 报漏索引/孤儿 → 首选 `jfox index repair`；`rebuild` 仅限切换 embedding 模型、repair 报 `vector_dimension_warning`、ChromaDB `Error finding id`、CLI 之外改动过多」口径，`tests/unit/test_skill_docs_repair_first.py` 双向钉死——旧「索引过时 → rebuild」措辞回潮或 repair-first 新句缺失都挂，改这些文案须过该测试
 
 ## Branch Rules
 
