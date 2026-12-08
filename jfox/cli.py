@@ -3,16 +3,18 @@
 import json
 import logging
 import os
+import queue
 import re
 import shlex
 import shutil
 import site
 import subprocess
 import sys
+import time
 import warnings
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import yaml
 
@@ -4623,6 +4625,81 @@ def _format_upgrade_command(command: List[str]) -> str:
     if sys.platform == "win32":
         return subprocess.list2cmdline(command)
     return shlex.join(command)
+
+
+def _kill_upgrade_process(proc: subprocess.Popen) -> None:
+    """超时 / 异常路径清理子进程。kill 对已退出进程是静默 no-op，可无条件调用。"""
+    proc.kill()
+    proc.wait()
+
+
+def _pump_upgrade_output(
+    source: "queue.Queue[Optional[str]]",
+    proc: subprocess.Popen,
+    *,
+    command: List[str],
+    emit: Callable[[str], None],
+    heartbeat: Optional[Callable[[float], None]],
+    idle_interval: float,
+    poll_interval: float,
+    timeout: float,
+    start: float,
+    clock: Callable[[], float] = time.monotonic,
+) -> str:
+    """消费 reader 线程放入队列的文本块：切行转发、空闲心跳、超时止损。
+
+    source 只需 queue.Queue 的 get(timeout=...) 协议，proc 只需 kill() / wait(timeout=...)，
+    两者都可注入替身，单测不启动真实子进程。返回累积的子进程全文。
+
+    - 每轮循环先查 deadline：子进程持续输出、从不空闲时超时也必须生效。
+    - reader 结束（哨兵）后用剩余 deadline 等子进程退出：reader 若异常提前退出，
+      子进程仍在跑，没有这层兜底就会无限阻塞。
+    - 超时 / 非零退出各自抛 TimeoutExpired / CalledProcessError（已 kill 的不重复 kill）；
+      其余异常（KeyboardInterrupt、emit / heartbeat 抛错）先 kill 再重抛。
+    """
+    deadline = start + timeout
+    carry = ""
+    chunks: List[str] = []
+    last_output = start
+    try:
+        while True:
+            now = clock()
+            if now >= deadline:
+                _kill_upgrade_process(proc)
+                raise subprocess.TimeoutExpired(command, timeout, output="".join(chunks))
+            try:
+                item = source.get(timeout=min(poll_interval, deadline - now))
+            except queue.Empty:
+                if heartbeat is not None and now - last_output >= idle_interval:
+                    heartbeat(now - start)
+                    last_output = now
+                continue
+            if item is _UPGRADE_SENTINEL:
+                break
+            if item:
+                chunks.append(item)
+                last_output = now
+                lines, carry = _split_output_lines(carry + item)
+                for line in lines:
+                    emit(line)
+        if carry.strip():
+            emit(carry)
+        remaining = max(0.0, deadline - clock())
+        try:
+            returncode = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _kill_upgrade_process(proc)
+            raise subprocess.TimeoutExpired(command, timeout, output="".join(chunks))
+        if returncode != 0:
+            raise subprocess.CalledProcessError(
+                returncode, command, output="".join(chunks), stderr="".join(chunks)
+            )
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+        raise
+    except BaseException:
+        _kill_upgrade_process(proc)
+        raise
+    return "".join(chunks)
 
 
 def _run_upgrade(command: List[str]) -> dict:

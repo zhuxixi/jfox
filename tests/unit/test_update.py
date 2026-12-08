@@ -6,13 +6,16 @@
 """
 
 import json
+import queue
 import re
 import subprocess
 from unittest.mock import patch
 
+import pytest
 from typer.testing import CliRunner
 
 from jfox.cli import (
+    _UPGRADE_SENTINEL,
     _detect_install_method,
     _error_summary_from_output,
     _format_heartbeat,
@@ -21,11 +24,55 @@ from jfox.cli import (
     _is_pipx_installation,
     _is_uv_tool_installation,
     _path_has_contiguous_parts,
+    _pump_upgrade_output,
     _run_upgrade,
     _split_output_lines,
     _update_impl,
     app,
 )
+
+_EMPTY = object()  # _ScriptedSource 的事件：抛 queue.Empty
+
+
+class _ScriptedSource:
+    """queue.Queue 协议的最小替身：按脚本依次抛 Empty 或返回数据，记录每次 get 的 timeout"""
+
+    def __init__(self, events):
+        self._events = list(events)
+        self.timeouts = []
+
+    def get(self, timeout=None):
+        self.timeouts.append(timeout)
+        event = self._events.pop(0)
+        if event is _EMPTY:
+            raise queue.Empty
+        return event
+
+
+class _FakeProc:
+    """subprocess.Popen 的最小替身：只实现 kill / wait，可脚本化 wait 超时"""
+
+    def __init__(self, wait_times_out_before_kill: bool = False):
+        self.killed = 0
+        self.wait_timeouts = []
+        self._wait_times_out_before_kill = wait_times_out_before_kill
+
+    def kill(self):
+        self.killed += 1
+
+    def wait(self, timeout=None):
+        self.wait_timeouts.append(timeout)
+        if self._wait_times_out_before_kill and self.killed == 0 and timeout is not None:
+            raise subprocess.TimeoutExpired(["fake"], timeout)
+        return 0
+
+
+def _clock(*values):
+    """按序返回预设时刻的 clock；超出范围重复最后一个值"""
+    it = iter(values)
+    last = values[-1]
+    return lambda: next(it, last)
+
 
 runner = CliRunner()
 
@@ -743,3 +790,243 @@ class TestStreamingUpgrade:
     def test_format_upgrade_command_windows(self):
         with patch("jfox.cli.sys.platform", "win32"):
             assert _format_upgrade_command(["a b", "c"]) == '"a b" c'
+
+    # --- A7: 心跳触发条件 ---
+
+    def test_pump_heartbeat_only_after_idle_interval(self):
+        """空闲 ≥ idle_interval 才打心跳，且打印后重新计时"""
+        source = _ScriptedSource([_EMPTY] * 5 + [_UPGRADE_SENTINEL])
+        proc = _FakeProc()
+        beats = []
+        emitted = []
+        out = _pump_upgrade_output(
+            source,
+            proc,
+            command=["uv"],
+            emit=emitted.append,
+            heartbeat=lambda elapsed: beats.append(elapsed),
+            idle_interval=10.0,
+            poll_interval=0.5,
+            timeout=300.0,
+            start=0.0,
+            clock=_clock(0, 9, 10, 15, 20, 20, 20),
+        )
+        assert out == ""
+        assert beats == [10.0, 20.0]
+        assert emitted == []
+        assert proc.killed == 0
+        assert proc.wait_timeouts == [280.0]
+
+    def test_pump_no_heartbeat_without_callback(self):
+        source = _ScriptedSource([_EMPTY] * 3 + [_UPGRADE_SENTINEL])
+        proc = _FakeProc()
+        out = _pump_upgrade_output(
+            source,
+            proc,
+            command=["uv"],
+            emit=lambda _l: None,
+            heartbeat=None,
+            idle_interval=10.0,
+            poll_interval=0.5,
+            timeout=300.0,
+            start=0.0,
+            clock=_clock(0, 11, 22, 33, 33),
+        )
+        assert out == ""
+        assert proc.killed == 0
+
+    def test_pump_heartbeat_reset_after_output(self):
+        """有新输出时重新计时：0s 一行输出后，10s 处才第一次心跳"""
+        source = _ScriptedSource(["hello\n", _EMPTY, _EMPTY, _UPGRADE_SENTINEL])
+        beats = []
+        _pump_upgrade_output(
+            source,
+            _FakeProc(),
+            command=["uv"],
+            emit=lambda _l: None,
+            heartbeat=beats.append,
+            idle_interval=10.0,
+            poll_interval=0.5,
+            timeout=300.0,
+            start=0.0,
+            clock=_clock(5, 14, 15, 15, 15),
+        )
+        assert beats == [15.0]
+
+    # --- A11: 超时止损 ---
+
+    def test_pump_timeout_kills_proc(self):
+        """timeout=0：第一轮即超时，kill 一次并抛 TimeoutExpired"""
+        source = _ScriptedSource([_EMPTY])
+        proc = _FakeProc()
+        with pytest.raises(subprocess.TimeoutExpired) as excinfo:
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=lambda _l: None,
+                heartbeat=None,
+                idle_interval=10.0,
+                poll_interval=0.0,
+                timeout=0.0,
+                start=0.0,
+                clock=_clock(0),
+            )
+        assert excinfo.value.timeout == 0.0
+        assert excinfo.value.output == ""
+        assert proc.killed == 1
+
+    def test_pump_timeout_keeps_partial_output(self):
+        source = _ScriptedSource(["partial out\n"])
+        proc = _FakeProc()
+        emitted = []
+        with pytest.raises(subprocess.TimeoutExpired) as excinfo:
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=emitted.append,
+                heartbeat=None,
+                idle_interval=10.0,
+                poll_interval=0.5,
+                timeout=5.0,
+                start=0.0,
+                clock=_clock(0, 6),
+            )
+        assert emitted == ["partial out"]
+        assert excinfo.value.output == "partial out\n"
+        assert proc.killed == 1
+
+    def test_pump_deadline_checked_even_when_output_never_idles(self):
+        """子进程持续输出、从不空闲：deadline 仍须生效（Review Focus 1）"""
+        source = _ScriptedSource(["a\n", "b\n", "c\n"])
+        proc = _FakeProc()
+        with pytest.raises(subprocess.TimeoutExpired):
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=lambda _l: None,
+                heartbeat=None,
+                idle_interval=10.0,
+                poll_interval=0.5,
+                timeout=5.0,
+                start=0.0,
+                clock=_clock(0, 3, 5, 6),
+            )
+        assert proc.killed == 1
+
+    # --- A16: reader 提前哨兵、子进程仍存活 ---
+
+    def test_pump_early_sentinel_waits_with_deadline_then_kills(self):
+        """哨兵先到、子进程还活着：用剩余 deadline 等它，等不到就 kill（A16）"""
+        source = _ScriptedSource([_UPGRADE_SENTINEL])
+        proc = _FakeProc(wait_times_out_before_kill=True)
+        with pytest.raises(subprocess.TimeoutExpired) as excinfo:
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=lambda _l: None,
+                heartbeat=None,
+                idle_interval=10.0,
+                poll_interval=0.5,
+                timeout=10.0,
+                start=0.0,
+                clock=_clock(0, 0),
+            )
+        assert excinfo.value.output == ""
+        assert proc.killed == 1
+        assert proc.wait_timeouts == [10.0, None]
+
+    # --- A12: 异常路径不留孤儿 ---
+
+    def test_pump_kills_proc_when_emit_raises(self):
+        source = _ScriptedSource(["boom\n"])
+        proc = _FakeProc()
+
+        def _explode(_line):
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=_explode,
+                heartbeat=None,
+                idle_interval=10.0,
+                poll_interval=0.5,
+                timeout=300.0,
+                start=0.0,
+                clock=_clock(0),
+            )
+        assert proc.killed == 1
+
+    def test_pump_kills_proc_when_heartbeat_raises(self):
+        """心跳回调抛异常（Ctrl+C 落在心跳打印上）：子进程被 kill（Review Focus 5）"""
+        source = _ScriptedSource([_EMPTY])
+        proc = _FakeProc()
+
+        def _explode(_elapsed):
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=lambda _l: None,
+                heartbeat=_explode,
+                idle_interval=0.0,
+                poll_interval=0.5,
+                timeout=300.0,
+                start=0.0,
+                clock=_clock(0),
+            )
+        assert proc.killed == 1
+
+    # --- 非零退出码（A6 的 pump 层）与残片 flush（Review Focus 2）---
+
+    def test_pump_raises_called_process_error_on_nonzero(self):
+        source = _ScriptedSource(["Resolved 1\nerror: boom\n", _UPGRADE_SENTINEL])
+        proc = _FakeProc()
+        proc.wait = lambda timeout=None: 2  # noqa: E731 — 非零退出码
+        emitted = []
+        with pytest.raises(subprocess.CalledProcessError) as excinfo:
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=emitted.append,
+                heartbeat=None,
+                idle_interval=10.0,
+                poll_interval=0.5,
+                timeout=300.0,
+                start=0.0,
+                clock=_clock(0, 0, 0),
+            )
+        assert excinfo.value.returncode == 2
+        assert excinfo.value.output == "Resolved 1\nerror: boom\n"
+        assert excinfo.value.stderr == "Resolved 1\nerror: boom\n"
+        assert emitted == ["Resolved 1", "error: boom"]
+        assert proc.killed == 0
+
+    def test_pump_flushes_carry_after_sentinel(self):
+        """最后一行没有换行就结束：残片在哨兵后 flush 一次，不丢也不重复"""
+        source = _ScriptedSource(["par", "tial", _UPGRADE_SENTINEL])
+        emitted = []
+        out = _pump_upgrade_output(
+            source,
+            _FakeProc(),
+            command=["uv"],
+            emit=emitted.append,
+            heartbeat=None,
+            idle_interval=10.0,
+            poll_interval=0.5,
+            timeout=300.0,
+            start=0.0,
+            clock=_clock(0, 0, 0, 0),
+        )
+        assert emitted == ["partial"]
+        assert out == "partial"
