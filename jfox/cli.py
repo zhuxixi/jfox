@@ -4815,7 +4815,12 @@ def _get_installed_version() -> str:
     return "unknown"
 
 
-def _update_impl() -> dict:
+def _update_impl(
+    *,
+    stream: bool = False,
+    emit: Optional[Callable[[str], None]] = None,
+    heartbeat: Optional[Callable[[float], None]] = None,
+) -> dict:
     """update 命令的内部实现"""
     from . import __version__
 
@@ -4841,7 +4846,9 @@ def _update_impl() -> dict:
     command_str = _format_upgrade_command(command) if command else None
 
     try:
-        upgrade_result = _run_upgrade(command)  # type: ignore[arg-type]
+        upgrade_result = _run_upgrade(  # type: ignore[arg-type]
+            command, stream=stream, emit=emit, heartbeat=heartbeat
+        )
     except (
         subprocess.CalledProcessError,
         subprocess.TimeoutExpired,
@@ -4860,7 +4867,7 @@ def _update_impl() -> dict:
             "command": command_str,
             "output": stdout,
             "stderr": stderr,
-            "error": stderr or str(e),
+            "error": _error_summary_from_output(stderr, str(e)),
             "message": f"升级失败，请手动执行：{command_str}",
         }
 
@@ -4898,16 +4905,35 @@ def update(
             console.print("[red]X[/red] Error: --format 必须是 table 或 json")
             raise typer.Exit(2)
 
-        # table 模式：升级前打印进度提示，避免用户误以为命令挂住
-        # （uv/pipx 从 git 源升级需 git fetch + build + 依赖解析，可能耗时数分钟）
+        # table 模式：升级前打印进度提示，并流式透传子进程输出（设计见
+        # docs/superpowers/specs/2026-12-08-self-update-stream-output-design.md）。
+        # json 模式保持缓冲路径，stdout 只能有单一合法 JSON。
         method = _detect_install_method()
-        if output_format == "table" and method != "dev":
+        stream = output_format == "table" and method != "dev"
+        emit: Optional[Callable[[str], None]] = None
+        heartbeat: Optional[Callable[[float], None]] = None
+        if stream:
             console.print(
                 "[bold green]正在升级 jfox...[/bold green] "
                 "可能需要 1-3 分钟（取决于网络速度），请耐心等待"
             )
+            command = _build_upgrade_command(method)
+            if command:
+                console.print(f"执行: {_format_upgrade_command(command)}", markup=False)
 
-        result = _update_impl()
+            def _emit(line: str, _prefix: str = _UPGRADE_STREAM_PREFIX) -> None:
+                # markup=False / highlight=False：uv / pip 输出里的 [notice] 等不能被 Rich 当标签；
+                # soft_wrap=True：长行不按 80 列折行，日志重定向时可读
+                console.print(f"{_prefix}{line}", markup=False, highlight=False, soft_wrap=True)
+
+            def _heartbeat(elapsed: float) -> None:
+                console.print(_format_heartbeat(elapsed), markup=False, highlight=False)
+
+            emit = _emit
+            # 心跳只在 TTY 打：重定向 / CI 的日志里不要噪声
+            heartbeat = _heartbeat if console.is_terminal else None
+
+        result = _update_impl(stream=stream, emit=emit, heartbeat=heartbeat)
 
         if output_format == "json":
             print(output_json(result))
@@ -4917,11 +4943,13 @@ def update(
             if result["method"] == "dev":
                 console.print(f"[yellow]{result['message']}[/yellow]")
             else:
-                console.print(f"执行: {result['command']}")
-                if result.get("output"):
-                    console.print(result["output"].rstrip(), markup=False)
-                if result.get("stderr"):
-                    console.print(result["stderr"].rstrip(), markup=False)
+                if not stream:
+                    # 缓冲路径（仅 --format table 且 mock 场景）才回放；流式模式已逐行打印过
+                    console.print(f"执行: {result['command']}")
+                    if result.get("output"):
+                        console.print(result["output"].rstrip(), markup=False)
+                    if result.get("stderr"):
+                        console.print(result["stderr"].rstrip(), markup=False)
                 if result["success"]:
                     if result.get("already_latest"):
                         console.print(

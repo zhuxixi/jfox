@@ -10,13 +10,15 @@ import json
 import queue
 import re
 import subprocess
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 from jfox.cli import (
     _UPGRADE_SENTINEL,
+    _UPGRADE_STREAM_PREFIX,
     _detect_install_method,
     _error_summary_from_output,
     _format_heartbeat,
@@ -627,19 +629,30 @@ class TestUpdateCommand:
                         assert "uv" in result.output
                         assert "1.0.0 → 1.1.0" in _strip_ansi(result.output)
 
-    def test_table_output_shows_stderr_separately(self):
-        """成功时 stderr 在 table 输出中单独显示"""
+    def test_table_output_streams_lines_with_prefix_and_no_replay(self):
+        """table 模式走流式：『执行:』在流式行之前且只出现一次；行带前缀；不回放；markup 不解析（A8）"""
+
+        def fake_run_upgrade(command, *, stream=None, emit=None, heartbeat=None, **kwargs):
+            emit("Upgraded")
+            emit("warning: old metadata")
+            emit("[red]not-a-tag[/red]")
+            return {"stdout": "Upgraded", "stderr": ""}
+
         with patch("jfox.cli._detect_install_method", return_value="uv"):
             with patch("jfox.__version__", "1.0.0"):
-                with patch(
-                    "jfox.cli._run_upgrade",
-                    return_value={"stdout": "Upgraded", "stderr": "warning: old metadata"},
-                ):
+                with patch("jfox.cli._run_upgrade", side_effect=fake_run_upgrade):
                     with patch("jfox.cli._get_installed_version", return_value="1.1.0"):
                         result = runner.invoke(app, ["update"])
                         assert result.exit_code == 0
-                        assert "Upgraded" in result.output
-                        assert "warning: old metadata" in result.output
+                        out = _strip_ansi(result.output)
+                        exec_line = "执行: uv tool upgrade jfox-cli"
+                        assert out.count(exec_line) == 1
+                        assert out.index(exec_line) < out.index(f"{_UPGRADE_STREAM_PREFIX}Upgraded")
+                        assert out.count("Upgraded") == 1
+                        assert f"{_UPGRADE_STREAM_PREFIX}warning: old metadata" in out
+                        assert "1.0.0 → 1.1.0" in out
+                        # markup=False：方括号标签原样出现在原始输出里，没被 Rich 吃掉
+                        assert "[red]not-a-tag[/red]" in result.output
 
     def test_table_output_already_latest(self):
         """已是最新版本时 table 输出显示当前版本，而非升级完成"""
@@ -1148,3 +1161,86 @@ class TestStreamingUpgrade:
         assert result == {"stdout": "out", "stderr": "err"}
         assert mock_run.call_args.kwargs["capture_output"] is True
         mock_popen.assert_not_called()
+
+
+class TestStreamingUpgradeIntegration:
+    """update 命令接线：流式 / 非流式路径选择与心跳开关（A9 / A10）"""
+
+    def test_json_output_uses_buffered_path(self):
+        """--json 走缓冲路径：stream=False，不传 emit / heartbeat（A9）"""
+        with patch("jfox.cli._detect_install_method", return_value="uv"):
+            with patch("jfox.__version__", "1.0.0"):
+                with patch(
+                    "jfox.cli._run_upgrade", return_value={"stdout": "Upgraded", "stderr": ""}
+                ) as mock_run:
+                    with patch("jfox.cli._get_installed_version", return_value="1.1.0"):
+                        result = runner.invoke(app, ["update", "--json"])
+                        assert result.exit_code == 0
+                        assert json.loads(result.output)["success"] is True
+                        kwargs = mock_run.call_args.kwargs
+                        assert kwargs["stream"] is False
+                        assert kwargs["emit"] is None
+                        assert kwargs["heartbeat"] is None
+
+    def test_table_output_passes_emit_and_heartbeat_to_run_upgrade(self):
+        seen = {}
+
+        def fake_run_upgrade(command, *, stream=None, emit=None, heartbeat=None, **kwargs):
+            seen["stream"] = stream
+            seen["emit"] = emit
+            seen["heartbeat"] = heartbeat
+            return {"stdout": "Upgraded", "stderr": ""}
+
+        with patch("jfox.cli._detect_install_method", return_value="uv"):
+            with patch("jfox.__version__", "1.0.0"):
+                with patch("jfox.cli._run_upgrade", side_effect=fake_run_upgrade):
+                    with patch("jfox.cli._get_installed_version", return_value="1.1.0"):
+                        runner.invoke(app, ["update"])
+                        assert seen["stream"] is True
+                        assert callable(seen["emit"])
+
+    def test_heartbeat_only_when_terminal(self):
+        """非 TTY（CliRunner / 重定向 / CI）heartbeat=None；TTY 时为可调用（A10）"""
+        seen = []
+
+        def fake_run_upgrade(command, *, stream=None, emit=None, heartbeat=None, **kwargs):
+            seen.append(heartbeat)
+            return {"stdout": "Upgraded", "stderr": ""}
+
+        with patch("jfox.cli._detect_install_method", return_value="uv"):
+            with patch("jfox.__version__", "1.0.0"):
+                with patch("jfox.cli._run_upgrade", side_effect=fake_run_upgrade):
+                    with patch("jfox.cli._get_installed_version", return_value="1.1.0"):
+                        runner.invoke(app, ["update"])
+                        with patch.object(
+                            Console, "is_terminal", new_callable=PropertyMock, return_value=True
+                        ):
+                            runner.invoke(app, ["update"])
+        assert seen[0] is None
+        assert callable(seen[1])
+
+    def test_table_failure_in_stream_mode_prints_summary_once(self):
+        """流式失败：error 取合并流最后一行，『执行:』与『请手动执行』各一次，不重复回放"""
+        error = subprocess.CalledProcessError(
+            1,
+            ["uv", "tool", "upgrade", "jfox-cli"],
+            output="Resolved 1\nerror: network\n",
+            stderr="Resolved 1\nerror: network\n",
+        )
+        with patch("jfox.cli._detect_install_method", return_value="uv"):
+            with patch("jfox.__version__", "1.0.0"):
+                with patch("jfox.cli._run_upgrade", side_effect=error):
+                    result = runner.invoke(app, ["update"])
+                    assert result.exit_code == 1
+                    out = _strip_ansi(result.output)
+                    assert "升级失败: error: network" in out
+                    assert out.count("执行: uv tool upgrade jfox-cli") == 2  # 流式前 + 请手动执行
+                    assert "Resolved 1" not in out  # 合并流不在收尾回放
+
+    def test_dev_mode_not_streamed(self):
+        with patch("jfox.cli._detect_install_method", return_value="dev"):
+            with patch("jfox.__version__", "1.0.0"):
+                result = runner.invoke(app, ["update"])
+                assert result.exit_code == 0
+                assert "正在升级" not in result.output
+                assert "开发模式" in result.output
