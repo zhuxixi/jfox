@@ -1,18 +1,22 @@
 """CLI 主程序"""
 
+import codecs
 import json
 import logging
 import os
+import queue
 import re
 import shlex
 import shutil
 import site
 import subprocess
 import sys
+import threading
+import time
 import warnings
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import yaml
 
@@ -4581,22 +4585,201 @@ def _build_upgrade_command(method: str) -> Optional[List[str]]:
     return None
 
 
-def _run_upgrade(command: List[str]) -> dict:
-    """执行升级命令并分别返回标准输出与错误输出"""
-    result = subprocess.run(
+# update 流式输出的常量（设计见 docs/superpowers/specs/2026-12-08-self-update-stream-output-design.md）
+_UPGRADE_STREAM_PREFIX = "│ "  # 子进程每行的展示前缀
+_UPGRADE_IDLE_INTERVAL = 10.0  # 空闲多久打一次心跳（秒）
+_UPGRADE_POLL_INTERVAL = 0.5  # 主循环从队列取数据的单次等待上限（秒）
+_UPGRADE_READ_CHUNK = 4096  # reader 线程每次读取的字节数
+_UPGRADE_SENTINEL = None  # reader 线程结束标记（队列里出现 None 即结束）
+
+
+def _split_output_lines(buffer: str) -> Tuple[List[str], str]:
+    """把一段子进程输出按 \\n / \\r 切成完整行，返回 (lines, remainder)。
+
+    末尾未结束的残片留给下一次拼接；空行丢弃（\\r\\n 不会产生空行）。
+    """
+    parts: List[str] = []
+    start = 0
+    for i, ch in enumerate(buffer):
+        if ch in "\r\n":
+            part = buffer[start:i]
+            if part.strip():
+                parts.append(part)
+            start = i + 1
+    return parts, buffer[start:]
+
+
+def _format_heartbeat(elapsed_seconds: float) -> str:
+    """心跳行：空闲超过阈值时打印，带自升级开始起的总耗时（秒，向下取整）"""
+    return f"{_UPGRADE_STREAM_PREFIX} …仍在进行（已 {int(elapsed_seconds)}s）"
+
+
+def _error_summary_from_output(text: str, fallback: str) -> str:
+    """取输出最后一个非空行作为失败摘要；没有则用 fallback"""
+    for line in reversed(text.splitlines()):
+        if line.strip():
+            return line.strip()
+    return fallback
+
+
+def _format_upgrade_command(command: List[str]) -> str:
+    """按平台生成可展示 / 可手动执行的命令字符串"""
+    if sys.platform == "win32":
+        return subprocess.list2cmdline(command)
+    return shlex.join(command)
+
+
+def _kill_upgrade_process(proc: subprocess.Popen) -> None:
+    """超时 / 异常路径清理子进程。kill 对已退出进程是静默 no-op，可无条件调用。"""
+    proc.kill()
+    proc.wait()
+
+
+def _pump_upgrade_output(
+    source: "queue.Queue[Optional[str]]",
+    proc: subprocess.Popen,
+    *,
+    command: List[str],
+    emit: Callable[[str], None],
+    heartbeat: Optional[Callable[[float], None]],
+    idle_interval: float,
+    poll_interval: float,
+    timeout: float,
+    start: float,
+    clock: Callable[[], float] = time.monotonic,
+) -> str:
+    """消费 reader 线程放入队列的文本块：切行转发、空闲心跳、超时止损。
+
+    source 只需 queue.Queue 的 get(timeout=...) 协议，proc 只需 kill() / wait(timeout=...)，
+    两者都可注入替身，单测不启动真实子进程。返回累积的子进程全文。
+
+    - 每轮循环先查 deadline：子进程持续输出、从不空闲时超时也必须生效。
+    - reader 结束（哨兵）后用剩余 deadline 等子进程退出：reader 若异常提前退出，
+      子进程仍在跑，没有这层兜底就会无限阻塞。
+    - 超时 / 非零退出各自抛 TimeoutExpired / CalledProcessError（已 kill 的不重复 kill）；
+      其余异常（KeyboardInterrupt、emit / heartbeat 抛错）先 kill 再重抛。
+    """
+    deadline = start + timeout
+    carry = ""
+    chunks: List[str] = []
+    last_output = start
+    try:
+        while True:
+            now = clock()
+            if now >= deadline:
+                _kill_upgrade_process(proc)
+                raise subprocess.TimeoutExpired(command, timeout, output="".join(chunks))
+            try:
+                item = source.get(timeout=min(poll_interval, deadline - now))
+            except queue.Empty:
+                if heartbeat is not None and now - last_output >= idle_interval:
+                    heartbeat(now - start)
+                    last_output = now
+                continue
+            if item is _UPGRADE_SENTINEL:
+                break
+            if item:
+                chunks.append(item)
+                last_output = now
+                lines, carry = _split_output_lines(carry + item)
+                for line in lines:
+                    emit(line)
+        if carry.strip():
+            emit(carry)
+        remaining = max(0.0, deadline - clock())
+        try:
+            returncode = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _kill_upgrade_process(proc)
+            raise subprocess.TimeoutExpired(command, timeout, output="".join(chunks))
+        if returncode != 0:
+            raise subprocess.CalledProcessError(
+                returncode, command, output="".join(chunks), stderr="".join(chunks)
+            )
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+        raise
+    except BaseException:
+        _kill_upgrade_process(proc)
+        raise
+    return "".join(chunks)
+
+
+def _run_upgrade(
+    command: List[str],
+    *,
+    stream: bool = False,
+    emit: Optional[Callable[[str], None]] = None,
+    heartbeat: Optional[Callable[[float], None]] = None,
+    idle_interval: float = _UPGRADE_IDLE_INTERVAL,
+    timeout: float = 300.0,
+) -> dict:
+    """执行升级命令并分别返回标准输出与错误输出。
+
+    stream=False：缓冲模式（json 路径），行为与历史一致。
+    stream=True：二进制管道合并 stdout/stderr（uv 的进度全在 stderr），reader 线程
+    read1 + 增量 UTF-8 解码后逐块入队，主线程边收边转发（emit），空闲超阈值打心跳，
+    超时 kill。返回 stdout=合并全文、stderr=""。
+    """
+    if not stream:
+        result = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,  # 避免子进程等待交互输入而挂住
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return {
+            "stdout": (result.stdout or "").strip(),
+            "stderr": (result.stderr or "").strip(),
+        }
+
+    sink: Callable[[str], None] = emit if emit is not None else (lambda _line: None)
+    proc = subprocess.Popen(
         command,
-        check=True,
-        capture_output=True,
-        stdin=subprocess.DEVNULL,  # 避免子进程等待交互输入而挂住
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=300,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
     )
-    return {
-        "stdout": (result.stdout or "").strip(),
-        "stderr": (result.stderr or "").strip(),
-    }
+    chunks: "queue.Queue[Optional[str]]" = queue.Queue()
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def _reader() -> None:
+        """读子进程字节流并增量解码入队；任何异常都经 finally 放哨兵，主线程靠 wait deadline 兜底"""
+        try:
+            assert proc.stdout is not None
+            while True:
+                raw = proc.stdout.read1(_UPGRADE_READ_CHUNK)
+                if not raw:
+                    break
+                text = decoder.decode(raw)
+                if text:
+                    chunks.put(text)
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                chunks.put(tail)
+        except Exception as e:  # noqa: BLE001 — reader 不能把异常泄到线程 excepthook 污染 stderr
+            logger.warning("jfox update 升级输出的 reader 线程提前结束: %s", e)
+        finally:
+            chunks.put(_UPGRADE_SENTINEL)
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    output = _pump_upgrade_output(
+        chunks,
+        proc,
+        command=command,
+        emit=sink,
+        heartbeat=heartbeat,
+        idle_interval=idle_interval,
+        poll_interval=_UPGRADE_POLL_INTERVAL,
+        timeout=timeout,
+        start=time.monotonic(),
+    )
+    reader.join(timeout=1.0)
+    return {"stdout": output, "stderr": ""}
 
 
 def _get_installed_version() -> str:
@@ -4632,7 +4815,12 @@ def _get_installed_version() -> str:
     return "unknown"
 
 
-def _update_impl() -> dict:
+def _update_impl(
+    *,
+    stream: bool = False,
+    emit: Optional[Callable[[str], None]] = None,
+    heartbeat: Optional[Callable[[float], None]] = None,
+) -> dict:
     """update 命令的内部实现"""
     from . import __version__
 
@@ -4654,17 +4842,13 @@ def _update_impl() -> dict:
         }
 
     command = _build_upgrade_command(method)
-    if command:
-        # 按平台生成可展示/可手动执行的命令字符串
-        if sys.platform == "win32":
-            command_str = subprocess.list2cmdline(command)
-        else:
-            command_str = shlex.join(command)
-    else:
-        command_str = None
+    # 按平台生成可展示/可手动执行的命令字符串
+    command_str = _format_upgrade_command(command) if command else None
 
     try:
-        upgrade_result = _run_upgrade(command)  # type: ignore[arg-type]
+        upgrade_result = _run_upgrade(  # type: ignore[arg-type]
+            command, stream=stream, emit=emit, heartbeat=heartbeat
+        )
     except (
         subprocess.CalledProcessError,
         subprocess.TimeoutExpired,
@@ -4683,7 +4867,7 @@ def _update_impl() -> dict:
             "command": command_str,
             "output": stdout,
             "stderr": stderr,
-            "error": stderr or str(e),
+            "error": _error_summary_from_output(stderr, str(e)),
             "message": f"升级失败，请手动执行：{command_str}",
         }
 
@@ -4721,16 +4905,35 @@ def update(
             console.print("[red]X[/red] Error: --format 必须是 table 或 json")
             raise typer.Exit(2)
 
-        # table 模式：升级前打印进度提示，避免用户误以为命令挂住
-        # （uv/pipx 从 git 源升级需 git fetch + build + 依赖解析，可能耗时数分钟）
+        # table 模式：升级前打印进度提示，并流式透传子进程输出（设计见
+        # docs/superpowers/specs/2026-12-08-self-update-stream-output-design.md）。
+        # json 模式保持缓冲路径，stdout 只能有单一合法 JSON。
         method = _detect_install_method()
-        if output_format == "table" and method != "dev":
+        stream = output_format == "table" and method != "dev"
+        emit: Optional[Callable[[str], None]] = None
+        heartbeat: Optional[Callable[[float], None]] = None
+        if stream:
             console.print(
                 "[bold green]正在升级 jfox...[/bold green] "
                 "可能需要 1-3 分钟（取决于网络速度），请耐心等待"
             )
+            command = _build_upgrade_command(method)
+            if command:
+                console.print(f"执行: {_format_upgrade_command(command)}", markup=False)
 
-        result = _update_impl()
+            def _emit(line: str, _prefix: str = _UPGRADE_STREAM_PREFIX) -> None:
+                # markup=False / highlight=False：uv / pip 输出里的 [notice] 等不能被 Rich 当标签；
+                # soft_wrap=True：长行不按 80 列折行，日志重定向时可读
+                console.print(f"{_prefix}{line}", markup=False, highlight=False, soft_wrap=True)
+
+            def _heartbeat(elapsed: float) -> None:
+                console.print(_format_heartbeat(elapsed), markup=False, highlight=False)
+
+            emit = _emit
+            # 心跳只在 TTY 打：重定向 / CI 的日志里不要噪声
+            heartbeat = _heartbeat if console.is_terminal else None
+
+        result = _update_impl(stream=stream, emit=emit, heartbeat=heartbeat)
 
         if output_format == "json":
             print(output_json(result))
@@ -4740,11 +4943,13 @@ def update(
             if result["method"] == "dev":
                 console.print(f"[yellow]{result['message']}[/yellow]")
             else:
-                console.print(f"执行: {result['command']}")
-                if result.get("output"):
-                    console.print(result["output"].rstrip(), markup=False)
-                if result.get("stderr"):
-                    console.print(result["stderr"].rstrip(), markup=False)
+                if not stream:
+                    # 缓冲路径（仅 --format table 且 mock 场景）才回放；流式模式已逐行打印过
+                    console.print(f"执行: {result['command']}")
+                    if result.get("output"):
+                        console.print(result["output"].rstrip(), markup=False)
+                    if result.get("stderr"):
+                        console.print(result["stderr"].rstrip(), markup=False)
                 if result["success"]:
                     if result.get("already_latest"):
                         console.print(

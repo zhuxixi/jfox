@@ -5,23 +5,115 @@
 依赖要求: 无外部依赖
 """
 
+import io
 import json
+import queue
 import re
 import subprocess
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
+import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 from jfox.cli import (
+    _UPGRADE_SENTINEL,
+    _UPGRADE_STREAM_PREFIX,
     _detect_install_method,
+    _error_summary_from_output,
+    _format_heartbeat,
+    _format_upgrade_command,
     _get_installed_version,
     _is_pipx_installation,
     _is_uv_tool_installation,
     _path_has_contiguous_parts,
+    _pump_upgrade_output,
     _run_upgrade,
+    _split_output_lines,
     _update_impl,
     app,
 )
+
+_EMPTY = object()  # _ScriptedSource 的事件：抛 queue.Empty
+
+
+class _ScriptedSource:
+    """queue.Queue 协议的最小替身：按脚本依次抛 Empty 或返回数据，记录每次 get 的 timeout"""
+
+    def __init__(self, events):
+        self._events = list(events)
+        self.timeouts = []
+
+    def get(self, timeout=None):
+        self.timeouts.append(timeout)
+        event = self._events.pop(0)
+        if event is _EMPTY:
+            raise queue.Empty
+        return event
+
+
+class _FakeProc:
+    """subprocess.Popen 的最小替身：只实现 kill / wait，可脚本化 wait 超时"""
+
+    def __init__(self, wait_times_out_before_kill: bool = False):
+        self.killed = 0
+        self.wait_timeouts = []
+        self._wait_times_out_before_kill = wait_times_out_before_kill
+
+    def kill(self):
+        self.killed += 1
+
+    def wait(self, timeout=None):
+        self.wait_timeouts.append(timeout)
+        if self._wait_times_out_before_kill and self.killed == 0 and timeout is not None:
+            raise subprocess.TimeoutExpired(["fake"], timeout)
+        return 0
+
+
+def _clock(*values):
+    """按序返回预设时刻的 clock；超出范围重复最后一个值"""
+    it = iter(values)
+    last = values[-1]
+    return lambda: next(it, last)
+
+
+class _ChunkedRawIO(io.RawIOBase):
+    """每次 readinto 最多给 chunk_size 字节，用来模拟 read1 跨 chunk 的多字节字符边界"""
+
+    def __init__(self, data: bytes, chunk_size: int):
+        self._data = data
+        self._pos = 0
+        self._chunk = chunk_size
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        if self._pos >= len(self._data):
+            return 0
+        n = min(self._chunk, len(b), len(self._data) - self._pos)
+        b[:n] = self._data[self._pos : self._pos + n]
+        self._pos += n
+        return n
+
+
+class _FakePopen:
+    """subprocess.Popen 的替身：stdout 是真实 BufferedReader，read1 / EOF 行为与真管道一致"""
+
+    def __init__(self, data: bytes, returncode: int = 0, raw=None):
+        self.stdout = (
+            io.BufferedReader(raw) if raw is not None else io.BufferedReader(io.BytesIO(data))
+        )
+        self.stdin = None
+        self.killed = 0
+        self._returncode = returncode
+
+    def kill(self):
+        self.killed += 1
+
+    def wait(self, timeout=None):
+        return self._returncode
+
 
 runner = CliRunner()
 
@@ -537,19 +629,30 @@ class TestUpdateCommand:
                         assert "uv" in result.output
                         assert "1.0.0 → 1.1.0" in _strip_ansi(result.output)
 
-    def test_table_output_shows_stderr_separately(self):
-        """成功时 stderr 在 table 输出中单独显示"""
+    def test_table_output_streams_lines_with_prefix_and_no_replay(self):
+        """table 模式走流式：『执行:』在流式行之前且只出现一次；行带前缀；不回放；markup 不解析（A8）"""
+
+        def fake_run_upgrade(command, *, stream=None, emit=None, heartbeat=None, **kwargs):
+            emit("Upgraded")
+            emit("warning: old metadata")
+            emit("[red]not-a-tag[/red]")
+            return {"stdout": "Upgraded", "stderr": ""}
+
         with patch("jfox.cli._detect_install_method", return_value="uv"):
             with patch("jfox.__version__", "1.0.0"):
-                with patch(
-                    "jfox.cli._run_upgrade",
-                    return_value={"stdout": "Upgraded", "stderr": "warning: old metadata"},
-                ):
+                with patch("jfox.cli._run_upgrade", side_effect=fake_run_upgrade):
                     with patch("jfox.cli._get_installed_version", return_value="1.1.0"):
                         result = runner.invoke(app, ["update"])
                         assert result.exit_code == 0
-                        assert "Upgraded" in result.output
-                        assert "warning: old metadata" in result.output
+                        out = _strip_ansi(result.output)
+                        exec_line = "执行: uv tool upgrade jfox-cli"
+                        assert out.count(exec_line) == 1
+                        assert out.index(exec_line) < out.index(f"{_UPGRADE_STREAM_PREFIX}Upgraded")
+                        assert out.count("Upgraded") == 1
+                        assert f"{_UPGRADE_STREAM_PREFIX}warning: old metadata" in out
+                        assert "1.0.0 → 1.1.0" in out
+                        # markup=False：方括号标签原样出现在原始输出里，没被 Rich 吃掉
+                        assert "[red]not-a-tag[/red]" in result.output
 
     def test_table_output_already_latest(self):
         """已是最新版本时 table 输出显示当前版本，而非升级完成"""
@@ -691,3 +794,453 @@ class TestGetInstalledVersion:
                     side_effect=subprocess.CalledProcessError(1, ["python3"]),
                 ):
                     assert _get_installed_version() == "unknown"
+
+
+class TestStreamingUpgrade:
+    """update 流式输出的纯函数与 pump 测试（不启动真实子进程）"""
+
+    # --- A1: \n / \r 切行与残片携带 ---
+
+    def test_split_output_lines_mixed_cr_and_lf(self):
+        assert _split_output_lines("a\rb\n") == (["a", "b"], "")
+        assert _split_output_lines("a\nb") == (["a"], "b")
+        assert _split_output_lines("ab") == ([], "ab")
+        assert _split_output_lines("") == ([], "")
+
+    def test_split_output_lines_crlf(self):
+        """Windows 风格 \\r\\n 行尾只产生一行，不产生空行"""
+        assert _split_output_lines("a\r\nb\r\n") == (["a", "b"], "")
+        assert _split_output_lines("a\r") == (["a"], "")
+
+    def test_split_output_lines_drops_blank_lines_keeps_leading_space(self):
+        """空行丢弃；uv 的『 + pkg==ver』前导空格有语义，保留"""
+        assert _split_output_lines("\n\n + six==1.0\n\n") == ([" + six==1.0"], "")
+
+    # --- A2: 心跳文案 ---
+
+    def test_format_heartbeat_rounds_down(self):
+        assert _format_heartbeat(45.4) == "│  …仍在进行（已 45s）"
+        assert _format_heartbeat(0) == "│  …仍在进行（已 0s）"
+
+    # --- A3: 失败摘要取最后一个非空行 ---
+
+    def test_error_summary_from_output(self):
+        assert _error_summary_from_output("Resolved 1\nerror: x\n", "boom") == "error: x"
+        assert _error_summary_from_output("a\nb", "boom") == "b"
+        assert _error_summary_from_output("\n  \n", "boom") == "boom"
+        assert _error_summary_from_output("", "") == ""
+
+    # --- A4: 命令展示串 ---
+
+    def test_format_upgrade_command_posix(self):
+        with patch("jfox.cli.sys.platform", "linux"):
+            assert _format_upgrade_command(["uv", "tool", "upgrade", "jfox-cli"]) == (
+                "uv tool upgrade jfox-cli"
+            )
+            assert _format_upgrade_command(["a b"]) == "'a b'"
+
+    def test_format_upgrade_command_windows(self):
+        with patch("jfox.cli.sys.platform", "win32"):
+            assert _format_upgrade_command(["a b", "c"]) == '"a b" c'
+
+    # --- A7: 心跳触发条件 ---
+
+    def test_pump_heartbeat_only_after_idle_interval(self):
+        """空闲 ≥ idle_interval 才打心跳，且打印后重新计时"""
+        source = _ScriptedSource([_EMPTY] * 5 + [_UPGRADE_SENTINEL])
+        proc = _FakeProc()
+        beats = []
+        emitted = []
+        out = _pump_upgrade_output(
+            source,
+            proc,
+            command=["uv"],
+            emit=emitted.append,
+            heartbeat=lambda elapsed: beats.append(elapsed),
+            idle_interval=10.0,
+            poll_interval=0.5,
+            timeout=300.0,
+            start=0.0,
+            clock=_clock(0, 9, 10, 15, 20, 20, 20),
+        )
+        assert out == ""
+        assert beats == [10.0, 20.0]
+        assert emitted == []
+        assert proc.killed == 0
+        assert proc.wait_timeouts == [280.0]
+
+    def test_pump_no_heartbeat_without_callback(self):
+        source = _ScriptedSource([_EMPTY] * 3 + [_UPGRADE_SENTINEL])
+        proc = _FakeProc()
+        out = _pump_upgrade_output(
+            source,
+            proc,
+            command=["uv"],
+            emit=lambda _l: None,
+            heartbeat=None,
+            idle_interval=10.0,
+            poll_interval=0.5,
+            timeout=300.0,
+            start=0.0,
+            clock=_clock(0, 11, 22, 33, 33),
+        )
+        assert out == ""
+        assert proc.killed == 0
+
+    def test_pump_heartbeat_reset_after_output(self):
+        """有新输出时重新计时：5s 一行输出后，15s 处才第一次心跳"""
+        source = _ScriptedSource(["hello\n", _EMPTY, _EMPTY, _UPGRADE_SENTINEL])
+        beats = []
+        _pump_upgrade_output(
+            source,
+            _FakeProc(),
+            command=["uv"],
+            emit=lambda _l: None,
+            heartbeat=beats.append,
+            idle_interval=10.0,
+            poll_interval=0.5,
+            timeout=300.0,
+            start=0.0,
+            clock=_clock(5, 14, 15, 15, 15),
+        )
+        assert beats == [15.0]
+
+    # --- A11: 超时止损 ---
+
+    def test_pump_timeout_kills_proc(self):
+        """timeout=0：第一轮即超时，kill 一次并抛 TimeoutExpired"""
+        source = _ScriptedSource([_EMPTY])
+        proc = _FakeProc()
+        with pytest.raises(subprocess.TimeoutExpired) as excinfo:
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=lambda _l: None,
+                heartbeat=None,
+                idle_interval=10.0,
+                poll_interval=0.0,
+                timeout=0.0,
+                start=0.0,
+                clock=_clock(0),
+            )
+        assert excinfo.value.timeout == 0.0
+        assert excinfo.value.output == ""
+        assert proc.killed == 1
+
+    def test_pump_timeout_keeps_partial_output(self):
+        source = _ScriptedSource(["partial out\n"])
+        proc = _FakeProc()
+        emitted = []
+        with pytest.raises(subprocess.TimeoutExpired) as excinfo:
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=emitted.append,
+                heartbeat=None,
+                idle_interval=10.0,
+                poll_interval=0.5,
+                timeout=5.0,
+                start=0.0,
+                clock=_clock(0, 6),
+            )
+        assert emitted == ["partial out"]
+        assert excinfo.value.output == "partial out\n"
+        assert proc.killed == 1
+
+    def test_pump_deadline_checked_even_when_output_never_idles(self):
+        """子进程持续输出、从不空闲：deadline 仍须生效（Review Focus 1）"""
+        source = _ScriptedSource(["a\n", "b\n", "c\n"])
+        proc = _FakeProc()
+        with pytest.raises(subprocess.TimeoutExpired):
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=lambda _l: None,
+                heartbeat=None,
+                idle_interval=10.0,
+                poll_interval=0.5,
+                timeout=5.0,
+                start=0.0,
+                clock=_clock(0, 3, 5, 6),
+            )
+        assert proc.killed == 1
+
+    # --- A16: reader 提前哨兵、子进程仍存活 ---
+
+    def test_pump_early_sentinel_waits_with_deadline_then_kills(self):
+        """哨兵先到、子进程还活着：用剩余 deadline 等它，等不到就 kill（A16）"""
+        source = _ScriptedSource([_UPGRADE_SENTINEL])
+        proc = _FakeProc(wait_times_out_before_kill=True)
+        with pytest.raises(subprocess.TimeoutExpired) as excinfo:
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=lambda _l: None,
+                heartbeat=None,
+                idle_interval=10.0,
+                poll_interval=0.5,
+                timeout=10.0,
+                start=0.0,
+                clock=_clock(0, 0),
+            )
+        assert excinfo.value.output == ""
+        assert proc.killed == 1
+        assert proc.wait_timeouts == [10.0, None]
+
+    # --- A12: 异常路径不留孤儿 ---
+
+    def test_pump_kills_proc_when_emit_raises(self):
+        source = _ScriptedSource(["boom\n"])
+        proc = _FakeProc()
+
+        def _explode(_line):
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=_explode,
+                heartbeat=None,
+                idle_interval=10.0,
+                poll_interval=0.5,
+                timeout=300.0,
+                start=0.0,
+                clock=_clock(0),
+            )
+        assert proc.killed == 1
+
+    def test_pump_kills_proc_when_heartbeat_raises(self):
+        """心跳回调抛异常（Ctrl+C 落在心跳打印上）：子进程被 kill（Review Focus 5）"""
+        source = _ScriptedSource([_EMPTY])
+        proc = _FakeProc()
+
+        def _explode(_elapsed):
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=lambda _l: None,
+                heartbeat=_explode,
+                idle_interval=0.0,
+                poll_interval=0.5,
+                timeout=300.0,
+                start=0.0,
+                clock=_clock(0),
+            )
+        assert proc.killed == 1
+
+    # --- 非零退出码（A6 的 pump 层）与残片 flush（Review Focus 2）---
+
+    def test_pump_raises_called_process_error_on_nonzero(self):
+        source = _ScriptedSource(["Resolved 1\nerror: boom\n", _UPGRADE_SENTINEL])
+        proc = _FakeProc()
+        proc.wait = lambda timeout=None: 2  # noqa: E731 — 非零退出码
+        emitted = []
+        with pytest.raises(subprocess.CalledProcessError) as excinfo:
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=emitted.append,
+                heartbeat=None,
+                idle_interval=10.0,
+                poll_interval=0.5,
+                timeout=300.0,
+                start=0.0,
+                clock=_clock(0, 0, 0),
+            )
+        assert excinfo.value.returncode == 2
+        assert excinfo.value.output == "Resolved 1\nerror: boom\n"
+        assert excinfo.value.stderr == "Resolved 1\nerror: boom\n"
+        assert emitted == ["Resolved 1", "error: boom"]
+        assert proc.killed == 0
+
+    def test_pump_flushes_carry_after_sentinel(self):
+        """最后一行没有换行就结束：残片在哨兵后 flush 一次，不丢也不重复"""
+        source = _ScriptedSource(["par", "tial", _UPGRADE_SENTINEL])
+        emitted = []
+        out = _pump_upgrade_output(
+            source,
+            _FakeProc(),
+            command=["uv"],
+            emit=emitted.append,
+            heartbeat=None,
+            idle_interval=10.0,
+            poll_interval=0.5,
+            timeout=300.0,
+            start=0.0,
+            clock=_clock(0, 0, 0, 0),
+        )
+        assert emitted == ["partial"]
+        assert out == "partial"
+
+    # --- A5: 流式路径按序即时 emit ---
+
+    def test_stream_emits_lines_in_order_before_return(self):
+        order = []
+        fake = _FakePopen(b"Resolved 1\nInstalled 1\n")
+        with patch("jfox.cli.subprocess.Popen", return_value=fake) as mock_popen:
+            result = _run_upgrade(
+                ["uv", "tool", "upgrade", "jfox-cli"],
+                stream=True,
+                emit=lambda line: order.append(("emit", line)),
+            )
+        order.append(("return", None))
+        kwargs = mock_popen.call_args.kwargs
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        assert kwargs["stdout"] == subprocess.PIPE
+        assert kwargs["stderr"] == subprocess.STDOUT
+        assert "text" not in kwargs  # 二进制管道，解码由 reader 线程的增量解码器负责
+        assert order == [("emit", "Resolved 1"), ("emit", "Installed 1"), ("return", None)]
+        assert result == {"stdout": "Resolved 1\nInstalled 1\n", "stderr": ""}
+        assert fake.killed == 0
+
+    def test_stream_without_emit_silently_accumulates(self):
+        """emit=None 时静默累积，不丢内容"""
+        fake = _FakePopen(b"quiet\n")
+        with patch("jfox.cli.subprocess.Popen", return_value=fake):
+            result = _run_upgrade(["uv"], stream=True)
+        assert result == {"stdout": "quiet\n", "stderr": ""}
+
+    # --- A6: 非零退出码 ---
+
+    def test_stream_nonzero_exit_raises_with_output(self):
+        fake = _FakePopen(b"Resolved 1\nerror: boom\n", returncode=2)
+        emitted = []
+        with patch("jfox.cli.subprocess.Popen", return_value=fake):
+            with pytest.raises(subprocess.CalledProcessError) as excinfo:
+                _run_upgrade(["uv"], stream=True, emit=emitted.append)
+        assert excinfo.value.returncode == 2
+        assert excinfo.value.output == "Resolved 1\nerror: boom\n"
+        assert excinfo.value.stderr == "Resolved 1\nerror: boom\n"
+        assert excinfo.value.cmd == ["uv"]
+        assert emitted == ["Resolved 1", "error: boom"]
+        assert fake.killed == 0  # 正常退出路径不 kill
+
+    # --- A15: 跨 chunk 边界的多字节字符不被切碎 ---
+
+    def test_stream_multibyte_across_chunks_stays_intact(self):
+        """每个 UTF-8 字符 3 字节、read1 每次只给 2 字节：增量解码器保证不切碎"""
+        raw = _ChunkedRawIO("中文输出\n".encode("utf-8"), chunk_size=2)
+        fake = _FakePopen(b"", raw=raw)
+        emitted = []
+        with patch("jfox.cli.subprocess.Popen", return_value=fake):
+            result = _run_upgrade(["uv"], stream=True, emit=emitted.append)
+        assert emitted == ["中文输出"]
+        assert result["stdout"] == "中文输出\n"
+        assert "\ufffd" not in result["stdout"]
+
+    # --- Review Focus 4: 非 UTF-8 字节不抛异常 ---
+
+    def test_stream_replaces_invalid_bytes(self):
+        fake = _FakePopen(b"\xff\xfebad bytes\nok\n")
+        emitted = []
+        with patch("jfox.cli.subprocess.Popen", return_value=fake):
+            result = _run_upgrade(["uv"], stream=True, emit=emitted.append)
+        assert emitted[0] == "\ufffd\ufffdbad bytes"
+        assert emitted[1] == "ok"
+        assert result["stdout"] == "\ufffd\ufffdbad bytes\nok\n"
+
+    # --- 回归：非流式路径不受影响 ---
+
+    def test_non_stream_path_unchanged(self):
+        """stream=False 仍走 subprocess.run(capture_output=True)，stdout / stderr 分离"""
+        mock_result = type("obj", (object,), {"stdout": "out\n", "stderr": "err\n"})()
+        with patch("jfox.cli.subprocess.run", return_value=mock_result) as mock_run:
+            with patch("jfox.cli.subprocess.Popen") as mock_popen:
+                result = _run_upgrade(["uv"])
+        assert result == {"stdout": "out", "stderr": "err"}
+        assert mock_run.call_args.kwargs["capture_output"] is True
+        mock_popen.assert_not_called()
+
+
+class TestStreamingUpgradeIntegration:
+    """update 命令接线：流式 / 非流式路径选择与心跳开关（A9 / A10）"""
+
+    def test_json_output_uses_buffered_path(self):
+        """--json 走缓冲路径：stream=False，不传 emit / heartbeat（A9）"""
+        with patch("jfox.cli._detect_install_method", return_value="uv"):
+            with patch("jfox.__version__", "1.0.0"):
+                with patch(
+                    "jfox.cli._run_upgrade", return_value={"stdout": "Upgraded", "stderr": ""}
+                ) as mock_run:
+                    with patch("jfox.cli._get_installed_version", return_value="1.1.0"):
+                        result = runner.invoke(app, ["update", "--json"])
+                        assert result.exit_code == 0
+                        assert json.loads(result.output)["success"] is True
+                        kwargs = mock_run.call_args.kwargs
+                        assert kwargs["stream"] is False
+                        assert kwargs["emit"] is None
+                        assert kwargs["heartbeat"] is None
+
+    def test_table_output_passes_emit_and_heartbeat_to_run_upgrade(self):
+        seen = {}
+
+        def fake_run_upgrade(command, *, stream=None, emit=None, heartbeat=None, **kwargs):
+            seen["stream"] = stream
+            seen["emit"] = emit
+            seen["heartbeat"] = heartbeat
+            return {"stdout": "Upgraded", "stderr": ""}
+
+        with patch("jfox.cli._detect_install_method", return_value="uv"):
+            with patch("jfox.__version__", "1.0.0"):
+                with patch("jfox.cli._run_upgrade", side_effect=fake_run_upgrade):
+                    with patch("jfox.cli._get_installed_version", return_value="1.1.0"):
+                        runner.invoke(app, ["update"])
+                        assert seen["stream"] is True
+                        assert callable(seen["emit"])
+
+    def test_heartbeat_only_when_terminal(self):
+        """非 TTY（CliRunner / 重定向 / CI）heartbeat=None；TTY 时为可调用（A10）"""
+        seen = []
+
+        def fake_run_upgrade(command, *, stream=None, emit=None, heartbeat=None, **kwargs):
+            seen.append(heartbeat)
+            return {"stdout": "Upgraded", "stderr": ""}
+
+        with patch("jfox.cli._detect_install_method", return_value="uv"):
+            with patch("jfox.__version__", "1.0.0"):
+                with patch("jfox.cli._run_upgrade", side_effect=fake_run_upgrade):
+                    with patch("jfox.cli._get_installed_version", return_value="1.1.0"):
+                        runner.invoke(app, ["update"])
+                        with patch.object(
+                            Console, "is_terminal", new_callable=PropertyMock, return_value=True
+                        ):
+                            runner.invoke(app, ["update"])
+        assert seen[0] is None
+        assert callable(seen[1])
+
+    def test_table_failure_in_stream_mode_prints_summary_once(self):
+        """流式失败：error 取合并流最后一行，『执行:』与『请手动执行』各一次，不重复回放"""
+        error = subprocess.CalledProcessError(
+            1,
+            ["uv", "tool", "upgrade", "jfox-cli"],
+            output="Resolved 1\nerror: network\n",
+            stderr="Resolved 1\nerror: network\n",
+        )
+        with patch("jfox.cli._detect_install_method", return_value="uv"):
+            with patch("jfox.__version__", "1.0.0"):
+                with patch("jfox.cli._run_upgrade", side_effect=error):
+                    result = runner.invoke(app, ["update"])
+                    assert result.exit_code == 1
+                    out = _strip_ansi(result.output)
+                    assert "升级失败: error: network" in out
+                    assert out.count("执行: uv tool upgrade jfox-cli") == 2  # 流式前 + 请手动执行
+                    assert "Resolved 1" not in out  # 合并流不在收尾回放
+
+    def test_dev_mode_not_streamed(self):
+        with patch("jfox.cli._detect_install_method", return_value="dev"):
+            with patch("jfox.__version__", "1.0.0"):
+                result = runner.invoke(app, ["update"])
+                assert result.exit_code == 0
+                assert "正在升级" not in result.output
+                assert "开发模式" in result.output
