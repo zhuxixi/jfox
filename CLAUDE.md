@@ -69,12 +69,12 @@ Notes are Markdown files with YAML frontmatter stored under `~/.zettelkasten/<kb
 | `model_downloader.py` | Embedding 模型下载与缓存管理 |
 | `note_index.py` | 笔记索引管理（文件名↔ID 映射） |
 | `indexer.py` | File monitoring (watchdog) + incremental indexing |
-| `index_state.py` | 索引状态持久层（#539）：`.zk/index_state.json` 原子写；`index rebuild`/`rebuild-bm25`/`repair` 成功后落盘，`index status` 的 `last_rebuild`/`bm25_indexed`/`last_repair` 事实来源（watcher 内存计数器已删，status 只报持久化真实状态） |
+| `index_state.py` | 索引状态持久层（#539）：`.zk/index_state.json` 原子写；`index rebuild`/`rebuild-bm25`/`repair` 成功后落盘，`index status` 的 `last_rebuild`/`bm25_indexed`/`last_repair` 事实来源（watcher 内存计数器已删，status 只报持久化真实状态），#624 起另带 `last_repair_repaired`/`last_repair_removed`（上次 repair 实际计数，int 或 null）；repair JSON 的 `bm25_added`/`bm25_removed` 同为实际变更数非提交数（#623） |
 | `note.py` | Markdown file CRUD with YAML frontmatter |
 | `models.py` | `Note` data model with frontmatter serialization |
 | `add_dedup.py` | `jfox add` permanent 落库前双通道防重（#383）：标题通道（非 archived 同标题、大小写不敏感、不限类型）+ 正文余弦 ≥0.95 通道（复用顶层 `jfox/dedup.py`，`daemon_only=True` 绝不回退本地模型加载、仅 daemon 在跑时启用）；闸门自身故障一律放行，非路障 |
 | `search_engine.py` | `HybridSearchEngine` with `SearchMode` enum, RRF fusion |
-| `bm25_index.py` | BM25 keyword search index；写路径 filelock + 原子写 + `write_version` 乐观并发控制，多进程并发写安全（#391/#396） |
+| `bm25_index.py` | BM25 keyword search index；写路径 filelock + 原子写 + `write_version` 乐观并发控制，多进程并发写安全（#391/#396）；批量 API `add_documents_batch`/`remove_documents_batch` 返回实际变更数、失败返回 `None`（#623）——`0` 是合法无变更值，勿用真值判断成败 |
 | `embedding_backend.py` | Sentence-transformers embedding backend（支持 daemon 代理）；CPU 默认模型 `BAAI/bge-small-zh-v1.5`（512 维，#442），本地模型目录未命中时先走 ModelDownloader 下载链再兜底加载（#374）；#519 起该包拆入 `[embed]` extra 可选——`is_embedding_service_available()` 探测（本地 `find_spec` 模块级缓存 + daemon 实时检查），缺失时 `load()` 抛 `EmbedDependencyMissingError`（message 含安装提示），`reset_embed_availability_cache()` 为测试后门 |
 | `daemon/` | Embedding 模型 HTTP 守护进程 (`server.py`/`client.py`/`process.py`)，`jfox daemon start/stop/status` |
 | `embedding_migration.py` | 全 KB 向量维度不匹配检测（#442）：daemon start/restart 时比对各 KB Chroma 集合维度与 daemon 服务维度，发现旧模型建库则交互式逐 KB 提示 rebuild，单 KB 失败不阻断其余 |
@@ -192,7 +192,7 @@ JFox ships as a Claude Code plugin. Two-tier structure:
 - `packages/cc-plugin/.claude-plugin/plugin.json` — plugin source metadata
 - `packages/cc-plugin/skills/` — 9 skills: `search`, `ingest`, `manage`, `organize`, `promote`, `session-summary`, `session-to-permanent`, `using-jfox`, `bookshelf`
 
-**Plugin versioning**: bump version in **three** places together — `packages/cc-plugin/.claude-plugin/plugin.json` (`version`) and both version fields in `.claude-plugin/marketplace.json` (`metadata.version` + `plugins[0].version`). 漏改任一处都会导致 marketplace 与 plugin 版本不一致。Current: 0.8.0.
+**Plugin versioning**: bump version in **three** places together — `packages/cc-plugin/.claude-plugin/plugin.json` (`version`) and both version fields in `.claude-plugin/marketplace.json` (`metadata.version` + `plugins[0].version`). 漏改任一处都会导致 marketplace 与 plugin 版本不一致。Current: 0.8.2.
 **Skill rename history**: `kb` → `manage` (v0.2.0) — "manage" is the canonical KB lifecycle + CRUD skill.
 **Non-Claude-Code platforms**: `skills-recommend/`（`pi/` + `kimi-cli/`）是 pi / Kimi CLI 适配版 SKILL.md 集（如 `pi/jfox-moc`，#419）——CLI 语义或命令面变更时须与 cc-plugin skills 同步更新。
 **pi prompt 采集扩展**（#462）：`packages/pi-plugin/extensions/jfox-prompt-capture.ts`（TypeScript 单文件、零 npm 依赖、node ≥ 22.6 直跑）监听 pi input 事件→合成 CC 兼容事件→原子写 spool 再尽力 POST daemon `/api/prompt`，与 cc-plugin hook 同链路、复用 `jfox prompts drain` 兜底；`user_prompts.source` 由 `prompts/service.py` 透传顶层 source（pi → `pi-coding-agent`，CC 默认 `claude-code`）；本地测试 `node --experimental-strip-types packages/pi-plugin/test/run-tests.ts`
@@ -210,7 +210,7 @@ JFox ships as a Claude Code plugin. Two-tier structure:
 - Test directory migration mostly complete; root-level `test_config_unit.py` and `test_config_set_unit.py` remain but test different things from `tests/unit/`
 - 生命周期订阅模块的重依赖（numpy 等）必须 lazy import 进回调体，不能顶层 import——`jfox/__init__.py` 每次启动都 import 订阅模块，顶层会令 `--version`/`search` 等不相关命令多付 ~70-100ms eager 加载。参考 `dedup_lifecycle.py`
 - `rich` Console 输出机器解析的 JSON 时须 `soft_wrap=True`：默认按 80 列硬折行，会把长字符串（如 Windows 绝对路径）在 JSON 字符串内部断行，`json.loads` 报 Invalid control character（Ubuntu 路径短不触发，只在 Windows CI 挂，#336）。参考 `bookshelf/cli.py` `_emit_json`
-- JSON 模式（`cli.py` `_json_mode_requested` 兼容 `--json`/`-f json`/`-fjson`/`--format=json`，重复 flag 取后者）下 CLI 入口统一 `logging.disable(CRITICAL)` + `TQDM_DISABLE=1`，保证 `--json 2>&1 | jq` 合流后仍是纯 JSON（#383 根因 A：INFO/tqdm 噪声曾令调用方解析失败、误判后重跑产生重复笔记）；命令内告警并入 JSON 字段（如 add 的 `vector_dimension_warning`）而非 stderr print——stderr 在 2>&1 管道同样污染解析流
+- JSON 模式（`cli.py` `_json_mode_requested` 兼容 `--json`/`-f json`/`-fjson`/`--format=json`，重复 flag 取后者）下 CLI 入口统一 `logging.disable(CRITICAL)` + `TQDM_DISABLE=1`，保证 `--json 2>&1 | jq` 合流后仍是纯 JSON（#383 根因 A：INFO/tqdm 噪声曾令调用方解析失败、误判后重跑产生重复笔记）；命令内告警并入 JSON 字段而非 stderr print——stderr 在 2>&1 管道同样污染解析流；写路径命令统一经 `cli._write_path_warnings()` 出 `vector_dimension_warning`/`semantic_index_warning`（add/repair 共用，#620，新写路径命令勿另起字段）
 - `jfox init` 不再默认切 current 指针（#584）：未显式 `--default/--no-default` 时仅规范库 `default` 切换（`kb_manager.should_switch_default`），防临时库创建即劫持路由；删除当前库回退优先 `default`、其次首个非测试库（`global_config.pick_fallback_default`）；测试工具 `tests/utils/jfox_cli.py` 的 `init()` 依赖 current 指向测试库，必须显式传 `--default`
 - 写入类命令 JSON 暴露实际库名（#584）：add/edit 成功与 duplicate-skip、candidates promote 的 JSON 均带 `kb` 字段；未显式 `--kb`/`JFOX_KB` 却落在 `test_`/`zk_test_` 前缀库（`global_config.TEST_KB_PREFIXES`）时命中条件字段 `kb_warning`——自动化消费方据此核对没写错库
 - `delete_note`/`promote_note` 增量同步各 target 的 backlinks（#388 起对称）：写盘前按真实磁盘路径 re-read-and-merge——重读 fresh 再合并写回，文件名发散不产生同 id 双文件、与常驻 daemon 并发写不丢更新（#392/#422）；单 target 写盘失败仅 warning 不中断，悬空/不对称残留用 `jfox index rebuild --backlinks` 全量重算兜底
