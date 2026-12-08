@@ -175,3 +175,10 @@ json 模式：`stream=False`，`_run_upgrade` 走原 `subprocess.run(capture_out
 - `CHANGELOG.md`：合并时按仓惯例追加到**下一版本段（若无则新建）**，条目格式与既有一致：`- **update**: 升级期间实时透传子进程输出，空闲 ≥10s 打心跳 (#637) (#PR号)`（仓内无「未发布 / Unreleased」段，文件直接从版本段开始）。
 - `README.md` / `docs/cli-reference.md`：若现有 `update` 说明写了「升级结束后显示输出」，改为「实时显示」；没写则不动。
 - 测试文件：沿用 `tests/unit/test_update.py`，不新建文件；新增 class `TestStreamingUpgrade`（纯函数 + pump）与 `TestStreamingUpgradeIntegration`（CliRunner）；测试内 helper `_ChunkedRawIO` 放同文件顶部。
+
+## 实现备注
+
+- **CHANGELOG 不在本 PR 手改**：仓内 CHANGELOG 由发版 bump（jfox-release 技能）从 `last_tag..HEAD` 的 commit 历史生成，功能 PR 在两次 bump 之间不改 CHANGELOG（证据：`git log a4bcee2..d2575ed -- CHANGELOG.md` 只有 bump 自身）。因此 §7 第一条落地为：PR 标题 / squash commit 用 `fix(update): …` 前缀，让生成器正确归入 Fixes。
+- **deadline 每轮检查**：实现把「now ≥ deadline → kill → TimeoutExpired」放在 pump 每轮循环顶部，而不只在空闲分支——子进程持续输出、从不空闲时超时同样生效（计划 Review Focus 1，测试 `test_pump_deadline_checked_even_when_output_never_idles`）。
+- **A16 的构造**：因 deadline 在循环顶部检查，`timeout=0` 会在读到哨兵前就超时；测试改用 `timeout=10` + 假 `wait(timeout)` 抛 `TimeoutExpired`，真正走到「哨兵后带 deadline 等 → 超时 kill」分支，语义与 §5 A16 一致。
+- **README / cli-reference 不动**：`README.md:256` 只在命令表里列出 `jfox update`；`docs/cli-reference.md:1433` 段只列参数，均无「升级结束后显示输出」类描述，§7 第二条条件不命中。
