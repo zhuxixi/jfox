@@ -4581,6 +4581,50 @@ def _build_upgrade_command(method: str) -> Optional[List[str]]:
     return None
 
 
+# update 流式输出的常量（设计见 docs/superpowers/specs/2026-12-08-self-update-stream-output-design.md）
+_UPGRADE_STREAM_PREFIX = "│ "  # 子进程每行的展示前缀
+_UPGRADE_IDLE_INTERVAL = 10.0  # 空闲多久打一次心跳（秒）
+_UPGRADE_POLL_INTERVAL = 0.5  # 主循环从队列取数据的单次等待上限（秒）
+_UPGRADE_READ_CHUNK = 4096  # reader 线程每次读取的字节数
+_UPGRADE_SENTINEL = None  # reader 线程结束标记（队列里出现 None 即结束）
+
+
+def _split_output_lines(buffer: str) -> Tuple[List[str], str]:
+    """把一段子进程输出按 \\n / \\r 切成完整行，返回 (lines, remainder)。
+
+    末尾未结束的残片留给下一次拼接；空行丢弃（\\r\\n 不会产生空行）。
+    """
+    parts: List[str] = []
+    start = 0
+    for i, ch in enumerate(buffer):
+        if ch in "\r\n":
+            part = buffer[start:i]
+            if part.strip():
+                parts.append(part)
+            start = i + 1
+    return parts, buffer[start:]
+
+
+def _format_heartbeat(elapsed_seconds: float) -> str:
+    """心跳行：空闲超过阈值时打印，带自升级开始起的总耗时（秒，向下取整）"""
+    return f"{_UPGRADE_STREAM_PREFIX} …仍在进行（已 {int(elapsed_seconds)}s）"
+
+
+def _error_summary_from_output(text: str, fallback: str) -> str:
+    """取输出最后一个非空行作为失败摘要；没有则用 fallback"""
+    for line in reversed(text.splitlines()):
+        if line.strip():
+            return line.strip()
+    return fallback
+
+
+def _format_upgrade_command(command: List[str]) -> str:
+    """按平台生成可展示 / 可手动执行的命令字符串"""
+    if sys.platform == "win32":
+        return subprocess.list2cmdline(command)
+    return shlex.join(command)
+
+
 def _run_upgrade(command: List[str]) -> dict:
     """执行升级命令并分别返回标准输出与错误输出"""
     result = subprocess.run(
@@ -4654,14 +4698,8 @@ def _update_impl() -> dict:
         }
 
     command = _build_upgrade_command(method)
-    if command:
-        # 按平台生成可展示/可手动执行的命令字符串
-        if sys.platform == "win32":
-            command_str = subprocess.list2cmdline(command)
-        else:
-            command_str = shlex.join(command)
-    else:
-        command_str = None
+    # 按平台生成可展示/可手动执行的命令字符串
+    command_str = _format_upgrade_command(command) if command else None
 
     try:
         upgrade_result = _run_upgrade(command)  # type: ignore[arg-type]

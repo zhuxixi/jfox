@@ -14,11 +14,15 @@ from typer.testing import CliRunner
 
 from jfox.cli import (
     _detect_install_method,
+    _error_summary_from_output,
+    _format_heartbeat,
+    _format_upgrade_command,
     _get_installed_version,
     _is_pipx_installation,
     _is_uv_tool_installation,
     _path_has_contiguous_parts,
     _run_upgrade,
+    _split_output_lines,
     _update_impl,
     app,
 )
@@ -691,3 +695,51 @@ class TestGetInstalledVersion:
                     side_effect=subprocess.CalledProcessError(1, ["python3"]),
                 ):
                     assert _get_installed_version() == "unknown"
+
+
+class TestStreamingUpgrade:
+    """update 流式输出的纯函数与 pump 测试（不启动真实子进程）"""
+
+    # --- A1: \n / \r 切行与残片携带 ---
+
+    def test_split_output_lines_mixed_cr_and_lf(self):
+        assert _split_output_lines("a\rb\n") == (["a", "b"], "")
+        assert _split_output_lines("a\nb") == (["a"], "b")
+        assert _split_output_lines("ab") == ([], "ab")
+        assert _split_output_lines("") == ([], "")
+
+    def test_split_output_lines_crlf(self):
+        """Windows 风格 \\r\\n 行尾只产生一行，不产生空行"""
+        assert _split_output_lines("a\r\nb\r\n") == (["a", "b"], "")
+        assert _split_output_lines("a\r") == (["a"], "")
+
+    def test_split_output_lines_drops_blank_lines_keeps_leading_space(self):
+        """空行丢弃；uv 的『 + pkg==ver』前导空格有语义，保留"""
+        assert _split_output_lines("\n\n + six==1.0\n\n") == ([" + six==1.0"], "")
+
+    # --- A2: 心跳文案 ---
+
+    def test_format_heartbeat_rounds_down(self):
+        assert _format_heartbeat(45.4) == "│  …仍在进行（已 45s）"
+        assert _format_heartbeat(0) == "│  …仍在进行（已 0s）"
+
+    # --- A3: 失败摘要取最后一个非空行 ---
+
+    def test_error_summary_from_output(self):
+        assert _error_summary_from_output("Resolved 1\nerror: x\n", "boom") == "error: x"
+        assert _error_summary_from_output("a\nb", "boom") == "b"
+        assert _error_summary_from_output("\n  \n", "boom") == "boom"
+        assert _error_summary_from_output("", "") == ""
+
+    # --- A4: 命令展示串 ---
+
+    def test_format_upgrade_command_posix(self):
+        with patch("jfox.cli.sys.platform", "linux"):
+            assert _format_upgrade_command(["uv", "tool", "upgrade", "jfox-cli"]) == (
+                "uv tool upgrade jfox-cli"
+            )
+            assert _format_upgrade_command(["a b"]) == "'a b'"
+
+    def test_format_upgrade_command_windows(self):
+        with patch("jfox.cli.sys.platform", "win32"):
+            assert _format_upgrade_command(["a b", "c"]) == '"a b" c'
