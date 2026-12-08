@@ -1,5 +1,6 @@
 """CLI 主程序"""
 
+import codecs
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ import shutil
 import site
 import subprocess
 import sys
+import threading
 import time
 import warnings
 from datetime import datetime
@@ -4702,22 +4704,82 @@ def _pump_upgrade_output(
     return "".join(chunks)
 
 
-def _run_upgrade(command: List[str]) -> dict:
-    """执行升级命令并分别返回标准输出与错误输出"""
-    result = subprocess.run(
+def _run_upgrade(
+    command: List[str],
+    *,
+    stream: bool = False,
+    emit: Optional[Callable[[str], None]] = None,
+    heartbeat: Optional[Callable[[float], None]] = None,
+    idle_interval: float = _UPGRADE_IDLE_INTERVAL,
+    timeout: float = 300.0,
+) -> dict:
+    """执行升级命令并分别返回标准输出与错误输出。
+
+    stream=False：缓冲模式（json 路径），行为与历史一致。
+    stream=True：二进制管道合并 stdout/stderr（uv 的进度全在 stderr），reader 线程
+    read1 + 增量 UTF-8 解码后逐块入队，主线程边收边转发（emit），空闲超阈值打心跳，
+    超时 kill。返回 stdout=合并全文、stderr=""。
+    """
+    if not stream:
+        result = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,  # 避免子进程等待交互输入而挂住
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return {
+            "stdout": (result.stdout or "").strip(),
+            "stderr": (result.stderr or "").strip(),
+        }
+
+    sink: Callable[[str], None] = emit if emit is not None else (lambda _line: None)
+    proc = subprocess.Popen(
         command,
-        check=True,
-        capture_output=True,
-        stdin=subprocess.DEVNULL,  # 避免子进程等待交互输入而挂住
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=300,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
     )
-    return {
-        "stdout": (result.stdout or "").strip(),
-        "stderr": (result.stderr or "").strip(),
-    }
+    chunks: "queue.Queue[Optional[str]]" = queue.Queue()
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def _reader() -> None:
+        """读子进程字节流并增量解码入队；任何异常都经 finally 放哨兵，主线程靠 wait deadline 兜底"""
+        try:
+            assert proc.stdout is not None
+            while True:
+                raw = proc.stdout.read1(_UPGRADE_READ_CHUNK)
+                if not raw:
+                    break
+                text = decoder.decode(raw)
+                if text:
+                    chunks.put(text)
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                chunks.put(tail)
+        except Exception as e:  # noqa: BLE001 — reader 不能把异常泄到线程 excepthook 污染 stderr
+            logger.warning("jfox update 升级输出的 reader 线程提前结束: %s", e)
+        finally:
+            chunks.put(_UPGRADE_SENTINEL)
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    output = _pump_upgrade_output(
+        chunks,
+        proc,
+        command=command,
+        emit=sink,
+        heartbeat=heartbeat,
+        idle_interval=idle_interval,
+        poll_interval=_UPGRADE_POLL_INTERVAL,
+        timeout=timeout,
+        start=time.monotonic(),
+    )
+    reader.join(timeout=1.0)
+    return {"stdout": output, "stderr": ""}
 
 
 def _get_installed_version() -> str:

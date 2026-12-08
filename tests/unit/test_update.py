@@ -5,6 +5,7 @@
 依赖要求: 无外部依赖
 """
 
+import io
 import json
 import queue
 import re
@@ -72,6 +73,44 @@ def _clock(*values):
     it = iter(values)
     last = values[-1]
     return lambda: next(it, last)
+
+
+class _ChunkedRawIO(io.RawIOBase):
+    """每次 readinto 最多给 chunk_size 字节，用来模拟 read1 跨 chunk 的多字节字符边界"""
+
+    def __init__(self, data: bytes, chunk_size: int):
+        self._data = data
+        self._pos = 0
+        self._chunk = chunk_size
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        if self._pos >= len(self._data):
+            return 0
+        n = min(self._chunk, len(b), len(self._data) - self._pos)
+        b[:n] = self._data[self._pos : self._pos + n]
+        self._pos += n
+        return n
+
+
+class _FakePopen:
+    """subprocess.Popen 的替身：stdout 是真实 BufferedReader，read1 / EOF 行为与真管道一致"""
+
+    def __init__(self, data: bytes, returncode: int = 0, raw=None):
+        self.stdout = (
+            io.BufferedReader(raw) if raw is not None else io.BufferedReader(io.BytesIO(data))
+        )
+        self.stdin = None
+        self.killed = 0
+        self._returncode = returncode
+
+    def kill(self):
+        self.killed += 1
+
+    def wait(self, timeout=None):
+        return self._returncode
 
 
 runner = CliRunner()
@@ -1030,3 +1069,82 @@ class TestStreamingUpgrade:
         )
         assert emitted == ["partial"]
         assert out == "partial"
+
+    # --- A5: 流式路径按序即时 emit ---
+
+    def test_stream_emits_lines_in_order_before_return(self):
+        order = []
+        fake = _FakePopen(b"Resolved 1\nInstalled 1\n")
+        with patch("jfox.cli.subprocess.Popen", return_value=fake) as mock_popen:
+            result = _run_upgrade(
+                ["uv", "tool", "upgrade", "jfox-cli"],
+                stream=True,
+                emit=lambda line: order.append(("emit", line)),
+            )
+        order.append(("return", None))
+        kwargs = mock_popen.call_args.kwargs
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        assert kwargs["stdout"] == subprocess.PIPE
+        assert kwargs["stderr"] == subprocess.STDOUT
+        assert "text" not in kwargs  # 二进制管道，解码由 reader 线程的增量解码器负责
+        assert order == [("emit", "Resolved 1"), ("emit", "Installed 1"), ("return", None)]
+        assert result == {"stdout": "Resolved 1\nInstalled 1\n", "stderr": ""}
+        assert fake.killed == 0
+
+    def test_stream_without_emit_silently_accumulates(self):
+        """emit=None 时静默累积，不丢内容"""
+        fake = _FakePopen(b"quiet\n")
+        with patch("jfox.cli.subprocess.Popen", return_value=fake):
+            result = _run_upgrade(["uv"], stream=True)
+        assert result == {"stdout": "quiet\n", "stderr": ""}
+
+    # --- A6: 非零退出码 ---
+
+    def test_stream_nonzero_exit_raises_with_output(self):
+        fake = _FakePopen(b"Resolved 1\nerror: boom\n", returncode=2)
+        emitted = []
+        with patch("jfox.cli.subprocess.Popen", return_value=fake):
+            with pytest.raises(subprocess.CalledProcessError) as excinfo:
+                _run_upgrade(["uv"], stream=True, emit=emitted.append)
+        assert excinfo.value.returncode == 2
+        assert excinfo.value.output == "Resolved 1\nerror: boom\n"
+        assert excinfo.value.stderr == "Resolved 1\nerror: boom\n"
+        assert excinfo.value.cmd == ["uv"]
+        assert emitted == ["Resolved 1", "error: boom"]
+        assert fake.killed == 0  # 正常退出路径不 kill
+
+    # --- A15: 跨 chunk 边界的多字节字符不被切碎 ---
+
+    def test_stream_multibyte_across_chunks_stays_intact(self):
+        """每个 UTF-8 字符 3 字节、read1 每次只给 2 字节：增量解码器保证不切碎"""
+        raw = _ChunkedRawIO("中文输出\n".encode("utf-8"), chunk_size=2)
+        fake = _FakePopen(b"", raw=raw)
+        emitted = []
+        with patch("jfox.cli.subprocess.Popen", return_value=fake):
+            result = _run_upgrade(["uv"], stream=True, emit=emitted.append)
+        assert emitted == ["中文输出"]
+        assert result["stdout"] == "中文输出\n"
+        assert "\ufffd" not in result["stdout"]
+
+    # --- Review Focus 4: 非 UTF-8 字节不抛异常 ---
+
+    def test_stream_replaces_invalid_bytes(self):
+        fake = _FakePopen(b"\xff\xfebad bytes\nok\n")
+        emitted = []
+        with patch("jfox.cli.subprocess.Popen", return_value=fake):
+            result = _run_upgrade(["uv"], stream=True, emit=emitted.append)
+        assert emitted[0] == "\ufffd\ufffdbad bytes"
+        assert emitted[1] == "ok"
+        assert result["stdout"] == "\ufffd\ufffdbad bytes\nok\n"
+
+    # --- 回归：非流式路径不受影响 ---
+
+    def test_non_stream_path_unchanged(self):
+        """stream=False 仍走 subprocess.run(capture_output=True)，stdout / stderr 分离"""
+        mock_result = type("obj", (object,), {"stdout": "out\n", "stderr": "err\n"})()
+        with patch("jfox.cli.subprocess.run", return_value=mock_result) as mock_run:
+            with patch("jfox.cli.subprocess.Popen") as mock_popen:
+                result = _run_upgrade(["uv"])
+        assert result == {"stdout": "out", "stderr": "err"}
+        assert mock_run.call_args.kwargs["capture_output"] is True
+        mock_popen.assert_not_called()
