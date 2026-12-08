@@ -888,7 +888,7 @@ class TestStreamingUpgrade:
         assert proc.killed == 0
 
     def test_pump_heartbeat_reset_after_output(self):
-        """有新输出时重新计时：0s 一行输出后，10s 处才第一次心跳"""
+        """有新输出时重新计时：5s 一行输出后，15s 处才第一次心跳"""
         source = _ScriptedSource(["hello\n", _EMPTY, _EMPTY, _UPGRADE_SENTINEL])
         beats = []
         _pump_upgrade_output(
