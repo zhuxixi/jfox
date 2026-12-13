@@ -4763,22 +4763,31 @@ def _run_upgrade(
         except Exception as e:  # noqa: BLE001 — reader 不能把异常泄到线程 excepthook 污染 stderr
             logger.warning("jfox update 升级输出的 reader 线程提前结束: %s", e)
         finally:
+            # 关闭管道读端：不关会泄漏 fd 到 GC 并触发 ResourceWarning；close 失败也不能跳过哨兵
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
             chunks.put(_UPGRADE_SENTINEL)
 
-    reader = threading.Thread(target=_reader, daemon=True)
+    reader = threading.Thread(target=_reader, name="jfox-update-reader", daemon=True)
     reader.start()
-    output = _pump_upgrade_output(
-        chunks,
-        proc,
-        command=command,
-        emit=sink,
-        heartbeat=heartbeat,
-        idle_interval=idle_interval,
-        poll_interval=_UPGRADE_POLL_INTERVAL,
-        timeout=timeout,
-        start=time.monotonic(),
-    )
-    reader.join(timeout=1.0)
+    try:
+        output = _pump_upgrade_output(
+            chunks,
+            proc,
+            command=command,
+            emit=sink,
+            heartbeat=heartbeat,
+            idle_interval=idle_interval,
+            poll_interval=_UPGRADE_POLL_INTERVAL,
+            timeout=timeout,
+            start=time.monotonic(),
+        )
+    finally:
+        # 成功 / CalledProcessError / TimeoutExpired / KeyboardInterrupt 都 join，不留游离线程
+        reader.join(timeout=1.0)
     return {"stdout": output, "stderr": ""}
 
 

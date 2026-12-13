@@ -10,6 +10,7 @@ import json
 import queue
 import re
 import subprocess
+import threading
 from unittest.mock import PropertyMock, patch
 
 import pytest
@@ -75,6 +76,11 @@ def _clock(*values):
     it = iter(values)
     last = values[-1]
     return lambda: next(it, last)
+
+
+def _reader_threads_alive():
+    """是否还有存活的升级输出 reader 线程（按线程名识别）"""
+    return any(t.name == "jfox-update-reader" and t.is_alive() for t in threading.enumerate())
 
 
 class _ChunkedRawIO(io.RawIOBase):
@@ -1161,6 +1167,36 @@ class TestStreamingUpgrade:
         assert result == {"stdout": "out", "stderr": "err"}
         assert mock_run.call_args.kwargs["capture_output"] is True
         mock_popen.assert_not_called()
+
+    # --- CR #638 round 1: 关闭管道 + 异常路径也 join reader ---
+
+    def test_stream_closes_stdout_on_success(self):
+        fake = _FakePopen(b"hi\n")
+        with patch("jfox.cli.subprocess.Popen", return_value=fake):
+            _run_upgrade(["uv"], stream=True, emit=lambda _l: None)
+        assert fake.stdout.closed is True
+        assert not _reader_threads_alive()
+
+    def test_stream_closes_stdout_and_joins_reader_on_error(self):
+        fake = _FakePopen(b"Resolved 1\nerror: boom\n", returncode=2)
+        with patch("jfox.cli.subprocess.Popen", return_value=fake):
+            with pytest.raises(subprocess.CalledProcessError):
+                _run_upgrade(["uv"], stream=True, emit=lambda _l: None)
+        assert fake.stdout.closed is True
+        assert not _reader_threads_alive()
+
+    def test_stream_closes_stdout_and_joins_reader_on_timeout(self):
+        """超时路径：pump 抛 TimeoutExpired 后 reader 被 join、管道被关闭"""
+        fake = _FakePopen(b"partial\n")
+        with patch("jfox.cli.subprocess.Popen", return_value=fake):
+            with patch(
+                "jfox.cli._pump_upgrade_output",
+                side_effect=subprocess.TimeoutExpired(["uv"], 0),
+            ):
+                with pytest.raises(subprocess.TimeoutExpired):
+                    _run_upgrade(["uv"], stream=True, emit=lambda _l: None, timeout=0)
+        assert fake.stdout.closed is True
+        assert not _reader_threads_alive()
 
 
 class TestStreamingUpgradeIntegration:
