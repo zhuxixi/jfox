@@ -194,11 +194,11 @@ JFox ships as a Claude Code plugin. Two-tier structure:
 
 **Plugin versioning**: bump version in **three** places together — `packages/cc-plugin/.claude-plugin/plugin.json` (`version`) and both version fields in `.claude-plugin/marketplace.json` (`metadata.version` + `plugins[0].version`). 漏改任一处都会导致 marketplace 与 plugin 版本不一致。Current: 0.8.0.
 **Skill rename history**: `kb` → `manage` (v0.2.0) — "manage" is the canonical KB lifecycle + CRUD skill.
-**Non-Claude-Code platforms**: `skills-recommend/`（`pi/` + `kimi-cli/`）是 pi / Kimi CLI 适配版 SKILL.md 集（如 `pi/jfox-moc`，#419）——CLI 语义或命令面变更时须与 cc-plugin skills 同步更新。
+**Non-Claude-Code platforms**: `skills-recommend/`（`pi/` + `kimi-cli/`）是 pi / Kimi CLI 适配版 SKILL.md 集（如 `pi/jfox-moc`，#419）——CLI 语义或命令面变更时须与 cc-plugin skills 同步更新；`pi/` 副本 #639 起 Pi 与 Antigravity 双宿主共用，须保持宿主无关：溯源与审阅交互按宿主映射（`--agent` 第四值 `antigravity`，session-path 用 Antigravity `transcript.jsonl` 绝对路径；交互 Antigravity 原生 `ask_question` 多选 / Pi `question` 单选 / 无工具纯文本兜底），取不到的参数省略不传空串
 **pi prompt 采集扩展**（#462）：`packages/pi-plugin/extensions/jfox-prompt-capture.ts`（TypeScript 单文件、零 npm 依赖、node ≥ 22.6 直跑）监听 pi input 事件→合成 CC 兼容事件→原子写 spool 再尽力 POST daemon `/api/prompt`，与 cc-plugin hook 同链路、复用 `jfox prompts drain` 兜底；`user_prompts.source` 由 `prompts/service.py` 透传顶层 source（pi → `pi-coding-agent`，CC 默认 `claude-code`）；本地测试 `node --experimental-strip-types packages/pi-plugin/test/run-tests.ts`
 **Skill 多副本同步**: skill 文案/行为改动须同步所有镜像副本——`packages/cc-plugin/skills/`、`packages/kimi-plugin/skills/`、`skills-recommend/kimi-cli/`、`skills-recommend/pi/`，只改一处会各端行为分叉（#440 踩过同步模式）；例外：pi 的 session-to-permanent「codemode 加速」节（#585/#596）是 pi-only 能力，不得同步进 cc/kimi 副本——`tests/unit/test_pi_codemode_skill_docs.py` 静态契约锁定（含反向断言其他副本不得出现 "codemode"）
 **session-to-permanent S2 闸门已切 similarity check**（#586）：去重判定用 `jfox similarity check --title --content-file --json` 的 verdict（new/gray/covered/unavailable），不再用 `search --mode semantic` 原始 cosine 阈值；skill 文案被 `tests/unit/test_session_dedup_skill_docs.py` 静态锁定（必须含四 verdict token 与 similarity check 引用、不得残留 `--mode semantic`/`0.5–0.65`），改 S2 段落须过该测试
-**session-summary skill 文案静态锁定**（#578）: 四平台 session-summary skill 与参数清单（manage/jfox-common）须含 `--agent`/`--session-path`/`--agent-model` 说明，由 `tests/unit/test_session_summary_skill_docs.py` 断言，改这些 skill 文案须过该测试
+**session-summary skill 文案静态锁定**（#578/#639）: 四平台 session-summary skill 与参数清单（manage/jfox-common）须含 `--agent`/`--session-path`/`--agent-model` 说明，由 `tests/unit/test_session_summary_skill_docs.py` 断言；#639 加锁宿主解耦——bash 示例禁硬编码 `--agent pi-coding-agent`/`$PI_SESSION_FILE`、禁 `/skill:` 斜杠引用，session-to-permanent 须含 `ask_question`/`is_multi_select` 宿主自适应交互；改这些 skill 文案须过该测试
 
 ## Branch Rules
 
