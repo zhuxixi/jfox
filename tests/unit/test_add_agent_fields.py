@@ -1,8 +1,13 @@
 """jfox add --agent / --session-path / --agent-model 行为。"""
 
+import json
+import re
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
+
+from jfox.cli import app
 
 pytestmark = [pytest.mark.unit, pytest.mark.fast]
 
@@ -76,3 +81,33 @@ def test_show_json_exposes_fields(cli, tmp_path):
     note_id = res.json()["id"]
     shown = cli.run("show", note_id)
     assert shown.json()["agent"] == "pi-coding-agent"
+
+
+def test_antigravity_fields_and_list_json_dedup(cli, tmp_path):
+    transcript = tmp_path / "brain" / "conv-639" / ".system_generated" / "logs" / "transcript.jsonl"
+    res = _add(
+        cli,
+        "--agent",
+        "antigravity",
+        "--session-path",
+        str(transcript),
+        "--agent-model",
+        "google/gemini",
+    )
+    assert res.returncode == 0, res.stderr
+
+    listed = cli.run("list", "--type", "session", "--format", "json")
+    assert listed.returncode == 0, listed.stderr
+    payload = json.loads(listed.stdout)
+    matches = [n for n in payload["notes"] if n.get("session_file") == str(transcript)]
+    assert len(matches) == 1
+    assert matches[0]["agent"] == "antigravity"
+    assert matches[0]["agent_model"] == "google/gemini"
+
+
+def test_add_help_mentions_antigravity():
+    runner = CliRunner()
+    res = runner.invoke(app, ["add", "--help"], env={"COLUMNS": "200", "NO_COLOR": "1"})
+    assert res.exit_code == 0, res.output
+    normalized = re.sub(r"\s+", " ", res.output)
+    assert "antigravity" in normalized
