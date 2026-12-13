@@ -144,18 +144,18 @@ jfox add --template meeting --title "周会记录"
 - `permanent` — 已提炼的知识
 - `session` — AI Agent 会话记录（用法及 `--topic` 必填参数详见 `/skill:jfox-session-summary`）
 
-**session agent 溯源（#578）**：
+**session agent 溯源（#578 / #639）**：
 
 ```bash
 jfox add "<content>" --type session --topic <topic> \
-  --agent pi-coding-agent \
-  --session-path "$PI_SESSION_FILE" \
+  --agent <agent> \
+  --session-path "<session-path>" \
   --agent-model "provider/model"
 ```
 
-- `--agent` — 产生会话的 coding agent（`claude-code` / `kimi-code` / `pi-coding-agent`）
-- `--session-path` — agent 原始 session 文件绝对路径（`~` 会展开；不校验文件是否存在）
-- `--agent-model` — 会话使用的模型，`provider/modelId` 形式
+- `--agent` — 产生会话的 coding agent（`claude-code` / `kimi-code` / `pi-coding-agent` / `antigravity`）
+- `--session-path` — agent 原始 session 文件绝对路径（`~` 会展开；不校验文件是否存在；Pi 为 `$PI_SESSION_FILE`，Antigravity 为当前会话的 `transcript.jsonl` 绝对路径）
+- `--agent-model` — 会话使用的模型，`provider/modelId` 形式（取不到时省略）
 
 ### 4.3 编辑笔记
 

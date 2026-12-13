@@ -34,10 +34,10 @@ permanent 和 session 的本质要分清：**session 记「行为历史」**（�
 
 ## 前置条件
 
-- 知识库已初始化（`jfox init`）。未初始化时，提示用户先调用 `/skill:jfox-common` 创建。
-- pi 平台默认写入**默认知识库**，下文命令一律不带 `--kb`（与原 #365 的去重需求一致）。如需写到别的知识库，按 `/skill:jfox-common` §4.1 的 `--kb` 约定显式指定。
+- 知识库已初始化（`jfox init`）。未初始化时，提示用户先调用 `jfox-common` 技能创建。
+- 默认写入**默认知识库**，下文命令一律不带 `--kb`（与原 #365 的去重需求一致）。如需写到别的知识库，按 `jfox-common` §4.1 的 `--kb` 约定显式指定。
 
-> 本技能复用 `/skill:jfox-common` §4.1 的共享约定（`--kb` / `--json` / `--content-file`），下文示例统一使用 `--json` 简写。
+> 本技能复用 `jfox-common` §4.1 的共享约定（`--kb` / `--json` / `--content-file`），下文示例统一使用 `--json` 简写。
 
 ## 五步流程
 
@@ -101,7 +101,7 @@ jfox suggest-links "<知识点一句话摘要>" --json   # 阈值默认 ≥ 0.6
 
 > **别只信 `suggest-links`**：它既会按关键词误命中，也会漏掉语义相近的笔记（语义分支 #583 已修，关键词误命中仍需人工复核；参见 `jfox-promote` §6 的已知坑）。关键词搜（`jfox search`）和语义搜（`suggest-links`）要一起看，拿不准时手动按概念补查一次。
 >
-> pi 平台可用 §codemode 加速 的模板一把全部候选的查询合并为一次调用。
+> 支持 `codemode` 工具的宿主（如 Pi）可用 §codemode 加速 的模板一把全部候选的查询合并为一次调用；无此工具时直接跳过，按上述 bash 命令执行。
 
 ### Step 3: 提炼 permanent 草稿
 
@@ -178,11 +178,11 @@ jfox suggest-links "<知识点一句话摘要>" --json   # 阈值默认 ≥ 0.6
 
 审计与熔断：自动落库笔记必须带 `--tag auto-distilled`，会话末输出审计清单（每条一行：标题 | ID | 档位依据摘要）。用户 veto 或要求修改任一自动放行条 → **本会话剩余候选全部降回人工确认**。veto 路径：`jfox edit` / `jfox delete`。随时回查：`jfox list --tag auto-distilled`。
 
-> pi 平台可用 §codemode 加速 把 S2 的去重检查合并为一次调用（S1 的 `test -e`、S5 的 `daemon status` 仍按本节要求自行执行）。
+> 支持 `codemode` 工具的宿主（如 Pi）可用 §codemode 加速 把 S2 的去重检查合并为一次调用（S1 的 `test -e`、S5 的 `daemon status` 仍按本节要求自行执行）；无此工具时直接跳过。
 
 ### Step 4: 用户审阅（硬约束）
 
-**默认严禁未经审阅直接 `jfox add`。** 仅当当前会话已获用户明确授权、且该条经 Step 3.5 判定为高确信度时，可免确认自动落库（须带 `auto-distilled` tag 并入审计清单）；其余草稿一律把草稿完整展示给用户、等明确确认。这是本技能和 `jfox-session-summary`（直接写入）最大的区别——session 笔记是存档可以存完再改，permanent 是知识沉淀，落库前必须过眼。确认环节一律用 pi 的 `question` 工具出选择题（见下方「审阅交互」），用户方向键选择、回车即确认，不用打字回复。
+**默认严禁未经审阅直接 `jfox add`。** 仅当当前会话已获用户明确授权、且该条经 Step 3.5 判定为高确信度时，可免确认自动落库（须带 `auto-distilled` tag 并入审计清单）；其余草稿一律把草稿完整展示给用户、等明确确认。这是本技能和 `jfox-session-summary`（直接写入）最大的区别——session 笔记是存档可以存完再改，permanent 是知识沉淀，落库前必须过眼。确认环节按当前宿主能力自适应调用原生选择题工具（见下方「审阅交互」），无选择题工具时退化为纯文本确认。
 
 **分批审阅规则**：候选分批过，**每批最多 5 条**。会话短、候选只有 1–2 条就一批过完；候选超过 5 条时，第一批只取 5 条走完 Step 2–5，落库后再回到 Step 1–2 处理剩余候选、启动第二批……直到某一批不足 5 条（即没有额外可记的知识了）才算挖完结束。这样避免一次甩出十几条草稿把用户淹没，也让用户能逐批消化。
 
@@ -205,14 +205,39 @@ jfox suggest-links "<知识点一句话摘要>" --json   # 阈值默认 ≥ 0.6
 <要追加的段落>
 ---
 
-（展示完毕后调用 `question` 工具确认，见下方「审阅交互」）
+（展示完毕后调用宿主交互工具确认，见下方「审阅交互」）
 ```
 
-**审阅交互：用 `question` 工具出选择题**
+**审阅交互：宿主自适应选择题（#639）**
 
-展示完草稿后，调用 pi 的 `question` 工具（选项的 `label` 是展示文本，`description` 是提示语），四个选项覆盖主要处置路径，特殊情况走「其他」自由说明：
+展示完草稿后，按当前外层 coding agent 宿主提供的交互工具发起确认，不要在不支持某工具的宿主上误调用：
 
+| 宿主能力 | 交互方式 | 参数要点 |
+| --- | --- | --- |
+| **Antigravity**（原生 `ask_question`） | 调用 `ask_question(questions=[...])` | 每项含 `question`、`options`（纯字符串数组）、可选 `is_multi_select`；UI 会自动加编号和「其他」自由输入项，因此 **`options` 中不要重复写「其他」**；推荐项放首位并可加 `(Recommended)` 前缀 |
+| **Pi**（扩展 `question`） | 调用 `question(question=..., options=[{"label": ..., "description": ...}])` | 仅单选；需要自由说明路径时在 `options` 中保留 `{"label": "其他", ...}` |
+| **无选择题工具的宿主** | 纯文本列出编号选项，等待用户文字回复确认 | 收到明确回复前不得写入 |
+
+以本批 2 条草稿为例，两种典型宿主的调用形式如下：
+
+```python
+# Antigravity（原生 ask_question；UI 自动附带编号与「其他」自由说明）
+ask_question(
+    questions=[
+        {
+            "question": "请确认如何处置本批 2 条草稿？",
+            "options": [
+                "(Recommended) 全部写入 — 本批 2 条全部落库（新笔记 jfox add / 补充 jfox edit）",
+                "跳过某条 — 先指定要跳过的草稿，其余写入",
+                "改某条 — 先修改某条草稿内容，改完重新展示后重新确认",
+            ],
+        }
+    ]
+)
 ```
+
+```python
+# Pi（本地扩展 question）
 question(
     question="请确认如何处置本批 2 条草稿？",
     options=[
@@ -227,9 +252,9 @@ question(
 按用户选择走分支：
 
 - **全部写入** → 直接进 Step 5 落库。
-- **跳过某条** → 再调一次 `question`，把本批每条草稿列成选项（label 用「编号+标题」），选中即跳过该条；要跳过多条就重复此步，直到用户选「不再跳过」。其余照常写入。
-- **改某条** → 同上列出草稿让用户选要改的编号，按反馈改完、重新展示该条草稿，再回到本选择题。
-- **其他** → 选项覆盖不了的场景（混合处置、想调整标题/标签、临时改主意等），直接请用户说明意图（打字/语音均可），按其指示处置，处置完再回到本选择题收尾。
+- **跳过某条** → 列出本批每条草稿（「编号 + 标题」）让用户选要跳过的条目：支持多选的宿主（如 Antigravity 的 `ask_question`，设 `is_multi_select: true`）一次勾选全部要跳过的条目；仅支持单选的宿主（如 Pi 的 `question`）则重复追问直到用户选「不再跳过」。其余照常写入。
+- **改某条** → 列出草稿让用户选要改的编号，按反馈改完、重新展示该条草稿，再回到本选择题。
+- **其他**（含 Antigravity UI 自带的「其他」输入） → 选项覆盖不了的场景（混合处置、想调整标题/标签、临时改主意等），按用户自由说明处置，处置完再回到本选择题收尾。
 - 用户对某条明确说「不要了」→ 等同跳过，不写入；若本批全部被跳过/否决 → 不写入任何内容，按「错误处理」结束。
 
 **MOC 归属确认（仅「新笔记」候选）**
@@ -237,14 +262,31 @@ question(
 草稿处置确认后，对本批每条新笔记逐条确认 MOC 归属。「补充已有笔记」的候选不做归属——存量笔记的 MOC 归属归 `moc update` 批量兜底或手动 `jfox moc add-member` 管理。
 
 - Step 2 采集的信号里没有活跃 structure → 不问，直接进 Step 5，不打扰用户。
-- 有信号 → 用 `question` 追问「挂到哪个 MOC？」：选项 = 每个信号 MOC（`label` 用标题，`description` 带 ID 和 score）+「不挂」。手动指定路径保留：用户通过「其他」输入 MOC ID 后，先用 `jfox show <MOC_ID> --json` 核对是未归档的 structure，无效就重新询问或选「不挂」。
-- 一条笔记可挂 0 个、1 个或多个 MOC（MOC 成员天然多对多）。`question` 没有多选参数，用顺序追问：先选一个 MOC 或「不挂」；选了 MOC 就再问「继续挂到其他 MOC 吗？」，直到用户选完。
+- 一条笔记可挂 0 个、1 个或多个 MOC（MOC 成员天然多对多），按宿主交互工具是否支持多选采取不同问法：
+  - **支持多选的宿主（如 Antigravity 的 `ask_question`，设 `is_multi_select: true`）**：对每条新笔记一次列出所有信号 MOC（含标题、ID 和 score）以及「不挂」，用户一次勾选全部目标 MOC，无需循环追问；选择「不挂」或未勾选任何 MOC 时不挂载。
+  - **仅支持单选的宿主（如 Pi 的 `question`）**：追问「挂到哪个 MOC？」（`label` 用标题，`description` 带 ID 和 score，附「不挂」）；选了 MOC 就再追问「继续挂到其他 MOC 吗？」，直到用户选完。
+  - **无选择题工具的宿主**：用纯文本列出候选 MOC（标题 + ID + score）并请用户回复编号或「不挂」。
+- 手动指定路径保留：用户通过「其他」输入 MOC ID 后，先用 `jfox show <MOC_ID> --json` 核对是未归档的 structure，无效就重新询问或选「不挂」。
 - 每条新笔记独立确认，允许不同笔记挂不同 MOC；不要把一次选择套用到整批。
 - 用户改过新笔记草稿的，必须对最终草稿重新跑 suggest-links 采集 MOC 信号，不能复用修改前的结果。
 
-一批落库后，若仍有剩余候选，继续下一批同样用选择题确认：
+一批落库后，若仍有剩余候选，继续下一批同样按当前宿主交互工具确认（Antigravity 用 `ask_question`，Pi 用 `question`，无工具则纯文本询问）：
 
-```
+```python
+# Antigravity
+ask_question(
+    questions=[
+        {
+            "question": "本批 5 条已写入，还剩 3 条候选，继续下一批吗？",
+            "options": [
+                "(Recommended) 继续下一批 — 回到 Step 1–2 处理剩余候选",
+                "就此结束 — 剩余候选本次不处理",
+            ],
+        }
+    ]
+)
+
+# Pi
 question(
     question="本批 5 条已写入，还剩 3 条候选，继续下一批吗？",
     options=[
@@ -300,7 +342,7 @@ jfox add --content-file /tmp/note-draft.md --title "<标题>" --type permanent \
 - 自动档跳过 MOC 归属问询；落库后在审计清单里提示用户可用 `jfox moc update` 批量兜底归属。
 - 判断不了档位时按中/低档处理（fail-closed）。
 
-> pi 平台可用 §codemode 加速 的模板二把「重查 → 写入」压进同一脚本。
+> 支持 `codemode` 工具的宿主（如 Pi）可用 §codemode 加速 的模板二把「重查 → 写入」压进同一脚本；无此工具时直接跳过。
 
 **MOC 归属挂载（Step 4 确认过归属的新笔记）**
 
@@ -315,11 +357,11 @@ jfox moc add-member <MOC_ID> <NEW_NOTE_ID> --json
 - 挂载返回 `partial: true` 表示已挂上但仍有未收敛状态（如 MOC 正文里保留了同名旧标题行），照实转告用户。
 - 无 MOC 信号的批次正常落库结束，收尾时可提示用户后续用 `jfox moc add-member` 手动补挂。
 
-> 写入后的验证（`jfox show` / `jfox refs`）详见 `/skill:jfox-common` §4.5。落库后可以顺手 `jfox graph --stats --json` 看 avg_degree、isolated_nodes 是否健康（目标见 `jfox-organize` Step 3）。
+> 写入后的验证（`jfox show` / `jfox refs`）详见 `jfox-common` §4.5。落库后可以顺手 `jfox graph --stats --json` 看 avg_degree、isolated_nodes 是否健康（目标见 `jfox-organize` Step 3）。
 
-## codemode 加速（pi 专属）
+## codemode 加速（宿主可选加速能力，Pi 支持）
 
-本节只提供**执行机制**，规则仍以五步流程为准；`codemode` 工具不可用（默认状态）时整段跳过，按上文 bash 流程执行，语义不变。
+本节只提供**宿主可选的执行加速机制**，规则仍以五步流程为准；当前宿主不提供 `codemode` 工具（默认状态，如 Antigravity）或工具不可用时整段跳过，按上文 bash 流程执行，语义完全不变。
 
 模板按 pi `docs/codemode.md` 的语义编写：`tools.bash` 返回 `{output, exit_code}`（非零退出也 resolve）、`tools.write` 逐文件写盘、多调用用 `Promise.allSettled` 收集、`timeout_ms` 是整脚本硬期限。两段默认 Linux/macOS：Windows 上 `tools.write` 与 Git Bash 对 `/tmp` 的解析不同，需把临时路径改到 `$HOME` 下。
 
@@ -486,7 +528,7 @@ return {
 
 ## 命令参考
 
-本技能专属命令（通用命令见 `/skill:jfox-common` §4）：
+本技能专属命令（通用命令见 `jfox-common` §4）：
 
 ```bash
 jfox search "<query>" --type permanent --json   # 关键词搜已有 permanent（去重）
@@ -499,7 +541,7 @@ jfox graph --stats --json                        # 落库后看图谱健康度
 ## 错误处理
 
 - **会话里没有可沉淀的现状**（没有事实/决策/现状可记，或只剩众所周知的常识）→ 告知用户「本次会话无可沉淀的现状」，不强行造笔记。
-- **`jfox search` / `suggest-links` 因 daemon 未启动而失败** → 提示用户启动 daemon（见 `/skill:jfox-common` §6），或先用 `jfox search` 关键词模式（不依赖 embedding）。
+- **`jfox search` / `suggest-links` 因 daemon 未启动而失败** → 提示用户启动 daemon（见 `jfox-common` §6），或先用 `jfox search` 关键词模式（不依赖 embedding）。
 - **草稿被用户全部否决** → 不写入任何内容，记录用户反馈后结束。
 - **`suggest-links` 返回低匹配度**（score < 0.6）→ 不强制补链（semantic/cosine 项按 ≥0.6；keyword 项按 threshold×0.5 准入，勿把 keyword 分当语义分过滤），但 `jfox search` 命中或手动判断相关的仍可嵌入。
 
@@ -509,4 +551,4 @@ jfox graph --stats --json                        # 落库后看图谱健康度
 - **审阅默认是硬约束**：仅 Step 3.5 高确信度（S1–S5 全过）且用户会话内明确授权的笔记可免确认自动落库（必须带 `auto-distilled` 并输出审计清单）；其余一律完整展示并等用户确认，严禁直接 `jfox add`。
 - **一事实一笔记**：一条 permanent 只讲一个知识点，多个知识点分多条写。
 - **wiki link 精确标题**：`[[xxx]]` 必须精确匹配目标笔记标题，短链会悬空。
-- **默认知识库**：pi 平台默认不带 `--kb`，写入默认知识库；显式指定时用 `/skill:jfox-common` §4.1 的约定。
+- **默认知识库**：默认不带 `--kb`，写入默认知识库；显式指定时用 `jfox-common` §4.1 的约定。
