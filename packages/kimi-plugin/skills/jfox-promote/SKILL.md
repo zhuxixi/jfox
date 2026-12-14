@@ -15,14 +15,17 @@ description: Use when user wants to review/promote candidate notes into permanen
 
 ## 前置条件
 
-确认当前知识库存在且 jfox CLI 可用：
+确认当前知识库存在、jfox CLI 可用，且系统已安装外部工具 `jq`（下方决策树命令用它解析 JSON 输出）：
 
 ```bash
 jfox --version
 jfox kb current --format json
+command -v jq >/dev/null || echo "缺少 jq，请先安装 —— Arch: sudo pacman -S jq / Debian·Ubuntu: sudo apt install jq / macOS: brew install jq"
 ```
 
 若尚未初始化，先调用 `/skill:jfox-manage` 创建知识库。
+
+> 注意：其他 skill 中的 `gh ... --jq` 是 GitHub CLI 内置表达式求值，不依赖系统 `jq`；本 skill 的管道写法 `| jq` 调用的是系统外部命令 `jq`。
 
 ## 查看判断进度与历史碎片
 
