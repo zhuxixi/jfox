@@ -223,7 +223,8 @@ def test_show_json_shorthand_and_not_found(cand_app):
     assert "error" in err_data
 
 
-def test_promote_json_shorthand_and_not_found(cand_app):
+def test_promote_json_shorthand_and_not_found(cand_app, mock_embedding_backend, monkeypatch):
+    monkeypatch.setattr("jfox.embedding_backend.get_backend", lambda: mock_embedding_backend)
     with temp_kb_registered() as kb_name:
         from jfox.config import use_kb
 
@@ -246,7 +247,8 @@ def test_promote_json_shorthand_and_not_found(cand_app):
     assert err_data["promoted"] == "99999999999999-9"
 
 
-def test_reject_json_shorthand_and_not_found(cand_app):
+def test_reject_json_shorthand_and_not_found(cand_app, mock_embedding_backend, monkeypatch):
+    monkeypatch.setattr("jfox.embedding_backend.get_backend", lambda: mock_embedding_backend)
     with temp_kb_registered() as kb_name:
         from jfox.config import use_kb
 
