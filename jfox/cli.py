@@ -1369,8 +1369,8 @@ def _status_impl(output_format: str, json_output: bool):
 
     stats = note.get_stats()
 
-    # #363 daemon 是 embedding 的真实服务方：在跑就用它的自报值，不再读本地兜底
-    from .daemon.process import get_daemon_status, is_daemon_running
+    # #363/#600 daemon 是 embedding 的真实服务方：一次探测同时服务 backend 与 embedding.daemon_running
+    from .daemon.process import get_daemon_status
     from .embedding_backend import get_backend
 
     backend = get_backend()
@@ -1380,6 +1380,7 @@ def _status_impl(output_format: str, json_output: bool):
         "loaded": backend.model is not None,
         "dimension": backend.dimension,
     }
+    daemon_info = get_daemon_status()
 
     result = {
         "knowledge_base": {
@@ -1387,7 +1388,7 @@ def _status_impl(output_format: str, json_output: bool):
             "exists": config.base_dir.exists(),
         },
         "stats": stats,
-        "backend": _status_backend_payload(local, get_daemon_status()),
+        "backend": _status_backend_payload(local, daemon_info),
     }
 
     # #519 语义组件可用性（不触发模型加载）
@@ -1398,7 +1399,7 @@ def _status_impl(output_format: str, json_output: bool):
 
     result["embedding"] = {
         "local_package": is_local_embed_available(),
-        "daemon_running": is_daemon_running(),
+        "daemon_running": daemon_info is not None,
         "service_available": is_embedding_service_available(),
     }
 
