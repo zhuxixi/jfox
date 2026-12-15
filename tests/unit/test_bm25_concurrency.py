@@ -592,3 +592,103 @@ class TestIssue403VersionCollision:
         ids = _load_disk_ids(tmp_path)
         assert "x" not in ids and "y" not in ids
         assert "z" in ids
+
+
+class TestCorruptedIndexAutoRebuild:
+    """#385：BM25 磁盘文件损坏时标记 needs_rebuild，并在下次搜索自动重建自愈。"""
+
+    def test_missing_index_does_not_mark_needs_rebuild(self, tmp_path):
+        fresh = BM25Index(index_dir=tmp_path)
+        assert fresh.load_status == "missing"
+        assert fresh.needs_rebuild is False
+
+    def test_corrupted_pkl_marks_needs_rebuild(self, tmp_path):
+        seed = BM25Index(index_dir=tmp_path)
+        assert seed.add_document("n1", "hello world", "permanent")
+
+        (tmp_path / BM25Index.INDEX_FILENAME).write_bytes(b"corrupted-pickle-bytes")
+        broken = BM25Index(index_dir=tmp_path)
+
+        assert broken.load_status == "invalid"
+        assert broken.load_error is not None
+        assert broken.needs_rebuild is True
+
+    def test_corrupted_metadata_marks_needs_rebuild(self, tmp_path):
+        seed = BM25Index(index_dir=tmp_path)
+        assert seed.add_document("n1", "hello world", "permanent")
+
+        (tmp_path / BM25Index.METADATA_FILENAME).write_text("{broken-json", encoding="utf-8")
+        broken = BM25Index(index_dir=tmp_path)
+
+        assert broken.load_status == "invalid"
+        assert broken.load_error is not None
+        assert broken.needs_rebuild is True
+
+    def test_rebuild_from_notes_resets_load_status_to_loaded(self, tmp_path):
+        seed = BM25Index(index_dir=tmp_path)
+        assert seed.add_document("n1", "hello world", "permanent")
+        (tmp_path / BM25Index.INDEX_FILENAME).write_bytes(b"corrupted")
+
+        broken = BM25Index(index_dir=tmp_path)
+        assert broken.load_status == "invalid"
+        assert broken.needs_rebuild is True
+
+        assert broken.rebuild_from_notes([_note("n1", "restored body")]) is True
+        assert broken.needs_rebuild is False
+        assert broken.load_status == "loaded"
+        assert broken.load_error is None
+
+        reloaded = BM25Index(index_dir=tmp_path)
+        assert reloaded.load_status == "loaded"
+        assert reloaded.needs_rebuild is False
+        assert reloaded.doc_ids == ["n1"]
+
+    def test_rebuild_save_failure_preserves_invalid_status_and_needs_rebuild(self, tmp_path):
+        seed = BM25Index(index_dir=tmp_path)
+        assert seed.add_document("n1", "hello world", "permanent")
+        (tmp_path / BM25Index.INDEX_FILENAME).write_bytes(b"corrupted")
+
+        broken = BM25Index(index_dir=tmp_path)
+        prev_error = broken.load_error
+        with patch.object(broken, "_save", return_value=False):
+            assert broken.rebuild_from_notes([_note("n1", "restored body")]) is False
+
+        assert broken.needs_rebuild is True
+        assert broken.load_status == "invalid"
+        assert broken.load_error == prev_error
+
+    def test_runtime_reload_failure_does_not_poison_healthy_instance(self, tmp_path):
+        """运行中已加载的健康实例在 reload 遇到外部损坏时，保持原内存态且不误置 needs_rebuild。"""
+        healthy = BM25Index(index_dir=tmp_path)
+        assert healthy.add_document("n1", "healthy content", "permanent")
+        healthy = BM25Index(index_dir=tmp_path)
+        assert healthy.load_status == "loaded"
+        assert healthy.needs_rebuild is False
+
+        (tmp_path / BM25Index.INDEX_FILENAME).write_bytes(b"corrupted-mid-flight")
+        assert healthy._load() is False
+        assert healthy.doc_ids == ["n1"]
+        assert healthy.needs_rebuild is False
+
+    def test_hybrid_search_engine_auto_rebuilds_corrupted_bm25(self, tmp_path):
+        """HybridSearchEngine 面对损坏 BM25 索引时自动触发重建并恢复关键词搜索。"""
+        from unittest.mock import MagicMock
+
+        from jfox.search_engine import HybridSearchEngine
+
+        seed = BM25Index(index_dir=tmp_path)
+        assert seed.add_document("n1", "alpha keyword body", "permanent")
+        (tmp_path / BM25Index.INDEX_FILENAME).write_bytes(b"corrupted-pickle")
+
+        broken = BM25Index(index_dir=tmp_path)
+        assert broken.needs_rebuild is True
+
+        fake_vs = MagicMock()
+        rebuilt_notes = [_note("n1", "alpha keyword body")]
+        with patch("jfox.note.list_notes", return_value=rebuilt_notes):
+            engine = HybridSearchEngine(vector_store=fake_vs, bm25_index=broken)
+
+        assert engine.bm25_index.needs_rebuild is False
+        assert engine.bm25_index.load_status == "loaded"
+        hits = engine.bm25_index.search("alpha", top_k=5)
+        assert [h["note_id"] for h in hits] == ["n1"]

@@ -62,8 +62,13 @@ class BM25Index:
         # 权衡：写路径全程持锁执行 _save（含文件锁等待+pickle+fsync，慢盘可达数秒），
         # 会阻塞同进程 search/get_stats——换取状态一致性；daemon 查询延迟尖峰属已知取舍（#396 issue-6）
 
-        # 加载已有索引
+        # 加载已有索引；若磁盘索引损坏（非全新 missing 库），标记 needs_rebuild 以便下次搜索自动重建（#385）
         self._load()
+        if self.load_status == "invalid":
+            self.needs_rebuild = True
+            logger.warning(
+                f"BM25 index load invalid ({self.load_error}), marked needs_rebuild=True for auto-recovery"
+            )
 
     def _tokenize(self, text: str) -> List[str]:
         """
@@ -913,6 +918,8 @@ class BM25Index:
                 if not self._save():
                     raise RuntimeError("Failed to persist BM25 index after rebuild")
 
+                # 持久化成功后恢复健康加载状态（清除先前 invalid 遗留，#385）
+                self._set_load_status("loaded")
                 logger.info(f"Rebuilt BM25 index from {len(notes)} notes")
                 return True
 

@@ -61,13 +61,13 @@ class HybridSearchEngine:
         # #519 轻量化安装：semantic/hybrid 路径遇组件缺失时写入，CLI 展示
         self.last_embed_warning: Optional[str] = None
 
-        # 若 BM25 索引是从 v1 迁移而来，需要全量重建以回填 doc_types
+        # 若 BM25 索引需要全量重建（v1 迁移回填 doc_types 或磁盘损坏自愈 #385），自动触发重建
         if self.bm25_index.needs_rebuild:
             if self.rebuild_bm25_index():
                 self.bm25_index.needs_rebuild = False
             else:
                 logger.warning(
-                    "Failed to rebuild BM25 index after v1 migration, will retry next time"
+                    "Failed to auto-rebuild BM25 index (migration or corruption recovery), will retry next time"
                 )
 
     @property
