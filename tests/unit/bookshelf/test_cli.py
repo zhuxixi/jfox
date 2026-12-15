@@ -200,7 +200,7 @@ def test_add_non_utf8_page_does_not_fail_already_ingested_book(cli_fast, make_bo
     assert "漂移校验失败" not in add_res.stderr
 
 
-def test_add_empty_pages_warning_does_not_suggest_fix(cli_fast, make_book_folder):
+def test_add_empty_pages_warning_omits_fix_hint(cli_fast, make_book_folder):
     """#360 CR：bundle/pages 缺失致实际页数=0 时，告警不引导用户跑 fix。"""
     import shutil
 
