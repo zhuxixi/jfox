@@ -663,3 +663,80 @@ def test_add_original_rejects_reserved_basename(tmp_path, make_book_folder):
     fake.write_text("{}", encoding="utf-8")
     with pytest.raises(InvalidBundleError):
         shelf.add(folder, original=str(fake), added_at="t")
+
+
+def _corrupt_manifest_page_count(folder, *, page_count: int = 1, keep_pages: int = 1) -> None:
+    """将源 bundle 的 manifest.json 改坏为只记录部分页（模拟 scan2book 词典模式漂移）。"""
+    import json
+
+    manifest_path = folder / "bundle" / "manifest.json"
+    if not manifest_path.exists():
+        manifest_path = folder / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["page_count"] = page_count
+    manifest["pages"] = manifest.get("pages", [])[:keep_pages]
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+
+def test_add_detects_drift_and_reconcile_repairs_on_ingest(tmp_path, make_book_folder):
+    """#360：默认 add 保留源 manifest 并可检出漂移；add(reconcile=True) 入库即修平。"""
+    shelf = BookShelf(tmp_path)
+    folder = make_book_folder(slug="dict-ak", title="Dictionary A-K", pages=4)
+    _corrupt_manifest_page_count(folder, page_count=1, keep_pages=1)
+
+    meta = shelf.add(folder, added_at="t1")
+    assert meta.book["page_count"] == 1
+    drift = shelf.check_manifest_drift("dict-ak")
+    assert drift is not None
+    assert drift["manifest_page_count"] == 1
+    assert drift["manifest_pages_len"] == 1
+    assert drift["actual_page_count"] == 4
+
+    meta_reconciled = shelf.add(folder, force=True, reconcile=True, added_at="t2")
+    assert meta_reconciled.book["page_count"] == 4
+    assert shelf.check_manifest_drift("dict-ak") is None
+    repaired_manifest = shelf.read_bundle_manifest("dict-ak")
+    assert repaired_manifest["page_count"] == 4
+    assert len(repaired_manifest["pages"]) == 4
+
+
+def test_fix_repairs_drifted_book_and_is_idempotent(tmp_path, make_book_folder):
+    """#360：BookShelf.fix 重建 manifest.pages 与 page_count，同步 meta.json，二次调用幂等。"""
+    from jfox.bookshelf.store import BookNotFoundError
+
+    shelf = BookShelf(tmp_path)
+    folder = make_book_folder(slug="dict-lz", title="Dictionary L-Z", pages=5)
+    _corrupt_manifest_page_count(folder, page_count=2, keep_pages=2)
+    shelf.add(folder, added_at="t1")
+
+    # 模拟用户已为 meta 标过 tags/distill，fix 必须完整保留
+    meta = shelf.get("dict-lz")
+    meta.tags = ["english", "dictionary"]
+    meta.distill = {"status": "partial", "reference_notes": ["n1"]}
+    meta.save(shelf.meta_path("dict-lz"))
+
+    summary = shelf.fix("dict-lz")
+    assert summary["slug"] == "dict-lz"
+    assert summary["old_page_count"] == 2
+    assert summary["new_page_count"] == 5
+    assert summary["changed"] is True
+
+    updated_meta = shelf.get("dict-lz")
+    assert updated_meta.book["page_count"] == 5
+    assert updated_meta.tags == ["english", "dictionary"]
+    assert updated_meta.distill == {"status": "partial", "reference_notes": ["n1"]}
+
+    updated_manifest = shelf.read_bundle_manifest("dict-lz")
+    assert updated_manifest["page_count"] == 5
+    assert [p["page"] for p in updated_manifest["pages"]] == [1, 2, 3, 4, 5]
+    assert updated_manifest["pages"][0]["chars"] == len("# page 1\n第 1 页内容")
+    assert updated_manifest["pages"][0]["has_image"] is True
+    assert shelf.check_manifest_drift("dict-lz") is None
+
+    # 二次修复幂等
+    second = shelf.fix("dict-lz")
+    assert second["changed"] is False
+    assert second["new_page_count"] == 5
+
+    with pytest.raises(BookNotFoundError):
+        shelf.fix("nonexistent-book")

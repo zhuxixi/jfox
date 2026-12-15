@@ -41,6 +41,8 @@ commands:
     description: "Manage local book assets, extracted bundles, and metadata."
   "jfox bookshelf add":
     description: "Add a book folder to the local bookshelf."
+  "jfox bookshelf fix":
+    description: "Recompute page_count and pages manifest from bundle files and sync meta.json."
   "jfox bookshelf list":
     description: "List books currently stored on the bookshelf."
   "jfox bookshelf remove":

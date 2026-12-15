@@ -1,4 +1,4 @@
-"""bookshelf CLI 子命令组：jfox bookshelf add/list/show/remove。"""
+"""bookshelf CLI 子命令组：jfox bookshelf add/list/show/fix/remove。"""
 
 from __future__ import annotations
 
@@ -69,6 +69,11 @@ def add_cmd(
         "-O",
         help="原件路径（PDF/EPUB…），覆盖自动探测；用于 scan2book 未把原件纳入 bundle",
     ),
+    reconcile: bool = typer.Option(
+        False,
+        "--reconcile",
+        help="manifest 页数与 bundle/pages 实际文件不一致时自动重算修复",
+    ),
     kb: Optional[str] = typer.Option(None, "--kb", "-k", help="目标知识库"),
     output_format: str = typer.Option(
         "table",
@@ -93,7 +98,9 @@ def add_cmd(
                 move=move,
                 force=force,
                 original=original,
+                reconcile=reconcile,
             )
+            drift = None if reconcile else shelf.check_manifest_drift(meta.slug)
             data = {
                 "success": True,
                 "slug": meta.slug,
@@ -101,6 +108,18 @@ def add_cmd(
                 "page_count": meta.book.get("page_count", 0),
                 "path": str(shelf.book_dir(meta.slug)),
             }
+            if reconcile:
+                data["reconciled"] = True
+            if drift is not None:
+                drift_msg = (
+                    f"manifest 页数与 bundle/pages 实际文件不一致"
+                    f"（manifest.page_count={drift['manifest_page_count']}, "
+                    f"manifest.pages={drift['manifest_pages_len']}, "
+                    f"实际={drift['actual_page_count']}）；"
+                    f"可运行 `jfox bookshelf fix {meta.slug}` 修复"
+                )
+                data["drift"] = drift
+                data["warning"] = drift_msg
     except BookAlreadyExistsError as e:
         _fail(f"书 '{e}' 已存在；用 --force 覆盖重加", output_format)
         return
@@ -112,6 +131,8 @@ def add_cmd(
             "⚠️ 未找到原件文件（仅 bundle 入库，source.original_* 留空）",
             err=True,
         )
+    if "warning" in data:
+        typer.echo(f"⚠️ {data['warning']}", err=True)
     if output_format == "json":
         _emit_json(data)
     else:
@@ -251,6 +272,55 @@ def show_cmd(
             f"页数: {meta.book.get('page_count', 0)}  添加于: {meta.added_at}",
         )
         console.print(f"路径: {escape(str(shelf.book_dir(slug)))}")
+
+
+@bookshelf_app.command("fix")
+def fix_cmd(
+    slug: str = typer.Argument(..., help="书 slug"),
+    kb: Optional[str] = typer.Option(None, "--kb", "-k", help="目标知识库"),
+    output_format: str = typer.Option(
+        "table",
+        "--format",
+        "-f",
+        help="输出格式: json, table",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="JSON 输出（等同 --format json）",
+    ),
+) -> None:
+    """从 bundle/pages 与 bundle/images 重算页数并修复 manifest.json 与 meta.json。"""
+    if json_output:
+        output_format = "json"
+    try:
+        with use_kb(kb):
+            shelf = _shelf()
+            summary = shelf.fix(slug)
+    except (
+        BookNotFoundError,
+        InvalidBundleError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ) as e:
+        _fail(f"找不到书或 bundle 无效：{e}", output_format)
+        return
+    except OSError as e:
+        _fail(f"修复失败：{e}", output_format)
+        return
+    if output_format == "json":
+        _emit_json({"success": True, **summary})
+    elif summary["changed"]:
+        console.print(
+            f"[green]已修复[/green] {escape(slug)}："
+            f"页数 {summary['old_page_count']} → {summary['new_page_count']}"
+        )
+    else:
+        console.print(
+            f"[green]无需修复[/green] {escape(slug)}："
+            f"manifest 与 bundle/pages 一致（{summary['new_page_count']} 页）"
+        )
 
 
 @bookshelf_app.command("remove")

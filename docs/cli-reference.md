@@ -325,6 +325,24 @@ jfox bookshelf add [OPTIONS] FOLDER
 | `force` | `--force` | BOOL | no | `false` | — | no | yes |
 | `move` | `--move` | BOOL | no | `false` | — | no | yes |
 | `original` | `--original, -O` | TEXT | no | — | — | no | no |
+| `reconcile` | `--reconcile` | BOOL | no | `false` | — | no | yes |
+| `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `jfox bookshelf fix`
+
+Recompute page_count and pages manifest from bundle files and sync meta.json.
+
+**Usage**:
+
+```text
+jfox bookshelf fix [OPTIONS] SLUG
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `slug` | `SLUG` | TEXT | yes | — | — | no | no |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
