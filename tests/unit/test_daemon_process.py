@@ -389,3 +389,89 @@ class TestGetDaemonStatus:
         process, _ = self._patch(monkeypatch, {"pid": 1, "model": "m", "device": "cpu"})
 
         assert process.get_daemon_status()["dimension"] is None
+
+    def test_stale_pid_falls_back_to_default_port_without_deleting_pid(self, monkeypatch):
+        """#600：stale PID 指向死端口但默认端口存活时，回落默认地址且不删 PID 文件。"""
+        from jfox.daemon import process
+
+        stale_pid = {"pid": 999999, "host": "127.0.0.1", "port": 19000, "started_at": "old-t0"}
+        default_health = {"pid": 12345, "model": "BAAI/bge-m3", "dimension": 1024, "device": "cuda"}
+        probed = []
+
+        def fake_health(host=process.DEFAULT_HOST, port=process.DEFAULT_PORT, timeout=2.0):
+            probed.append((host, port))
+            if (host, port) == (process.DEFAULT_HOST, process.DEFAULT_PORT):
+                return default_health
+            return None
+
+        removed = []
+        monkeypatch.setattr(process, "_read_pid_file", lambda: stale_pid)
+        monkeypatch.setattr(process, "_http_health_check", fake_health)
+        monkeypatch.setattr(process, "_remove_pid_file", lambda: removed.append(1))
+        monkeypatch.setattr(
+            "urllib.request.urlopen", lambda *a, **kw: (_ for _ in ()).throw(OSError("no route"))
+        )
+
+        assert process.is_daemon_running() is True
+        info = process.get_daemon_status()
+
+        assert info is not None
+        assert info["pid"] == 12345
+        assert info["host"] == process.DEFAULT_HOST
+        assert info["port"] == process.DEFAULT_PORT
+        assert info["started_at"] is None
+        assert removed == []
+        assert probed == [
+            ("127.0.0.1", 19000),
+            (process.DEFAULT_HOST, process.DEFAULT_PORT),
+            ("127.0.0.1", 19000),
+            (process.DEFAULT_HOST, process.DEFAULT_PORT),
+        ]
+
+    def test_both_pid_and_default_unreachable_cleans_pid_only_on_status(self, monkeypatch):
+        """#600：两处地址均不可达时，get_daemon_status 才清理 PID，is_daemon_running 只读不删。"""
+        from jfox.daemon import process
+
+        stale_pid = {"pid": 999999, "host": "127.0.0.1", "port": 19000}
+        probed = []
+        removed = []
+
+        def fake_health(host=process.DEFAULT_HOST, port=process.DEFAULT_PORT, timeout=2.0):
+            probed.append((host, port))
+            return None
+
+        monkeypatch.setattr(process, "_read_pid_file", lambda: stale_pid)
+        monkeypatch.setattr(process, "_http_health_check", fake_health)
+        monkeypatch.setattr(process, "_remove_pid_file", lambda: removed.append(1))
+
+        assert process.is_daemon_running() is False
+        assert removed == []
+
+        assert process.get_daemon_status() is None
+        assert removed == [1]
+        assert probed == [
+            ("127.0.0.1", 19000),
+            (process.DEFAULT_HOST, process.DEFAULT_PORT),
+            ("127.0.0.1", 19000),
+            (process.DEFAULT_HOST, process.DEFAULT_PORT),
+        ]
+
+    def test_default_pid_unreachable_does_not_probe_default_twice(self, monkeypatch):
+        """#600：PID 文件本身就是默认地址且不可达时，只发一次健康检查。"""
+        from jfox.daemon import process
+
+        pid_data = {"pid": 888, "host": process.DEFAULT_HOST, "port": process.DEFAULT_PORT}
+        probed = []
+        removed = []
+
+        def fake_health(host=process.DEFAULT_HOST, port=process.DEFAULT_PORT, timeout=2.0):
+            probed.append((host, port))
+            return None
+
+        monkeypatch.setattr(process, "_read_pid_file", lambda: pid_data)
+        monkeypatch.setattr(process, "_http_health_check", fake_health)
+        monkeypatch.setattr(process, "_remove_pid_file", lambda: removed.append(1))
+
+        assert process.get_daemon_status() is None
+        assert probed == [(process.DEFAULT_HOST, process.DEFAULT_PORT)]
+        assert removed == [1]

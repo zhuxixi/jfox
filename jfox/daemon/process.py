@@ -110,21 +110,51 @@ def _http_shutdown(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> bool:
         return False
 
 
+def _probe_daemon(*, clean_stale_pid: bool = False) -> Optional[dict]:
+    """统一探测运行中的 daemon：先探 PID 文件地址，失败后回落默认地址。
+
+    Args:
+        clean_stale_pid: 两处地址均不可达时是否清理残留 PID 文件。
+
+    Returns:
+        命中时返回 ``{"host", "port", "health", "pid_data"}``；均不可达返回 ``None``。
+        回落默认地址命中时 ``pid_data`` 为 ``None``（避免把死端口旧进程的元数据张冠李戴）。
+    """
+    pid_data = _read_pid_file()
+    tried_default = False
+
+    if pid_data is not None:
+        host = pid_data.get("host", DEFAULT_HOST)
+        port = pid_data.get("port", DEFAULT_PORT)
+        if (host, port) == (DEFAULT_HOST, DEFAULT_PORT):
+            tried_default = True
+        health = _http_health_check(host, port)
+        if health is not None:
+            return {
+                "host": host,
+                "port": port,
+                "health": health,
+                "pid_data": pid_data,
+            }
+
+    if not tried_default:
+        health = _http_health_check(DEFAULT_HOST, DEFAULT_PORT)
+        if health is not None:
+            return {
+                "host": DEFAULT_HOST,
+                "port": DEFAULT_PORT,
+                "health": health,
+                "pid_data": None,
+            }
+
+    if clean_stale_pid:
+        _remove_pid_file()
+    return None
+
+
 def is_daemon_running() -> bool:
     """检查 daemon 是否在运行（以 HTTP 健康检查为准）"""
-    # 先尝试 PID 文件记录的地址
-    data = _read_pid_file()
-    if data is not None:
-        host = data.get("host", DEFAULT_HOST)
-        port = data.get("port", DEFAULT_PORT)
-        if _http_health_check(host, port) is not None:
-            return True
-
-    # 再尝试默认地址
-    if _http_health_check() is not None:
-        return True
-
-    return False
+    return _probe_daemon(clean_stale_pid=False) is not None
 
 
 def _check_model_cache() -> dict:
@@ -435,14 +465,14 @@ def restart_daemon(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> bool:
 
 def get_daemon_status() -> Optional[dict]:
     """获取 daemon 状态信息（含健康检查）"""
-    data = _read_pid_file()
-    host = data.get("host", DEFAULT_HOST) if data else DEFAULT_HOST
-    port = data.get("port", DEFAULT_PORT) if data else DEFAULT_PORT
-
-    health = _http_health_check(host, port)
-    if health is None:
-        _remove_pid_file()
+    probe = _probe_daemon(clean_stale_pid=True)
+    if probe is None:
         return None
+
+    host = probe["host"]
+    port = probe["port"]
+    health = probe["health"]
+    pid_data = probe["pid_data"]
 
     # 常驻检索引擎状态（#609）：GET /search/status。
     # 老 daemon 没有 /search 路由时不能破坏 `jfox daemon status`，降级为 None。
@@ -462,6 +492,6 @@ def get_daemon_status() -> Optional[dict]:
         "model": health.get("model", "unknown"),
         "dimension": health.get("dimension"),
         "device": health.get("device", "unknown"),
-        "started_at": data.get("started_at") if data else None,
+        "started_at": pid_data.get("started_at") if pid_data else None,
         "search_engine": search_engine,
     }

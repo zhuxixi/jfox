@@ -112,3 +112,38 @@ class TestNoDaemon:
         assert "Backend Source" in out
         assert "unloaded" in out
         assert "512" not in out
+
+
+class TestStatusSingleProbeReuse:
+    """#600：jfox status 一次渲染复用同一次 daemon 探测，不出现自相矛盾。"""
+
+    def test_status_reuses_single_daemon_probe(self, cli):
+        _reset_global_config_cache()
+        with (
+            patch("jfox.daemon.process.get_daemon_status", return_value=DAEMON) as mock_status,
+            patch("jfox.daemon.process.is_daemon_running") as mock_running,
+            patch("jfox.embedding_backend.is_embedding_service_available", return_value=True),
+            patch("jfox.embedding_backend.is_local_embed_available", return_value=True),
+        ):
+            data = json.loads(_invoke(cli, "--json").output)
+
+        assert data["backend"]["source"] == "daemon"
+        assert data["embedding"]["daemon_running"] is True
+        mock_status.assert_called_once()
+        mock_running.assert_not_called()
+
+    def test_status_consistent_when_daemon_absent(self, cli):
+        reset_backend()
+        _reset_global_config_cache()
+        with (
+            patch("jfox.daemon.process.get_daemon_status", return_value=None) as mock_status,
+            patch("jfox.daemon.process.is_daemon_running") as mock_running,
+            patch("jfox.embedding_backend.is_embedding_service_available", return_value=False),
+            patch("jfox.embedding_backend.is_local_embed_available", return_value=False),
+        ):
+            data = json.loads(_invoke(cli, "--json").output)
+
+        assert data["backend"]["source"] == "unloaded"
+        assert data["embedding"]["daemon_running"] is False
+        mock_status.assert_called_once()
+        mock_running.assert_not_called()
