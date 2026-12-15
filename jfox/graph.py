@@ -16,7 +16,7 @@ from rich.console import Console
 
 from .config import ZKConfig
 from .models import Note
-from .note_index import extract_wiki_link_targets
+from .note_index import extract_wiki_link_targets, match_unique_substring_target
 
 console = Console()
 
@@ -106,8 +106,8 @@ class KnowledgeGraph:
         """按候选顺序解析一个 wiki-link 目标（候选契约见 jfox/note_index.split_wiki_target）。
 
         每个候选先试精确 ID 再试精确标题（大小写不敏感）；全不中时只对
-        candidates[0]（完整原文）做子串兜底——前缀不参与子串，避免误连
-        （issue #458）。返回 None 表示悬空。
+        candidates[0]（完整原文）做带守卫的唯一子串兜底（长度 >= 3 且仅命中 1 条，
+        #458/#576）。返回 None 表示悬空。
         """
         for candidate in candidates:
             if not candidate:
@@ -118,13 +118,12 @@ class KnowledgeGraph:
                 if note.title.casefold() == candidate.casefold():
                     return note_id
 
-        fallback = (candidates[0] if candidates else "").casefold()
-        if not fallback:
+        if not candidates:
             return None
-        for note_id, note in self._note_cache.items():
-            if fallback in note.title.casefold():
-                return note_id
-        return None
+        return match_unique_substring_target(
+            candidates[0],
+            ((note_id, note.title) for note_id, note in self._note_cache.items()),
+        )
 
     def _parse_note_file(self, file_path: Path) -> Optional[Note]:
         """Parse a note file and extract metadata."""
