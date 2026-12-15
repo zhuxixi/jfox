@@ -23,6 +23,11 @@ candidates_app = typer.Typer(
 )
 
 
+def _resolve_output_format(output_format: str, json_output: bool) -> str:
+    """将 --json 快捷选项归一化为 output_format="json"（对齐 #425/#459）。"""
+    return "json" if json_output else output_format
+
+
 @candidates_app.command("show")
 def show_cmd(
     note_id: str = typer.Argument(..., help="candidate 笔记 ID"),
@@ -30,8 +35,12 @@ def show_cmd(
     output_format: str = typer.Option(
         "markdown", "--format", "-f", help="输出格式: markdown, json"
     ),
+    json_output: bool = typer.Option(
+        False, "--json", help="JSON 输出（快捷方式，等同于 --format json）"
+    ),
 ) -> None:
     """查看 candidate 笔记详情（完整 frontmatter + 正文，不截断）"""
+    output_format = _resolve_output_format(output_format, json_output)
     from ..config import use_kb
     from ..note import load_note_by_id
 
@@ -87,9 +96,13 @@ def list_cmd(
     min_confidence: float = typer.Option(0.0, "--min-confidence", help="最低置信度"),
     limit: int = typer.Option(50, "--limit", "-n"),
     output_format: str = typer.Option("table", "--format", "-f", help="table, json"),
+    json_output: bool = typer.Option(
+        False, "--json", help="JSON 输出（快捷方式，等同于 --format json）"
+    ),
     kb: Optional[str] = typer.Option(None, "--kb", "-k", help="目标知识库名称"),
 ) -> None:
     """列出 candidate 笔记"""
+    output_format = _resolve_output_format(output_format, json_output)
     from ..config import use_kb
     from .service import list_candidates
 
@@ -135,8 +148,12 @@ def promote_cmd(
     note_id: str = typer.Argument(..., help="candidate 笔记 ID"),
     kb: Optional[str] = typer.Option(None, "--kb", "-k", help="目标知识库名称"),
     output_format: str = typer.Option("table", "--format", "-f", help="table, json"),
+    json_output: bool = typer.Option(
+        False, "--json", help="JSON 输出（快捷方式，等同于 --format json）"
+    ),
 ) -> None:
     """晋升 candidate → permanent（改 type + 移文件 + 回填 backlinks）"""
+    output_format = _resolve_output_format(output_format, json_output)
     from ..config import current_kb_name, use_kb
     from ..note import promote_note
 
@@ -183,8 +200,12 @@ def reject_cmd(
     ),
     kb: Optional[str] = typer.Option(None, "--kb", "-k", help="目标知识库名称"),
     output_format: str = typer.Option("table", "--format", "-f", help="table, json"),
+    json_output: bool = typer.Option(
+        False, "--json", help="JSON 输出（快捷方式，等同于 --format json）"
+    ),
 ) -> None:
     """拒绝 candidate（归档丢弃，可记原因，可 jfox unarchive 恢复）"""
+    output_format = _resolve_output_format(output_format, json_output)
     from ..config import use_kb
     from ..note import reject_note
 

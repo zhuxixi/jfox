@@ -170,3 +170,104 @@ def test_gem_synth_cli_no_longer_exports_candidates():
     import importlib.util
 
     assert importlib.util.find_spec("jfox.gem_synth") is None
+
+
+# ---------------------------------------------------------------------------
+# #459：candidates 子命令群 --json 快捷参数
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_output_format_helper():
+    from jfox.candidates.cli import _resolve_output_format
+
+    assert _resolve_output_format("table", False) == "table"
+    assert _resolve_output_format("markdown", False) == "markdown"
+    assert _resolve_output_format("table", True) == "json"
+    assert _resolve_output_format("markdown", True) == "json"
+
+
+def test_list_json_shorthand(cand_app):
+    with temp_kb_registered() as kb_name:
+        from jfox.config import use_kb
+
+        with use_kb(kb_name):
+            save_note(_make_candidate("20260902000000-000011", "候选JSON", "正文"))
+        result = CliRunner().invoke(cand_app, ["list", "--json", "--kb", kb_name])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["success"] is True
+    assert data["total"] == 1
+    assert data["candidates"][0]["title"] == "候选JSON"
+
+
+def test_show_json_shorthand_and_not_found(cand_app):
+    with temp_kb_registered() as kb_name:
+        from jfox.config import use_kb
+
+        note = _make_candidate("20260902000000-000012", "详情JSON", "完整正文内容")
+        with use_kb(kb_name):
+            save_note(note)
+        ok_res = CliRunner().invoke(cand_app, ["show", note.id, "--json", "--kb", kb_name])
+        err_res = CliRunner().invoke(
+            cand_app, ["show", "99999999999999-9", "--json", "--kb", kb_name]
+        )
+
+    assert ok_res.exit_code == 0, ok_res.output
+    ok_data = json.loads(ok_res.output)
+    assert ok_data["success"] is True
+    assert ok_data["content"] == note.content
+
+    assert err_res.exit_code == 1
+    err_data = json.loads(err_res.output)
+    assert err_data["success"] is False
+    assert "error" in err_data
+
+
+def test_promote_json_shorthand_and_not_found(cand_app, mock_embedding_backend, monkeypatch):
+    monkeypatch.setattr("jfox.embedding_backend.get_backend", lambda: mock_embedding_backend)
+    with temp_kb_registered() as kb_name:
+        from jfox.config import use_kb
+
+        note = _make_candidate("20260902000000-000013", "晋升JSON", "内容")
+        with use_kb(kb_name):
+            save_note(note)
+            ok_res = CliRunner().invoke(cand_app, ["promote", note.id, "--json", "--kb", kb_name])
+            err_res = CliRunner().invoke(
+                cand_app, ["promote", "99999999999999-9", "--json", "--kb", kb_name]
+            )
+
+    assert ok_res.exit_code == 0, ok_res.output
+    ok_data = json.loads(ok_res.output)
+    assert ok_data["success"] is True
+    assert ok_data["promoted"] == note.id
+
+    assert err_res.exit_code == 1
+    err_data = json.loads(err_res.output)
+    assert err_data["success"] is False
+    assert err_data["promoted"] == "99999999999999-9"
+
+
+def test_reject_json_shorthand_and_not_found(cand_app, mock_embedding_backend, monkeypatch):
+    monkeypatch.setattr("jfox.embedding_backend.get_backend", lambda: mock_embedding_backend)
+    with temp_kb_registered() as kb_name:
+        from jfox.config import use_kb
+
+        note = _make_candidate("20260902000000-000014", "拒绝JSON", "内容")
+        with use_kb(kb_name):
+            save_note(note)
+            ok_res = CliRunner().invoke(
+                cand_app, ["reject", note.id, "--reason", "测试", "--json", "--kb", kb_name]
+            )
+            err_res = CliRunner().invoke(
+                cand_app, ["reject", "99999999999999-9", "--json", "--kb", kb_name]
+            )
+
+    assert ok_res.exit_code == 0, ok_res.output
+    ok_data = json.loads(ok_res.output)
+    assert ok_data["success"] is True
+    assert ok_data["rejected"] == note.id
+
+    assert err_res.exit_code == 1
+    err_data = json.loads(err_res.output)
+    assert err_data["success"] is False
+    assert err_data["rejected"] == "99999999999999-9"

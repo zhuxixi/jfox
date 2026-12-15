@@ -425,6 +425,7 @@ jfox candidates list [OPTIONS]
 | `min_confidence` | `--min-confidence` | FLOAT | no | `0.0` | — | no | no |
 | `limit` | `--limit, -n` | INTEGER | no | `50` | — | no | no |
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
 
 ## `jfox candidates promote`
@@ -442,6 +443,7 @@ jfox candidates promote [OPTIONS] NOTE_ID
 | `note_id` | `NOTE_ID` | TEXT | yes | — | — | no | no |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 
 ## `jfox candidates reject`
 
@@ -459,6 +461,7 @@ jfox candidates reject [OPTIONS] NOTE_ID
 | `reason` | `--reason, -r` | TEXT | no | — | — | no | no |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 
 ## `jfox candidates show`
 
@@ -475,6 +478,7 @@ jfox candidates show [OPTIONS] NOTE_ID
 | `note_id` | `NOTE_ID` | TEXT | yes | — | — | no | no |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
 | `output_format` | `--format, -f` | TEXT | no | `markdown` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 
 ## `jfox check`
 

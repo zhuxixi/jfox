@@ -220,6 +220,7 @@ def clean_for_promote(content: str) -> str:
 - **confidence 不等于质量或冗余**：confidence 是合成器给自己的自评置信度，和 candidate 准不准、是否冗余无关。别按 confidence 排序，也别因为它高就跳过审核直接晋升——0.85 的簇里照样既有冗余条目，也有 grounding 标错的。
 - **reject 等于 archive（软删除）**：reject 后文件仍保留在 candidate/ 目录，用 `jfox unarchive` 可以恢复，所以可以放心清。
 - **批量 reject 要放后台跑**：一次 reject 超过约 40 条时，每条都会触发一次 chroma embedding（虽然是增量、不是全量重建，但累积耗时），建议后台跑。用 `while read` 循环时注意文件尾要有换行，否则漏最后一条。
+- **批量脚本先跑首条验证，避免参数错导致整批静默失败**：旧版本 `jfox candidates`（尤其 `reject`）不支持 `--json` 快捷参数、只认 `--format json`（已在 #459 为 `list`/`show`/`promote`/`reject` 全部补齐）。写批量脚本前先执行 `--help` 或单条 dry 验证，循环中不要吞掉 stderr，避免参数错误让整批静默空跑。
 
 ## 7. 标准输出格式
 
