@@ -555,8 +555,8 @@ def _rebuild_backlinks_impl(output_format: str = "table") -> Dict[str, Any]:
     if output_format != "json":
         console.print("[yellow]Rebuilding backlinks...[/yellow]")
 
-    # 加载所有笔记
-    notes = note.list_notes(limit=10000)
+    # 加载所有笔记（不设硬上限，#563）
+    notes = note.list_notes(limit=None)
     total = len(notes)
 
     if total == 0:
@@ -2880,7 +2880,7 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
         if output_format != "json":
             console.print("[yellow]Rebuilding BM25 index...[/yellow]")
         bm25_index = get_bm25_index()
-        notes = note_module.list_notes(limit=10000, include_archived=True)
+        notes = note_module.list_notes(limit=None, include_archived=True)
         success = bm25_index.rebuild_from_notes(notes)
 
         # #539：成功路径落盘索引状态（失败不写）
@@ -2988,7 +2988,7 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
             from .bm25_index import get_bm25_index
 
             bm25_index = get_bm25_index()
-            notes = note_module.list_notes(limit=10000, include_archived=True)
+            notes = note_module.list_notes(limit=None, include_archived=True)
             bm25_success = bm25_index.rebuild_from_notes(notes)
 
             # #539：成功路径落盘索引状态（失败不写）

@@ -411,8 +411,8 @@ class HybridSearchEngine:
         try:
             from . import note as note_module
 
-            # 重建时包含归档笔记，搜索时再通过归档状态过滤
-            notes = note_module.list_notes(limit=10000, include_archived=True)
+            # 重建时包含归档笔记且不设硬上限（#563），搜索时再通过归档状态过滤
+            notes = note_module.list_notes(limit=None, include_archived=True)
             return self.bm25_index.rebuild_from_notes(notes)
         except Exception as e:
             logger.error(f"Failed to rebuild BM25 index: {e}")
