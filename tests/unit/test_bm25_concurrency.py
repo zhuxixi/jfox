@@ -670,7 +670,7 @@ class TestCorruptedIndexAutoRebuild:
         assert healthy.doc_ids == ["n1"]
         assert healthy.needs_rebuild is False
 
-    def test_hybrid_search_engine_auto_rebuilds_corrupted_bm25(self, tmp_path):
+    def test_hybrid_engine_auto_rebuilds_corrupted_bm25(self, tmp_path):
         """HybridSearchEngine 面对损坏 BM25 索引时自动触发重建并恢复关键词搜索。"""
         from unittest.mock import MagicMock
 
@@ -692,3 +692,20 @@ class TestCorruptedIndexAutoRebuild:
         assert engine.bm25_index.load_status == "loaded"
         hits = engine.bm25_index.search("alpha", top_k=5)
         assert [h["note_id"] for h in hits] == ["n1"]
+
+    def test_corrupted_metadata_rebuild_preserves_monotonic_write_version(self, tmp_path):
+        """metadata 损坏但 pkl 完好时，重建后的 write_version 须严格高于 pkl 内嵌版本，不回绕。"""
+        seed = BM25Index(index_dir=tmp_path)
+        assert seed.add_document("n1", "doc one", "permanent")  # v1
+        assert seed.add_document("n2", "doc two", "permanent")  # v2
+        assert _disk_version(tmp_path) == 2
+
+        (tmp_path / BM25Index.METADATA_FILENAME).write_text("{corrupted-json", encoding="utf-8")
+        broken = BM25Index(index_dir=tmp_path)
+        assert broken.load_status == "invalid"
+        assert broken.needs_rebuild is True
+
+        assert broken.rebuild_from_notes([_note("n1", "doc one"), _note("n2", "doc two")]) is True
+        assert broken.load_status == "loaded"
+        assert broken.needs_rebuild is False
+        assert _disk_version(tmp_path) == 3  # 严格高于 pkl 内嵌版本 2，无版本回绕

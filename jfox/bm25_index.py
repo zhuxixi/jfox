@@ -394,6 +394,16 @@ class BM25Index:
                             return False
                     else:
                         self._replay_pending_ops()
+                elif self._dirty_full_rebuild and self.load_status == "invalid":
+                    # 损坏恢复重建（#385）：metadata 损坏但 pkl 完好时 _read_disk_write_version()
+                    # 会返回 0；垫高 pkl 内嵌版本避免 new_version 回绕导致其他进程用旧快照覆写。
+                    if orphan_pkl:
+                        self._commit_orphan_tmp(_already_holding_lock=True)
+                        disk_version = self._read_disk_write_version()
+                    disk_version = max(disk_version, self._read_pkl_write_version())
+                    logger.info(
+                        f"BM25 损坏恢复重建：以笔记源事实覆写磁盘索引（版本基数 {disk_version}）"
+                    )
                 elif self._dirty_full_rebuild and (
                     orphan_pkl or disk_version > self._loaded_write_version
                 ):
