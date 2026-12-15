@@ -23,6 +23,7 @@ Choose the right search approach based on user intent:
 | Explore related topics | Graph traversal | `jfox query "<topic>" --depth 2 --json` |
 | What links to note X | Backlinks | `jfox refs --search "<title>" --format json` |
 | What should I link to | Link suggestions | `jfox suggest-links "<content>" --format json` |
+| Filter by note type (e.g. permanent knowledge) | Type-filtered hybrid | `jfox search "<query>" --type permanent --mode hybrid --format json` |
 
 **Default strategy**: `--mode hybrid` (best balance of precision and recall).
 
@@ -31,8 +32,14 @@ Choose the right search approach based on user intent:
 ### Single Search
 
 ```bash
+# Lookup permanent knowledge/reference (recommended default to avoid session noise)
+jfox search "<query>" --type permanent --mode hybrid --top 10 --format json
+
+# Search across all note types (fleeting / literature / permanent / session)
 jfox search "<query>" --mode hybrid --top 10 --format json
 ```
+
+> **Tip**: When searching for reusable knowledge or reference notes, add `--type permanent` to prevent high-volume `session` logs from diluting top results.
 
 Parse the JSON output and present results as:
 
