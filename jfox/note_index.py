@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import yaml
 
@@ -29,6 +29,37 @@ _EXCLUSION_RE = re.compile(
     r"|<!--[\s\S]*?-->"  # HTML 注释
     r"|`[^`]+`",  # inline code（反引号 span）
 )
+
+
+# wiki-link 模糊子串兜底的最小有效长度（去首尾空白后按字符计，#576）
+MIN_FUZZY_SUBSTRING_LENGTH = 3
+
+
+def match_unique_substring_target(
+    query: str,
+    items: Iterable[Tuple[str, str]],
+    *,
+    min_length: int = MIN_FUZZY_SUBSTRING_LENGTH,
+) -> Optional[str]:
+    """在候选 (note_id, title) 集合中执行带守卫的唯一子串匹配（#576）。
+
+    规则：
+    1. 去除首尾空白并 casefold 后，长度小于 ``min_length`` 的过短子串直接拒配；
+    2. 命中 2 个及以上不同 ``note_id`` 时视为歧义，拒配返回 ``None``；
+    3. 仅当恰好命中 1 个 ``note_id`` 时返回它，避免随索引遍历顺序静默指向无关笔记。
+    """
+    needle = query.strip().casefold()
+    if len(needle) < min_length:
+        return None
+
+    matched_id: Optional[str] = None
+    for note_id, title in items:
+        if needle in title.casefold():
+            if matched_id is None:
+                matched_id = note_id
+            elif matched_id != note_id:
+                return None
+    return matched_id
 
 
 def split_wiki_target(link_text: str) -> List[str]:

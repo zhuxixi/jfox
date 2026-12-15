@@ -134,3 +134,82 @@ class TestResolveLinkTarget:
         notes = [("20260101000005", "SomeTITLE")]
         with patch("jfox.note_index.get_note_index", return_value=_make_index(notes)):
             assert resolve_link_target(["sometitle#x", "sometitle"]) == "20260101000005"
+
+    def test_ambiguous_substring_returns_none(self):
+        """#576：完整原文子串命中 ≥2 条不同笔记时视为歧义，返回 None 进 unresolved。"""
+        from jfox.cli import resolve_link_target
+
+        notes = [
+            ("20260101000010", "Zima CR 降级前必须实测环境存在性"),
+            ("20260101000011", "zima webhook CR 触发与重触发的操作坑"),
+        ]
+        with patch("jfox.note_index.get_note_index", return_value=_make_index(notes)):
+            assert resolve_link_target(["zima"]) is None
+
+    def test_too_short_substring_returns_none_but_exact_short_title_still_matches(self):
+        """#576：长度 <3 字符的过弱子串拒配，但精确匹配短标题不受影响。"""
+        from jfox.cli import resolve_link_target
+
+        notes = [("20260101000020", "AI 架构设计原则"), ("20260101000021", "Go")]
+        with patch("jfox.note_index.get_note_index", return_value=_make_index(notes)):
+            assert resolve_link_target(["AI"]) is None  # 2 字符子串拒配
+            assert resolve_link_target(["架构"]) is None  # 2 汉字子串拒配
+            assert resolve_link_target(["Go"]) == "20260101000021"  # 精确标题仍命中
+
+    def test_resolve_wiki_links_puts_ambiguous_and_short_into_unresolved(self):
+        """#576：resolve_wiki_links 对歧义与过短链接不写错边，保留在 unresolved。"""
+        from jfox.cli import resolve_wiki_links
+
+        notes = [
+            ("20260101000030", "Zima CR 降级前必须实测环境存在性"),
+            ("20260101000031", "zima webhook CR 触发与重触发的操作坑"),
+            ("20260101000032", "索引重建优化方案（完整版）"),
+        ]
+        with patch("jfox.note_index.get_note_index", return_value=_make_index(notes)):
+            resolved, unresolved = resolve_wiki_links("见 [[zima]]、[[索引]]、[[索引重建优化]]")
+
+        assert resolved == ["20260101000032"]
+        assert unresolved == ["zima", "索引"]
+
+
+class TestMatchUniqueSubstringTarget:
+    """#576：纯函数 match_unique_substring_target 边界覆盖。"""
+
+    def test_min_length_and_strip(self):
+        from jfox.note_index import match_unique_substring_target
+
+        items = [("n1", "Python 索引架构")]
+        assert match_unique_substring_target("", items) is None
+        assert match_unique_substring_target("Py", items) is None
+        assert match_unique_substring_target("  Py  ", items) is None
+        assert match_unique_substring_target("Pyt", items) == "n1"
+        assert match_unique_substring_target(" 索引架 ", items) == "n1"
+
+    def test_ambiguity_and_duplicate_same_id(self):
+        from jfox.note_index import match_unique_substring_target
+
+        assert match_unique_substring_target("zima", [("n1", "zima A"), ("n2", "zima B")]) is None
+        # 同一 note_id 重复出现不误判为歧义
+        assert match_unique_substring_target("zima", [("n1", "zima A"), ("n1", "zima A")]) == "n1"
+
+
+class TestGraphResolveLinkFuzzyGuard:
+    """#576：KnowledgeGraph._resolve_link 同步遵循长度与唯一性守卫。"""
+
+    def test_graph_resolve_link_rejects_ambiguous_and_short(self):
+        from types import SimpleNamespace
+
+        from jfox.graph import KnowledgeGraph
+
+        kg = KnowledgeGraph.__new__(KnowledgeGraph)
+        kg._note_cache = {
+            "n1": SimpleNamespace(title="Zima CR 降级策略"),
+            "n2": SimpleNamespace(title="Zima Webhook 触发"),
+            "n3": SimpleNamespace(title="唯一缩写目标笔记"),
+            "n4": SimpleNamespace(title="AI"),
+        }
+
+        assert kg._resolve_link(["zima"]) is None  # 多命中歧义拒配
+        assert kg._resolve_link(["缩写"]) is None  # 2 字符过短拒配
+        assert kg._resolve_link(["唯一缩写目标"]) == "n3"  # >=3 且唯一命中放行
+        assert kg._resolve_link(["AI"]) == "n4"  # 短标题精确匹配仍放行

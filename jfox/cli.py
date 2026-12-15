@@ -436,9 +436,9 @@ def resolve_link_target(candidates: List[str]) -> Optional[str]:
     """按候选顺序解析 wiki-link 目标。
 
     对每个候选依次试「精确 ID → 精确标题（大小写不敏感）」；命中即返回。
-    全部候选都不中时，**只对 candidates[0]（完整原文）做子串兜底**——
-    不对 `#` 前缀做子串匹配：前缀过短会把「本该悬空」的链接静默指向无关笔记
-    并随索引顺序漂移（issue #458 的第二种后果）。
+    全部候选都不中时，**只对 candidates[0]（完整原文）做带守卫的唯一子串兜底**——
+    不对 `#` 前缀做子串匹配（#458），且长度 < 3 字符或命中 ≥ 2 条笔记时一律拒配
+    进入 unresolved，防止随索引顺序静默指向无关笔记（#576）。
 
     Args:
         candidates: split_wiki_target 产出的候选列表（顺序即优先级）
@@ -446,7 +446,7 @@ def resolve_link_target(candidates: List[str]) -> Optional[str]:
     Returns:
         命中的 note id，或 None（悬空）
     """
-    from .note_index import get_note_index
+    from .note_index import get_note_index, match_unique_substring_target
 
     if not candidates:
         return None
@@ -459,15 +459,11 @@ def resolve_link_target(candidates: List[str]) -> Optional[str]:
         if meta:
             return meta.id
 
-    # 子串兜底：只对完整原文。非 # 链接的原文即前缀，行为与既有实现一致；
-    # # 类链接改用完整原文子串，比旧的前缀子串更specific、不再时序脆弱。
-    fallback = candidates[0].lower()
-    if not fallback:
-        return None
-    for meta in idx.get_all_meta():
-        if fallback in meta.title.lower():
-            return meta.id
-    return None
+    # 子串兜底：只对完整原文，且要求长度 >= 3 并全局唯一命中（#458/#576）
+    return match_unique_substring_target(
+        candidates[0],
+        ((meta.id, meta.title) for meta in idx.get_all_meta()),
+    )
 
 
 def resolve_wiki_links(content: str, self_id: Optional[str] = None) -> Tuple[List[str], List[str]]:
