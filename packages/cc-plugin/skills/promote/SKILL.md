@@ -11,6 +11,16 @@ description: Use when user wants to review/promote candidate notes into permanen
 
 > 历史背景：对应 #249 五层 Loop 的 L5 晋升层；#319 起改为三模式以应对大积压。下面不依赖这些编号也能读懂。
 
+## 前置条件
+
+本 skill 的决策树命令依赖外部工具 `jq` 解析 `jfox` JSON 输出，开始前请先确认系统已安装 `jq`：
+
+```bash
+command -v jq >/dev/null || echo "缺少 jq，请先安装 —— Arch: sudo pacman -S jq / Debian·Ubuntu: sudo apt install jq / macOS: brew install jq"
+```
+
+> 注意：其他 skill 中的 `gh ... --jq` 是 GitHub CLI 内置表达式求值，不依赖系统 `jq`；本 skill 的管道写法 `| jq` 调用的是系统外部命令 `jq`。
+
 ## 0. 何时用哪种模式（决策树）
 
 先看 pending 积压量决定入口模式。这里的 pending 指 candidate 的过审状态（待审），数量上有个坑：`jfox candidates list` 默认分页 50 是上限、不是真实总数，返回 50 就说明是大积压；要看真实数量直接扫 candidate 目录。
