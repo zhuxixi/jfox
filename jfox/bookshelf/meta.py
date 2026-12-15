@@ -15,6 +15,29 @@ from typing import Any, Dict, List, Optional
 
 SCHEMA_VERSION = 1
 _PAGE_FILE_RE = re.compile(r"^p(\d+)\.md$")
+_UNSET = object()
+
+
+def manifest_has_recorded_pages(
+    manifest: Dict[str, Any],
+    *,
+    meta_page_count: Any = _UNSET,
+) -> bool:
+    """判断 manifest 或 meta 是否已记录正页数，用于防止空 pages/ 误清空既有页清单。"""
+    raw_count = manifest.get("page_count")
+    if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count > 0:
+        return True
+    raw_pages = manifest.get("pages")
+    if isinstance(raw_pages, list) and len(raw_pages) > 0:
+        return True
+    if (
+        meta_page_count is not _UNSET
+        and isinstance(meta_page_count, int)
+        and not isinstance(meta_page_count, bool)
+        and meta_page_count > 0
+    ):
+        return True
+    return False
 
 
 def save_json_atomic(path: Path, data: Dict[str, Any]) -> None:
@@ -75,11 +98,13 @@ def detect_manifest_drift(
     manifest: Dict[str, Any],
     actual_pages: List[Dict[str, Any]],
     *,
-    meta_page_count: Optional[Any] = None,
+    meta_page_count: Any = _UNSET,
 ) -> Optional[Dict[str, Any]]:
     """检测 manifest.page_count / len(manifest.pages)（及可选 meta.book.page_count）是否与实际页数漂移。
 
     一致时返回 ``None``；任一不一致时返回结构化漂移摘要。
+    传入 ``meta_page_count=None``（如用户 meta.json 缺少 book.page_count）也会对称判为漂移；
+    仅当未传该参数（默认哨兵 ``_UNSET``）时跳过 meta 校验。
     """
     actual_count = len(actual_pages)
     raw_count = manifest.get("page_count")
@@ -92,7 +117,7 @@ def detect_manifest_drift(
     pages_ok = pages_len == actual_count
 
     meta_ok = True
-    if meta_page_count is not None:
+    if meta_page_count is not _UNSET:
         meta_ok = (
             isinstance(meta_page_count, int)
             and not isinstance(meta_page_count, bool)
@@ -107,7 +132,7 @@ def detect_manifest_drift(
         "manifest_pages_len": pages_len,
         "actual_page_count": actual_count,
     }
-    if meta_page_count is not None:
+    if meta_page_count is not _UNSET:
         drift["meta_page_count"] = meta_page_count
     return drift
 
@@ -251,6 +276,7 @@ __all__ = [
     "BookMeta",
     "build_meta_from_bundle",
     "detect_manifest_drift",
+    "manifest_has_recorded_pages",
     "normalize_user_meta",
     "reconcile_manifest_dict",
     "save_json_atomic",

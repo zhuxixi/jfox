@@ -208,8 +208,11 @@ def test_detect_manifest_drift_and_reconcile():
     bool_count = {**ok_manifest, "page_count": True}
     assert detect_manifest_drift(bool_count, actual) is not None
 
-    # meta.book.page_count 漂移
+    # meta.book.page_count 漂移（含缺失 None 的对称检测）
     assert detect_manifest_drift(ok_manifest, actual, meta_page_count=99) is not None
+    missing_meta_drift = detect_manifest_drift(ok_manifest, actual, meta_page_count=None)
+    assert missing_meta_drift is not None
+    assert missing_meta_drift["meta_page_count"] is None
 
     reconciled = reconcile_manifest_dict(bad_count, actual)
     assert reconciled["slug"] == "s"

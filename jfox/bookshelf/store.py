@@ -18,6 +18,7 @@ from .meta import (
     BookMeta,
     build_meta_from_bundle,
     detect_manifest_drift,
+    manifest_has_recorded_pages,
     normalize_user_meta,
     reconcile_manifest_dict,
     save_json_atomic,
@@ -248,6 +249,13 @@ class BookShelf:
             self._copy_bundle_whitelist(bundle_src, stage / BUNDLE_DIRNAME)
             if reconcile:
                 actual_pages = scan_bundle_pages(stage / BUNDLE_DIRNAME)
+                if not actual_pages and manifest_has_recorded_pages(
+                    manifest, meta_page_count=meta.book.get("page_count")
+                ):
+                    raise InvalidBundleError(
+                        "bundle/pages/ 下未找到任何 pNNN.md 页文件，但 manifest 已记录页数；"
+                        "拒绝 --reconcile 清空页清单，请检查 bundle/pages/ 是否完整"
+                    )
                 reconciled_manifest = reconcile_manifest_dict(manifest, actual_pages)
                 save_json_atomic(stage / BUNDLE_DIRNAME / MANIFEST_FILENAME, reconciled_manifest)
                 meta.book["page_count"] = len(actual_pages)
@@ -315,15 +323,23 @@ class BookShelf:
         bundle_dir = self.book_dir(slug) / BUNDLE_DIRNAME
         actual_pages = scan_bundle_pages(bundle_dir)
 
-        old_page_count = meta.book.get("page_count", 0)
+        old_page_count = meta.book.get("page_count")
         old_manifest_page_count = manifest.get("page_count")
         raw_pages = manifest.get("pages")
         old_manifest_pages_len = len(raw_pages) if isinstance(raw_pages, list) else 0
 
+        if not actual_pages and manifest_has_recorded_pages(
+            manifest, meta_page_count=old_page_count
+        ):
+            raise InvalidBundleError(
+                f"{slug}: bundle/pages/ 下未找到任何 pNNN.md 页文件，但 manifest/meta 已记录页数；"
+                "拒绝清空页清单，请先检查 bundle/pages/ 是否缺失"
+            )
+
         drift = detect_manifest_drift(
             manifest,
             actual_pages,
-            meta_page_count=meta.book.get("page_count"),
+            meta_page_count=old_page_count,
         )
         changed = drift is not None or raw_pages != actual_pages
 

@@ -100,8 +100,7 @@ def add_cmd(
                 original=original,
                 reconcile=reconcile,
             )
-            drift = None if reconcile else shelf.check_manifest_drift(meta.slug)
-            data = {
+            data: Dict[str, Any] = {
                 "success": True,
                 "slug": meta.slug,
                 "title": meta.title,
@@ -110,16 +109,33 @@ def add_cmd(
             }
             if reconcile:
                 data["reconciled"] = True
-            if drift is not None:
-                drift_msg = (
-                    f"manifest 页数与 bundle/pages 实际文件不一致"
-                    f"（manifest.page_count={drift['manifest_page_count']}, "
-                    f"manifest.pages={drift['manifest_pages_len']}, "
-                    f"实际={drift['actual_page_count']}）；"
-                    f"可运行 `jfox bookshelf fix {meta.slug}` 修复"
-                )
-                data["drift"] = drift
-                data["warning"] = drift_msg
+            else:
+                # 只读漂移检查隔离在独立 try 中：书已落盘，告警性检查失败（如页面非 UTF-8）
+                # 绝不能导致已入库的 add 返回 success:false / exit 1。
+                try:
+                    drift = shelf.check_manifest_drift(meta.slug)
+                except (OSError, UnicodeDecodeError, InvalidBundleError, ValueError) as e:
+                    data["warning"] = f"漂移校验失败（书已入库）：{e}"
+                else:
+                    if drift is not None:
+                        if drift["actual_page_count"] == 0:
+                            drift_msg = (
+                                f"manifest 页数与 bundle/pages 实际文件不一致"
+                                f"（manifest.page_count={drift['manifest_page_count']}, "
+                                f"manifest.pages={drift['manifest_pages_len']}, "
+                                f"实际=0）；bundle/pages/ 下未找到任何 pNNN.md 页文件，"
+                                f"请检查 bundle 完整性（不可用 fix 清空页清单）"
+                            )
+                        else:
+                            drift_msg = (
+                                f"manifest 页数与 bundle/pages 实际文件不一致"
+                                f"（manifest.page_count={drift['manifest_page_count']}, "
+                                f"manifest.pages={drift['manifest_pages_len']}, "
+                                f"实际={drift['actual_page_count']}）；"
+                                f"可运行 `jfox bookshelf fix {meta.slug}` 修复"
+                            )
+                        data["drift"] = drift
+                        data["warning"] = drift_msg
     except BookAlreadyExistsError as e:
         _fail(f"书 '{e}' 已存在；用 --force 覆盖重加", output_format)
         return
@@ -131,11 +147,11 @@ def add_cmd(
             "⚠️ 未找到原件文件（仅 bundle 入库，source.original_* 留空）",
             err=True,
         )
-    if "warning" in data:
-        typer.echo(f"⚠️ {data['warning']}", err=True)
     if output_format == "json":
         _emit_json(data)
     else:
+        if "warning" in data:
+            typer.echo(f"⚠️ {data['warning']}", err=True)
         console.print(f"[green]已加入书架[/green] {escape(meta.title)}")
         console.print(f"  slug:  {escape(meta.slug)}")
         console.print(f"  页数:  {meta.book.get('page_count', 0)}")

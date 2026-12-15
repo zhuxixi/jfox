@@ -740,3 +740,52 @@ def test_fix_repairs_drifted_book_and_is_idempotent(tmp_path, make_book_folder):
 
     with pytest.raises(BookNotFoundError):
         shelf.fix("nonexistent-book")
+
+
+def test_fix_and_reconcile_refuse_wiping_manifest_when_pages_dir_missing(
+    tmp_path, make_book_folder
+):
+    """#360 CR：bundle/pages 缺失或空而 manifest 记录 >0 页时，fix 与 add --reconcile 拒绝清零。"""
+    import shutil
+
+    from jfox.bookshelf.store import InvalidBundleError
+
+    shelf = BookShelf(tmp_path)
+    folder = make_book_folder(slug="empty-pages", title="Empty Pages", pages=3)
+    shelf.add(folder, added_at="t1")
+
+    # 删除已入库书的 bundle/pages → fix 必须拒绝覆盖，保留原 manifest
+    shutil.rmtree(shelf.book_dir("empty-pages") / "bundle" / "pages")
+    with pytest.raises(InvalidBundleError, match="拒绝清空"):
+        shelf.fix("empty-pages")
+    assert shelf.read_bundle_manifest("empty-pages")["page_count"] == 3
+    assert shelf.get("empty-pages").book["page_count"] == 3
+
+    # 源文件夹缺 pages/ 时 add --reconcile 也拒绝入库清零
+    bad_src = make_book_folder(slug="bad-reconcile", title="Bad Reconcile", pages=3)
+    shutil.rmtree(bad_src / "bundle" / "pages")
+    with pytest.raises(InvalidBundleError, match="拒绝 --reconcile"):
+        shelf.add(bad_src, reconcile=True, added_at="t2")
+    assert not shelf.exists("bad-reconcile")
+
+
+def test_fix_fills_missing_meta_page_count_from_user_meta(tmp_path, make_book_folder):
+    """#360 CR：用户自带 meta.json 缺 book.page_count 时，check 识别漂移且 fix 补写。"""
+    shelf = BookShelf(tmp_path)
+    folder = make_book_folder(
+        slug="user-meta-no-count",
+        title="Custom Meta",
+        pages=3,
+        with_meta={"title": "Custom Meta", "book": {}},
+    )
+    shelf.add(folder, added_at="t1")
+    drift = shelf.check_manifest_drift("user-meta-no-count")
+    assert drift is not None
+    assert drift["meta_page_count"] is None
+
+    summary = shelf.fix("user-meta-no-count")
+    assert summary["changed"] is True
+    assert summary["old_page_count"] is None
+    assert summary["new_page_count"] == 3
+    assert shelf.get("user-meta-no-count").book["page_count"] == 3
+    assert shelf.check_manifest_drift("user-meta-no-count") is None

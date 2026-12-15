@@ -165,12 +165,13 @@ def test_add_warns_on_drift_and_fix_cli_repairs(cli_fast, make_book_folder):
 
     add_res = cli_fast.run("bookshelf", "add", str(folder))
     assert add_res.success, add_res.stderr
-    assert "jfox bookshelf fix drifted" in add_res.stderr
+    # JSON 模式漂移告警进 JSON warning/drift 字段，不污染 stderr（满足 2>&1 | jq）
+    assert "manifest 页数" not in add_res.stderr
     add_data = add_res.json()
     assert add_data["success"] is True
     assert add_data["page_count"] == 1
     assert add_data["drift"]["actual_page_count"] == 4
-    assert "warning" in add_data
+    assert "jfox bookshelf fix drifted" in add_data["warning"]
 
     fix_res = cli_fast.run("bookshelf", "fix", "drifted")
     assert fix_res.success, fix_res.stderr
@@ -183,6 +184,35 @@ def test_add_warns_on_drift_and_fix_cli_repairs(cli_fast, make_book_folder):
     show_data = cli_fast.run("bookshelf", "show", "drifted").json()
     assert show_data["book"]["page_count"] == 4
     assert len(show_data["pages"]) == 4
+
+
+def test_add_non_utf8_page_does_not_fail_already_ingested_book(cli_fast, make_book_folder):
+    """#360 CR：只读漂移校验遇非 UTF-8 页面只记录 warning，不让已入库的 add 报失败。"""
+    folder = make_book_folder(slug="latin1-book", title="Latin1", pages=2)
+    (folder / "bundle" / "pages" / "p001.md").write_bytes(b"\xff\xfe bad utf8")
+
+    add_res = cli_fast.run("bookshelf", "add", str(folder))
+    assert add_res.success, add_res.stderr
+    data = add_res.json()
+    assert data["success"] is True
+    assert data["slug"] == "latin1-book"
+    assert "漂移校验失败" in data["warning"]
+    assert "漂移校验失败" not in add_res.stderr
+
+
+def test_add_empty_pages_warning_does_not_suggest_fix(cli_fast, make_book_folder):
+    """#360 CR：bundle/pages 缺失致实际页数=0 时，告警不引导用户跑 fix。"""
+    import shutil
+
+    folder = make_book_folder(slug="no-pages", title="No Pages", pages=3)
+    shutil.rmtree(folder / "bundle" / "pages")
+
+    add_res = cli_fast.run("bookshelf", "add", str(folder))
+    assert add_res.success, add_res.stderr
+    data = add_res.json()
+    assert data["drift"]["actual_page_count"] == 0
+    assert "不可用 fix" in data["warning"]
+    assert "jfox bookshelf fix" not in data["warning"]
 
 
 def test_add_reconcile_flag_cli_and_fix_missing(cli_fast, make_book_folder):
