@@ -110,10 +110,11 @@ else:
 
 | 命令 | 成功顶层字段 | 实体位置 | 失败形状 |
 |------|--------------|----------|----------|
-| `bookshelf add ...` | `success, slug, title, page_count, path` | 平铺 | `{success, error}` |
+| `bookshelf add ...` | `success, slug, title, page_count, path`（`--reconcile` 时另带 `reconciled:true`；检测到漂移或校验告警时另带 `warning`，漂移时含 `drift`） | 平铺 | `{success, error}` |
 | `bookshelf list` | `success, books[], total` | 列表 `books` | `{success, error}` |
 | `bookshelf show <slug>` | `success` + `BookMeta.to_dict()` 平铺 + `path, pages[]` | 顶层平铺 | `{success, error}` |
 | `bookshelf show <slug> --page N` | `success, slug, page, content` | 平铺 | `{success, error}` |
+| `bookshelf fix <slug>` | `success, slug, old_page_count, new_page_count, old_manifest_page_count, old_manifest_pages_len, changed` | 平铺 | `{success, error}` |
 | `bookshelf remove <slug>` | `success, slug, removed`（用户取消时 `removed:false`，仍 `success:true`） | 平铺 | `{success, error}` |
 
 ### auto-summary

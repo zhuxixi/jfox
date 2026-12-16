@@ -102,7 +102,7 @@ def test_bookshelf_help_registered(cli_fast):
     )
     assert result.returncode == 0
     stdout = result.stdout
-    for cmd in ("add", "list", "show", "remove"):
+    for cmd in ("add", "list", "show", "fix", "remove"):
         assert cmd in stdout
 
 
@@ -150,3 +150,91 @@ def test_emit_json_long_path_not_wrapped(capsys):
     out = capsys.readouterr().out
     data = _stdjson.loads(out)  # 不应抛 JSONDecodeError
     assert data["path"] == long_path
+
+
+def test_add_warns_on_drift_and_fix_cli_repairs(cli_fast, make_book_folder):
+    """#360：CLI add 检测到 manifest 漂移时输出 warning + drift；fix 修复后 show/list 恢复准确。"""
+    import json as _stdjson
+
+    folder = make_book_folder(slug="drifted", title="Drifted Book", pages=4)
+    manifest_path = folder / "bundle" / "manifest.json"
+    manifest = _stdjson.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["page_count"] = 1
+    manifest["pages"] = manifest["pages"][:1]
+    manifest_path.write_text(_stdjson.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    add_res = cli_fast.run("bookshelf", "add", str(folder))
+    assert add_res.success, add_res.stderr
+    # JSON 模式漂移告警进 JSON warning/drift 字段，不污染 stderr（满足 2>&1 | jq）
+    assert "manifest 页数" not in add_res.stderr
+    add_data = add_res.json()
+    assert add_data["success"] is True
+    assert add_data["page_count"] == 1
+    assert add_data["drift"]["actual_page_count"] == 4
+    assert "jfox bookshelf fix drifted" in add_data["warning"]
+
+    fix_res = cli_fast.run("bookshelf", "fix", "drifted")
+    assert fix_res.success, fix_res.stderr
+    fix_data = fix_res.json()
+    assert fix_data["success"] is True
+    assert fix_data["old_page_count"] == 1
+    assert fix_data["new_page_count"] == 4
+    assert fix_data["changed"] is True
+
+    show_data = cli_fast.run("bookshelf", "show", "drifted").json()
+    assert show_data["book"]["page_count"] == 4
+    assert len(show_data["pages"]) == 4
+
+
+def test_add_non_utf8_page_does_not_fail_already_ingested_book(cli_fast, make_book_folder):
+    """#360 CR：只读漂移校验遇非 UTF-8 页面只记录 warning，不让已入库的 add 报失败。"""
+    folder = make_book_folder(slug="latin1-book", title="Latin1", pages=2)
+    (folder / "bundle" / "pages" / "p001.md").write_bytes(b"\xff\xfe bad utf8")
+
+    add_res = cli_fast.run("bookshelf", "add", str(folder))
+    assert add_res.success, add_res.stderr
+    data = add_res.json()
+    assert data["success"] is True
+    assert data["slug"] == "latin1-book"
+    assert "漂移校验失败" in data["warning"]
+    assert "漂移校验失败" not in add_res.stderr
+
+
+def test_add_empty_pages_warning_omits_fix_hint(cli_fast, make_book_folder):
+    """#360 CR：bundle/pages 缺失致实际页数=0 时，告警不引导用户跑 fix。"""
+    import shutil
+
+    folder = make_book_folder(slug="no-pages", title="No Pages", pages=3)
+    shutil.rmtree(folder / "bundle" / "pages")
+
+    add_res = cli_fast.run("bookshelf", "add", str(folder))
+    assert add_res.success, add_res.stderr
+    data = add_res.json()
+    assert data["drift"]["actual_page_count"] == 0
+    assert "不可用 fix" in data["warning"]
+    assert "jfox bookshelf fix" not in data["warning"]
+
+
+def test_add_reconcile_flag_cli_and_fix_missing(cli_fast, make_book_folder):
+    """#360：add --reconcile 入库即修平不报漂移；fix 不存在 slug 返回结构化失败。"""
+    import json as _stdjson
+
+    folder = make_book_folder(slug="reconciled-book", title="Reconciled", pages=3)
+    manifest_path = folder / "bundle" / "manifest.json"
+    manifest = _stdjson.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["page_count"] = 1
+    manifest["pages"] = manifest["pages"][:1]
+    manifest_path.write_text(_stdjson.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    add_res = cli_fast.run("bookshelf", "add", str(folder), "--reconcile")
+    assert add_res.success, add_res.stderr
+    data = add_res.json()
+    assert data["success"] is True
+    assert data["page_count"] == 3
+    assert data["reconciled"] is True
+    assert "drift" not in data
+
+    missing_res = cli_fast.run("bookshelf", "fix", "nope-missing")
+    assert not missing_res.success
+    err = missing_res.json()
+    assert err is not None and err["success"] is False

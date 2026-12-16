@@ -14,7 +14,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .meta import BookMeta, build_meta_from_bundle, normalize_user_meta
+from .meta import (
+    BookMeta,
+    build_meta_from_bundle,
+    detect_manifest_drift,
+    manifest_has_recorded_pages,
+    normalize_user_meta,
+    reconcile_manifest_dict,
+    save_json_atomic,
+    scan_bundle_pages,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +158,7 @@ class BookShelf:
         force: bool = False,
         original: Optional[str] = None,
         added_at: Optional[str] = None,
+        reconcile: bool = False,
     ) -> BookMeta:
         """把 scan2book bundle 文件夹加入书架。
 
@@ -237,6 +247,18 @@ class BookShelf:
             self.root.mkdir(parents=True, exist_ok=True)
             stage.mkdir(parents=True)
             self._copy_bundle_whitelist(bundle_src, stage / BUNDLE_DIRNAME)
+            if reconcile:
+                actual_pages = scan_bundle_pages(stage / BUNDLE_DIRNAME)
+                if not actual_pages and manifest_has_recorded_pages(
+                    manifest, meta_page_count=meta.book.get("page_count")
+                ):
+                    raise InvalidBundleError(
+                        "bundle/pages/ 下未找到任何 pNNN.md 页文件，但 manifest 已记录页数；"
+                        "拒绝 --reconcile 清空页清单，请检查 bundle/pages/ 是否完整"
+                    )
+                reconciled_manifest = reconcile_manifest_dict(manifest, actual_pages)
+                save_json_atomic(stage / BUNDLE_DIRNAME / MANIFEST_FILENAME, reconciled_manifest)
+                meta.book["page_count"] = len(actual_pages)
             if original_file and orig_src_path is not None:
                 shutil.copy2(str(orig_src_path), str(stage / original_file))
             meta.save(stage / META_FILENAME)
@@ -281,6 +303,60 @@ class BookShelf:
             self._remove_consumed_sources(bundle_src, safe_orig, layout)
 
         return meta
+
+    def check_manifest_drift(self, slug: str) -> Optional[Dict[str, Any]]:
+        """只读校验已入库书籍的 manifest / meta 页数是否与 bundle/pages/ 实际文件一致。"""
+        meta = self.get(slug)
+        manifest = self.read_bundle_manifest(slug)
+        bundle_dir = self.book_dir(slug) / BUNDLE_DIRNAME
+        actual_pages = scan_bundle_pages(bundle_dir)
+        return detect_manifest_drift(
+            manifest,
+            actual_pages,
+            meta_page_count=meta.book.get("page_count"),
+        )
+
+    def fix(self, slug: str) -> Dict[str, Any]:
+        """从 bundle/pages/*.md 与 bundle/images/* 重算页数并原子修复 manifest.json 与 meta.json。"""
+        meta = self.get(slug)
+        manifest = self.read_bundle_manifest(slug)
+        bundle_dir = self.book_dir(slug) / BUNDLE_DIRNAME
+        actual_pages = scan_bundle_pages(bundle_dir)
+
+        old_page_count = meta.book.get("page_count")
+        old_manifest_page_count = manifest.get("page_count")
+        raw_pages = manifest.get("pages")
+        old_manifest_pages_len = len(raw_pages) if isinstance(raw_pages, list) else 0
+
+        if not actual_pages and manifest_has_recorded_pages(
+            manifest, meta_page_count=old_page_count
+        ):
+            raise InvalidBundleError(
+                f"{slug}: bundle/pages/ 下未找到任何 pNNN.md 页文件，但 manifest/meta 已记录页数；"
+                "拒绝清空页清单，请先检查 bundle/pages/ 是否缺失"
+            )
+
+        drift = detect_manifest_drift(
+            manifest,
+            actual_pages,
+            meta_page_count=old_page_count,
+        )
+        changed = drift is not None or raw_pages != actual_pages
+
+        if changed:
+            reconciled = reconcile_manifest_dict(manifest, actual_pages)
+            save_json_atomic(bundle_dir / MANIFEST_FILENAME, reconciled)
+            meta.book["page_count"] = len(actual_pages)
+            meta.save(self.meta_path(slug))
+
+        return {
+            "slug": slug,
+            "old_page_count": old_page_count,
+            "new_page_count": len(actual_pages),
+            "old_manifest_page_count": old_manifest_page_count,
+            "old_manifest_pages_len": old_manifest_pages_len,
+            "changed": changed,
+        }
 
     def remove(self, slug: str) -> None:
         d = self.book_dir(slug)

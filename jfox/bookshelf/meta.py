@@ -8,11 +8,144 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 SCHEMA_VERSION = 1
+_PAGE_FILE_RE = re.compile(r"^p(\d+)\.md$")
+_UNSET = object()
+
+
+def manifest_has_recorded_pages(
+    manifest: Dict[str, Any],
+    *,
+    meta_page_count: Any = _UNSET,
+) -> bool:
+    """判断 manifest 或 meta 是否已记录正页数，用于防止空 pages/ 误清空既有页清单。"""
+    raw_count = manifest.get("page_count")
+    if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count > 0:
+        return True
+    raw_pages = manifest.get("pages")
+    if isinstance(raw_pages, list) and len(raw_pages) > 0:
+        return True
+    if (
+        meta_page_count is not _UNSET
+        and isinstance(meta_page_count, int)
+        and not isinstance(meta_page_count, bool)
+        and meta_page_count > 0
+    ):
+        return True
+    return False
+
+
+def save_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+    """将 dict 原子写入 JSON 文件（tmp + os.replace，中断不留半截文件）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def scan_bundle_pages(bundle_dir: Path) -> List[Dict[str, Any]]:
+    """扫描 bundle/pages/pNNN.md 与 bundle/images/，按 scan2book 口径重建 pages 列表。
+
+    规则：
+    - 仅匹配 ``^p(\\d+)\\.md$`` 且为普通非软链文件，按整数页号升序排列；
+    - 相对路径统一使用正斜杠（``pages/...``、``images/...``）；
+    - ``chars = len(md 原文)``，与 scan2book 保持一致；
+    - 无对应图片时 ``image=None, has_image=False``。
+    """
+    pages_dir = bundle_dir / "pages"
+    if not pages_dir.is_dir():
+        return []
+
+    images_by_stem: Dict[str, str] = {}
+    images_dir = bundle_dir / "images"
+    if images_dir.is_dir():
+        for img in sorted(images_dir.iterdir(), key=lambda p: p.name.lower()):
+            if img.is_file() and not img.is_symlink():
+                images_by_stem.setdefault(img.stem, img.name)
+
+    matched: List[tuple[int, Path]] = []
+    for entry in pages_dir.iterdir():
+        if not entry.is_file() or entry.is_symlink():
+            continue
+        m = _PAGE_FILE_RE.match(entry.name)
+        if m:
+            matched.append((int(m.group(1)), entry))
+
+    matched.sort(key=lambda item: (item[0], item[1].name))
+
+    result: List[Dict[str, Any]] = []
+    for page_num, md_file in matched:
+        text = md_file.read_text(encoding="utf-8")
+        img_name = images_by_stem.get(md_file.stem) or images_by_stem.get(f"p{page_num:03d}")
+        result.append(
+            {
+                "page": page_num,
+                "md": f"pages/{md_file.name}",
+                "image": f"images/{img_name}" if img_name else None,
+                "chars": len(text),
+                "has_image": img_name is not None,
+            }
+        )
+    return result
+
+
+def detect_manifest_drift(
+    manifest: Dict[str, Any],
+    actual_pages: List[Dict[str, Any]],
+    *,
+    meta_page_count: Any = _UNSET,
+) -> Optional[Dict[str, Any]]:
+    """检测 manifest.page_count / len(manifest.pages)（及可选 meta.book.page_count）是否与实际页数漂移。
+
+    一致时返回 ``None``；任一不一致时返回结构化漂移摘要。
+    传入 ``meta_page_count=None``（如用户 meta.json 缺少 book.page_count）也会对称判为漂移；
+    仅当未传该参数（默认哨兵 ``_UNSET``）时跳过 meta 校验。
+    """
+    actual_count = len(actual_pages)
+    raw_count = manifest.get("page_count")
+    count_ok = (
+        isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count == actual_count
+    )
+
+    raw_pages = manifest.get("pages")
+    pages_len: Optional[int] = len(raw_pages) if isinstance(raw_pages, list) else None
+    pages_ok = pages_len == actual_count
+
+    meta_ok = True
+    if meta_page_count is not _UNSET:
+        meta_ok = (
+            isinstance(meta_page_count, int)
+            and not isinstance(meta_page_count, bool)
+            and meta_page_count == actual_count
+        )
+
+    if count_ok and pages_ok and meta_ok:
+        return None
+
+    drift: Dict[str, Any] = {
+        "manifest_page_count": raw_count,
+        "manifest_pages_len": pages_len,
+        "actual_page_count": actual_count,
+    }
+    if meta_page_count is not _UNSET:
+        drift["meta_page_count"] = meta_page_count
+    return drift
+
+
+def reconcile_manifest_dict(
+    manifest: Dict[str, Any],
+    actual_pages: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """保留原 manifest 其他字段，返回更新了 page_count 与 pages 的新 dict。"""
+    updated = dict(manifest)
+    updated["page_count"] = len(actual_pages)
+    updated["pages"] = list(actual_pages)
+    return updated
 
 
 @dataclass
@@ -46,10 +179,7 @@ class BookMeta:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
 
     def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(self.to_json(), encoding="utf-8")
-        os.replace(tmp, path)  # 原子替换，中断不留半截 meta.json
+        save_json_atomic(path, self.to_dict())
 
     @classmethod
     def load(cls, path: Path) -> "BookMeta":
@@ -145,5 +275,10 @@ __all__ = [
     "SCHEMA_VERSION",
     "BookMeta",
     "build_meta_from_bundle",
+    "detect_manifest_drift",
+    "manifest_has_recorded_pages",
     "normalize_user_meta",
+    "reconcile_manifest_dict",
+    "save_json_atomic",
+    "scan_bundle_pages",
 ]
