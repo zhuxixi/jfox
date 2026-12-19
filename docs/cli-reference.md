@@ -511,6 +511,8 @@ jfox check [OPTIONS]
 | Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
 |---|---|---|---|---|---|---|---|
 | `clean` | `--clean` | BOOL | no | `false` | — | no | yes |
+| `links` | `--links` | BOOL | no | `false` | — | no | yes |
+| `suggest_fix` | `--suggest-fix` | BOOL | no | `false` | — | no | yes |
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |

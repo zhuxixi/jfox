@@ -91,6 +91,7 @@ Notes are Markdown files with YAML frontmatter stored under `~/.zettelkasten/<kb
 | `vector_store.py` | ChromaDB vector store for semantic search；批量读 `get_all_embeddings()` 走复制前后清单校验一致的只读快照副本而非活库（Chroma 只读集合也会写 SQLite），失败抛 `VectorStoreReadError`（#407）；#609 起检索路径上 Chroma 句柄失效抛 `VectorStoreUnavailableError`（不再吞成空结果），#611/#662 起 daemon 侧先 `reopen()`（局部构建→锁内原子交换→锁外关旧句柄）重试一次、仍失效才映射 500 促客户端回退本地 |
 | `graph.py` | NetworkX knowledge graph from links/backlinks |
 | `redirect.py` | 笔记重定向 + delete 入链保护（#435/#449）：`jfox redirect OLD_ID KEEP_ID` 批量改写引用（frontmatter+正文，保留 alias/anchor，跳过 code fence/HTML 注释，非 dry-run 后验证无残留 OLD 引用）；`jfox delete` 默认拒绝删除被引用笔记，`--allow-dangling` 放行 |
+| `link_check.py` | 只读悬空 wiki-link 体检与分型（#573）：`jfox check --links`（可选 `--suggest-fix`）复用 `_strip_wiki_link_exclusions`/`split_wiki_target`/`resolve_link_target` 统一口径，自述索引 vs 磁盘口径，按 `hash_truncation`/`ellipsis_truncation`/`slug_drift`/`typo_or_punctuation`/`missing` 五类分型并输出只读修复建议 |
 | `template.py` / `template_cli.py` | Jinja2 template system for structured note creation |
 | `performance.py` | Batch processing and model caching |
 

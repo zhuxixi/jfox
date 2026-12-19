@@ -58,7 +58,7 @@ else:
 | `kb <action>` | `list`：`success, current, knowledge_bases[]`；`create/switch/use/remove/delete/rename`：`success, message`；`current/info`：`success, name, path, total_notes, by_type, created, last_used, description, is_current` | 平铺实体 | `{success, error}`（错误分支需显式 `--json` 开启，见特殊语义说明） |
 | `ingest-log` | `success, repo_path, commits_extracted, imported, failed, total`（空仓库带 `message`） | 平铺计数 | `{success, error}`；缺语义组件拒绝：`{success, code:"embed_dependency_missing", error}`（#519） |
 | `bulk-import` | `success, imported, failed, total`（`--json` 默认开启） | 平铺计数 | `{success, error}`；缺语义组件拒绝：`{success, code:"embed_dependency_missing", error}`（#519） |
-| `check` | `success, total, issues[{file,issue,size}]`（发现 issue 时退出码 1，见特殊语义说明） | 列表 `issues` | `{success, error}` |
+| `check` | `success, total, issues[{file,issue,size}]`（`--links` 报告模式：`success, scope{note_source,notes_scanned,disk_notes_total,exclusions,resolution_rules,self_links_filtered}, total_references, resolved_references, dangling_targets_count, dangling_references_count, by_category, dangling_targets[{target,count,referencing_ids,category,suggested_target,suggested_target_id}]`，加 `--suggest-fix` 另附 `suggestions[]`；发现问题时退出码 1，见特殊语义说明） | 列表 `issues` / `dangling_targets` | `{success, error}` |
 | `update` | `success, method, previous_version, current_version, already_latest, command, output, stderr, error`（成功时 `error` 为空串）+ dev 分支 `message` | 平铺 | 同形状 `success:false` |
 | `redirect` | `success, old_id, keep_id, files_changed, frontmatter_links_updated, body_links_updated, backlinks_updated, conflicts[], unreadable_files[], errors[], verification_passed[, dry_run]` | 平铺计数 + 列表 | `{success, error, errors[], conflicts[], unreadable_files[], verification_passed}`（`error` 为首条错误 / 冲突或不可读文件计数摘要 / 验证未通过提示） |
 | `config` | 无 JSON 输出（console） | — | — |
@@ -154,7 +154,7 @@ else:
 
 以下行为是**有意设计**，调用方按此理解：
 
-1. **`check` 报告语义**：`check --json` 发现问题时输出 `success:true`（命令本身执行成功、报告有效）+ 非空 `issues[]`，同时退出码 1。分流以 `success` 为准；`issues` 非空表示「检查发现了待处理问题」。
+1. **`check` 报告语义**：`check --json`（含 `check --links --json`）发现问题时输出 `success:true`（命令本身执行成功、报告有效）+ 非空 `issues[]` / `dangling_targets[]`，同时退出码 1。分流以 `success` 为准；列表非空表示「检查发现了待处理问题」。
 2. **`auto-summary run` 计数语义**：顶层 `success:true` 表示本轮调度执行完成并产出报告；单条会话的处理结果看 `succeeded`（int 计数）、`failed`、`items[]`。`success:true` 不代表所有条目都成功。
 3. **`index verify` 的 `success`**：表示「校验过程本身无执行错误」（如目录不可读）；索引数据是否健康看透传的 `healthy` 字段。`success:true, healthy:false` = 命令成功执行且发现数据不一致。
 4. **`backup verify` 的 `success` 与 `ok`**：同值。`ok` 是本轮统一前的原始字段，为兼容保留；新代码请读 `success`。
