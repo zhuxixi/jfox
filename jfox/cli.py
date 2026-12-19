@@ -5178,8 +5178,8 @@ def update(
             err_msg = "--timeout 必须是大于 0 的有限数值"
             if output_format == "json":
                 print(output_json({"success": False, "error": err_msg}))
-            else:
-                console.print(f"[red]X[/red] Error: {err_msg}")
+                raise typer.Exit(1)
+            console.print(f"[red]X[/red] Error: {err_msg}")
             raise typer.Exit(2)
 
         # table 模式：升级前打印进度提示，并流式透传子进程输出（设计见

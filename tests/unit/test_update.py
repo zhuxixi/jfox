@@ -1536,7 +1536,7 @@ class TestUpdateTimeoutAndBytesNormalization:
         assert mock_pump.call_args.kwargs["max_timeout"] == _UPGRADE_TOTAL_TIMEOUT
 
     def test_cli_timeout_option_forwarded_and_validated(self):
-        """--timeout 正数透传给 _run_upgrade；<= 0 或 nan 拒绝并返回退出码 2"""
+        """--timeout 正数透传给 _run_upgrade；<= 0 或 nan 在 table 返回 2、在 --json 返回 1"""
         with patch("jfox.cli._detect_install_method", return_value="uv"):
             with patch("jfox.__version__", "1.0.0"):
                 with patch(
@@ -1551,12 +1551,12 @@ class TestUpdateTimeoutAndBytesNormalization:
         assert bad_table.exit_code == 2
 
         bad_json = runner.invoke(app, ["update", "--json", "--timeout", "-10"])
-        assert bad_json.exit_code == 2
+        assert bad_json.exit_code == 1
         data = json.loads(bad_json.output)
         assert data["success"] is False
         assert "--timeout" in data["error"]
 
         bad_nan = runner.invoke(app, ["update", "--json", "--timeout", "nan"])
-        assert bad_nan.exit_code == 2
+        assert bad_nan.exit_code == 1
         data_nan = json.loads(bad_nan.output)
         assert data_nan["success"] is False
