@@ -11,12 +11,13 @@ import shutil
 import site
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import warnings
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import yaml
 
@@ -4788,8 +4789,30 @@ def _run_upgrade(
     return {"stdout": output, "stderr": ""}
 
 
+_VERSION_LINE_RE = re.compile(r"^jfox\s+(\S+)$")
+
+
+def _build_version_probe_env(base_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """构造版本探测子进程环境：剔除 PYTHONPATH 并启用 PYTHONSAFEPATH，防本地源码包遮蔽。"""
+    source = os.environ if base_env is None else base_env
+    probe_env = {k: v for k, v in source.items() if k.upper() != "PYTHONPATH"}
+    probe_env["PYTHONSAFEPATH"] = "1"
+    return probe_env
+
+
+def _parse_installed_version_output(stdout: str) -> Optional[str]:
+    """从 `jfox --version` 输出中提取版本号；空输出或无匹配版本行返回 None。"""
+    if not stdout:
+        return None
+    for line in reversed(stdout.splitlines()):
+        match = _VERSION_LINE_RE.match(line.strip())
+        if match:
+            return match.group(1)
+    return None
+
+
 def _get_installed_version() -> str:
-    """调用 jfox --version 获取升级后版本"""
+    """调用 jfox --version 获取升级后版本（隔离 cwd 与 PYTHONPATH，避免被本地源码遮蔽）"""
     # 优先使用同一个 Python 解释器，避免 PATH 中其他 jfox 造成误判
     candidates = [
         [sys.executable, "-m", "jfox", "--version"],
@@ -4798,27 +4821,44 @@ def _get_installed_version() -> str:
     if jfox_exe:
         candidates.append([jfox_exe, "--version"])
 
-    for cmd in candidates:
-        try:
-            result = subprocess.run(
-                cmd,
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-            )
-            return result.stdout.strip().replace("jfox ", "")
-        except (
-            subprocess.CalledProcessError,
-            subprocess.TimeoutExpired,
-            FileNotFoundError,
-            OSError,
-            UnicodeDecodeError,
-        ):
-            continue
-    return "unknown"
+    probe_env = _build_version_probe_env()
+    temp_dir: Optional[tempfile.TemporaryDirectory] = None
+    try:
+        temp_dir = tempfile.TemporaryDirectory(prefix="jfox-version-probe-")
+        neutral_cwd = temp_dir.name
+    except OSError:
+        neutral_cwd = str(Path(sys.executable).resolve().parent)
+
+    try:
+        for cmd in candidates:
+            try:
+                result = subprocess.run(
+                    cmd,
+                    check=True,
+                    capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                    cwd=neutral_cwd,
+                    env=probe_env,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                )
+                version = _parse_installed_version_output(result.stdout)
+                if version:
+                    return version
+            except (
+                subprocess.CalledProcessError,
+                subprocess.TimeoutExpired,
+                FileNotFoundError,
+                OSError,
+                UnicodeDecodeError,
+            ):
+                continue
+        return "unknown"
+    finally:
+        if temp_dir is not None:
+            temp_dir.cleanup()
 
 
 def _update_impl(
@@ -4960,6 +5000,12 @@ def update(
                     if result.get("already_latest"):
                         console.print(
                             f"[green]当前已是最新版本: {result['current_version']}[/green]"
+                        )
+                    elif result.get("current_version") == "unknown":
+                        console.print(
+                            f"[yellow]升级命令已执行，但无法确认升级后版本"
+                            f"（原版本: {result['previous_version']}），"
+                            f"请运行 jfox --version 确认[/yellow]"
                         )
                     else:
                         console.print(

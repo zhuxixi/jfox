@@ -20,6 +20,7 @@ from typer.testing import CliRunner
 from jfox.cli import (
     _UPGRADE_SENTINEL,
     _UPGRADE_STREAM_PREFIX,
+    _build_version_probe_env,
     _detect_install_method,
     _error_summary_from_output,
     _format_heartbeat,
@@ -27,6 +28,7 @@ from jfox.cli import (
     _get_installed_version,
     _is_pipx_installation,
     _is_uv_tool_installation,
+    _parse_installed_version_output,
     _path_has_contiguous_parts,
     _pump_upgrade_output,
     _run_upgrade,
@@ -702,6 +704,22 @@ class TestUpdateCommand:
                     assert "network error" in result.output
                     assert "uv tool upgrade jfox-cli" in result.output
 
+    def test_table_output_unknown_version_does_not_claim_upgraded(self):
+        """探测版本为 unknown 时不应虚报「升级完成」，应提示手动复核"""
+        with patch("jfox.cli._detect_install_method", return_value="uv"):
+            with patch("jfox.__version__", "1.16.1"):
+                with patch(
+                    "jfox.cli._run_upgrade",
+                    return_value={"stdout": "Upgraded", "stderr": ""},
+                ):
+                    with patch("jfox.cli._get_installed_version", return_value="unknown"):
+                        result = runner.invoke(app, ["update"])
+                        assert result.exit_code == 0
+                        out = _strip_ansi(result.output)
+                        assert "升级完成" not in out
+                        assert "无法确认升级后版本" in out
+                        assert "1.16.1" in out
+
     def test_json_output_already_latest(self):
         """已是最新版本时 --json 输出包含 already_latest"""
         with patch("jfox.cli._detect_install_method", return_value="uv"):
@@ -760,10 +778,31 @@ class TestUpdateCommand:
 
 
 class TestGetInstalledVersion:
-    """_get_installed_version 测试"""
+    """_get_installed_version 与纯函数辅助测试"""
 
-    def test_prefers_sys_executable_module(self):
-        """优先使用 sys.executable -m jfox --version"""
+    def test_build_version_probe_env_strips_pythonpath_and_sets_safepath(self):
+        """剔除各种大小写 PYTHONPATH 并设置 PYTHONSAFEPATH=1，不修改原字典"""
+        original = {"PATH": "/usr/bin", "PYTHONPATH": "/repo", "PythonPath": "/repo2"}
+        probe = _build_version_probe_env(original)
+        assert "PYTHONPATH" not in probe
+        assert "PythonPath" not in probe
+        assert probe["PYTHONSAFEPATH"] == "1"
+        assert probe["PATH"] == "/usr/bin"
+        # 不修改调用方传入字典
+        assert original["PYTHONPATH"] == "/repo"
+
+    def test_parse_installed_version_output_handles_normal_warnings_and_empty(self):
+        """正常输出、带前置警告行与空/异常输出均正确解析"""
+        assert _parse_installed_version_output("jfox 1.20.0\n") == "1.20.0"
+        assert _parse_installed_version_output("UserWarning: something\njfox 1.20.0\n") == "1.20.0"
+        assert _parse_installed_version_output("") is None
+        assert _parse_installed_version_output("   \n") is None
+        assert _parse_installed_version_output("unexpected output\n") is None
+
+    def test_prefers_sys_executable_module_in_isolated_cwd(self, tmp_path, monkeypatch):
+        """优先使用 sys.executable -m jfox --version，且传入中立 cwd、净化 env 与 DEVNULL"""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PYTHONPATH", str(tmp_path))
         with patch("jfox.cli.sys.executable", "/usr/bin/python3"):
             with patch("jfox.cli.shutil.which", return_value="/usr/local/bin/jfox"):
                 with patch("jfox.cli.subprocess.run") as mock_run:
@@ -777,6 +816,11 @@ class TestGetInstalledVersion:
                         "jfox",
                         "--version",
                     ]
+                    kwargs = mock_run.call_args.kwargs
+                    assert kwargs["cwd"] != str(tmp_path)
+                    assert kwargs["stdin"] == subprocess.DEVNULL
+                    assert "PYTHONPATH" not in kwargs["env"]
+                    assert kwargs["env"]["PYTHONSAFEPATH"] == "1"
 
     def test_falls_back_to_path_jfox(self):
         """sys.executable 方式失败时回退到 PATH 中的 jfox"""
@@ -791,6 +835,27 @@ class TestGetInstalledVersion:
                     assert version == "1.2.0"
                     assert mock_run.call_count == 2
 
+    def test_empty_stdout_falls_back_to_next_candidate(self):
+        """首个候选返回空输出时不返回空串，继续回退到下一个候选"""
+        with patch("jfox.cli.sys.executable", "/usr/bin/python3"):
+            with patch("jfox.cli.shutil.which", return_value="/usr/local/bin/jfox"):
+                with patch("jfox.cli.subprocess.run") as mock_run:
+                    mock_run.side_effect = [
+                        type("obj", (object,), {"stdout": "   \n"})(),
+                        type("obj", (object,), {"stdout": "jfox 1.3.0\n"})(),
+                    ]
+                    assert _get_installed_version() == "1.3.0"
+                    assert mock_run.call_count == 2
+
+    def test_tempdir_oserror_falls_back_to_executable_parent(self):
+        """TemporaryDirectory 抛出 OSError 时回退到解释器目录而不崩溃"""
+        with patch("jfox.cli.sys.executable", "/opt/venv/bin/python3"):
+            with patch("jfox.cli.tempfile.TemporaryDirectory", side_effect=OSError("read-only")):
+                with patch("jfox.cli.subprocess.run") as mock_run:
+                    mock_run.return_value.stdout = "jfox 1.4.0\n"
+                    assert _get_installed_version() == "1.4.0"
+                    assert mock_run.call_args.kwargs["cwd"].endswith("bin")
+
     def test_returns_unknown_when_all_fail(self):
         """所有方式均失败时返回 unknown"""
         with patch("jfox.cli.sys.executable", "/usr/bin/python3"):
@@ -800,6 +865,36 @@ class TestGetInstalledVersion:
                     side_effect=subprocess.CalledProcessError(1, ["python3"]),
                 ):
                     assert _get_installed_version() == "unknown"
+
+    def test_real_subprocess_resists_cwd_shadowing_and_pythonpath(self, tmp_path, monkeypatch):
+        """真实子进程回归：cwd 含假 jfox(9.9.9) 且 PYTHONPATH 指向该目录时仍读到真实安装版"""
+        import sys as _sys
+
+        import jfox
+
+        fake_repo = tmp_path / "fake-jfox-repo"
+        fake_pkg = fake_repo / "jfox"
+        fake_pkg.mkdir(parents=True)
+        (fake_pkg / "__init__.py").write_text('__version__ = "9.9.9"\n', encoding="utf-8")
+        (fake_pkg / "__main__.py").write_text('print("jfox 9.9.9")\n', encoding="utf-8")
+
+        # 先验证未隔离时确实会被假包遮蔽（确保测试有效复现 #555）
+        unisolated = subprocess.run(
+            [_sys.executable, "-m", "jfox", "--version"],
+            cwd=str(fake_repo),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        assert unisolated.stdout.strip() == "jfox 9.9.9"
+
+        monkeypatch.chdir(fake_repo)
+        monkeypatch.setenv("PYTHONPATH", str(fake_repo))
+
+        detected = _get_installed_version()
+        assert detected != "9.9.9"
+        assert detected == jfox.__version__
 
 
 class TestStreamingUpgrade:
