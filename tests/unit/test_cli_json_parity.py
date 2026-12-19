@@ -62,7 +62,7 @@ class TestRetrievalJsonItem:
 class TestLinkHintJsonPayload:
     """_build_suggest_links_payload 纯函数与两命令同构性测试"""
 
-    def test_payload_exposes_results_and_suggestions_aliases(self):
+    def test_payload_exposes_results_and_link_hint_aliases(self):
         from jfox.cli import _build_suggest_links_payload
 
         items = [

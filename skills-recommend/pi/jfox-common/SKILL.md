@@ -116,12 +116,12 @@ jfox status --json                  # 当前知识库状态
 
 - 所有命令均支持 `--kb <name>` 指定目标知识库，省略时使用当前默认知识库
 - 大部分命令支持 `--format json` 输出 JSON，也可使用快捷方式 `--json`（两者等价）。下文示例统一使用 `--json`。`jfox show` 默认输出原始 Markdown，加 `--json` 输出结构化字段（content/content_body/tags/links/backlinks 等）
-- **JSON 解析与 `jq` 约定（#502 / #560）**：所有 `--json` 顶层都是含布尔字段 `"success": true/false` 的 JSON 对象，**禁止对顶层直接用 `.[]`**（会命中 `success` 报 `Cannot index boolean`）。`jfox search --json` 与 `jfox suggest-links --json` 均支持同构的 `.results[]`（及条目顶层 `.id` / `.title` / `.type` / `.score`），权威 `jq` 模板：
+- **JSON 解析与 `jq` 约定（#502 / #560）**：所有 `--json` 顶层都是含布尔字段 `"success": true/false` 的 JSON 对象，**禁止对顶层直接用 `.[]`**（会命中 `success` 报 `Cannot index boolean`）。`jfox search --json` 与 `jfox suggest-links --json` 均支持同构的 `.results[]`（及条目顶层 `.id` / `.title` / `.type` / `.score`）。注意 `suggest-links` 的 `semantic`（cosine）与 `keyword`（0.3–0.6 合成分）量纲不同，勿用统一 `select(.score >= 0.6)` 过滤，应直接依赖命令自带的 `--threshold` 或按 `match_type` 分流：
 
 ```bash
 # search 与 suggest-links 共用同一套 jq（suggest-links 也保留 .suggestions[] 兼容）
 jfox search "关键词" --type permanent --json | jq -r '.results[] | "\(.id)\t\(.title)\t\(.score)"'
-jfox suggest-links "内容摘要" --json | jq -r '.results[] | select(.score >= 0.6) | "\(.id)\t\(.title)\t\(.match_type)\t\(.score)"'
+jfox suggest-links "内容摘要" --json | jq -r '.results[] | "\(.id)\t\(.title)\t\(.match_type)\t\(.score)"'
 ```
 
 - 长内容或含特殊字符时，使用 `--content-file <path>` 从文件读取；`--content-file -` 表示从 stdin 读取，可避免 shell 转义问题
