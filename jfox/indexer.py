@@ -40,19 +40,22 @@ class IndexStats:
 
 @dataclass
 class RepairPlan:
-    """#387 增量修复计划：由 verify 差集分类得出，纯数据，不含 IO。"""
+    """#387/#616 增量修复计划：由 verify 差集分类得出，纯数据，不含 IO。"""
 
-    to_index: List[str] = field(default_factory=list)  # 需重嵌的 note id
-    to_remove: List[str] = field(default_factory=list)  # 需删除的孤儿 id
+    to_index: List[str] = field(default_factory=list)  # 需重嵌的 note id（向量缺失）
+    to_remove: List[str] = field(default_factory=list)  # 需删除的向量孤儿 id
     skipped_no_embedding: List[str] = field(default_factory=list)  # 无编码能力时跳过
     duplicate_ids: List[Dict[str, Any]] = field(default_factory=list)
     unreadable_files: List[str] = field(default_factory=list)
+    bm25_to_add: List[str] = field(default_factory=list)  # BM25 侧缺失的 note id（#616）
+    bm25_to_remove: List[str] = field(default_factory=list)  # BM25 侧孤儿 id（#616）
+    checked: str = "vector_store"  # 对账覆盖范围（"vector_store" / "vector_store+bm25"）
     noop: bool = False
 
 
 @dataclass
 class RepairReport:
-    """#387 修复执行报告。success = not failed and bm25_saved；失败必带顶层 error。"""
+    """#387/#616 修复执行报告。success = not failed and bm25_saved；失败必带顶层 error。"""
 
     repaired: List[str] = field(default_factory=list)
     removed: List[str] = field(default_factory=list)
@@ -63,6 +66,7 @@ class RepairReport:
     bm25_added: int = 0
     bm25_removed: int = 0
     bm25_saved: bool = True
+    checked: str = "vector_store"
     noop: bool = True  # bare report = nothing done; execute_repair sets from plan.noop
 
     def to_dict(self) -> Dict[str, Any]:
@@ -70,7 +74,7 @@ class RepairReport:
         success = not self.failed and self.bm25_saved
         d: Dict[str, Any] = {
             "success": success,
-            "checked": "vector_store",
+            "checked": self.checked,
             "noop": self.noop,
             "repaired": list(self.repaired),
             "removed": list(self.removed),
@@ -205,9 +209,16 @@ class Indexer:
         indexer.stop()   # Stop watching
     """
 
-    def __init__(self, config: ZKConfig, vector_store: VectorStore, debounce_seconds: float = 1.0):
+    def __init__(
+        self,
+        config: ZKConfig,
+        vector_store: VectorStore,
+        debounce_seconds: float = 1.0,
+        bm25_index: Optional[Any] = None,
+    ):
         self.config = config
         self.vector_store = vector_store
+        self.bm25_index = bm25_index
         self.debounce_seconds = debounce_seconds
 
         self._observer: Optional[Observer] = None
@@ -343,65 +354,131 @@ class Indexer:
 
     def verify_index(self) -> Dict[str, Any]:
         """
-        Verify the vector store against note files, reconciling by frontmatter
-        note IDs. Filename format is irrelevant — legacy `14位时间戳-6位微秒-slug`
-        files reconcile correctly as long as their frontmatter `id` matches.
+        Verify the vector store (and BM25 index when injected, #616) against note
+        files, reconciling by frontmatter note IDs. Filename format is irrelevant —
+        legacy `14位时间戳-6位微秒-slug` files reconcile correctly as long as their
+        frontmatter `id` matches.
 
         Returns:
             Dict with verification results (see unit tests for the contract).
         """
-        from .note_index import _parse_frontmatter_only
+        scanned = _scan_note_file_ids(Path(self.config.notes_dir))
+        if "error" in scanned:
+            return scanned
 
-        notes_dir = Path(self.config.notes_dir)
-        if not notes_dir.is_dir():
-            return {"error": "Notes directory not found"}
-
-        # 按 frontmatter 真实 id 收集文件（文件名格式无关）
-        # 解析失败的文件计入 unreadable，不参与对账
-        try:
-            note_files = _list_note_files(notes_dir)
-        except OSError as e:
-            return {"error": f"Notes directory read failed: {e}"}
-
-        id_to_files: Dict[str, List[str]] = {}
-        unreadable_files: List[str] = []
-        for f in note_files:
-            try:
-                fm = _parse_frontmatter_only(f, strict=True)
-            except OSError as e:
-                return {"error": f"Note file read failed: {e}"}
-            if fm is None or not fm.get("id"):
-                unreadable_files.append(str(f))
-                continue
-            note_id = str(fm["id"])
-            id_to_files.setdefault(note_id, []).append(str(f))
-
-        duplicate_ids = [
-            {"id": nid, "files": paths}
-            for nid, paths in sorted(id_to_files.items())
-            if len(paths) > 1
-        ]
-        file_ids = set(id_to_files)
-
+        file_ids: set[str] = scanned["file_ids"]
         try:
             indexed_ids = set(self.vector_store.get_all_ids(strict=True))
         except Exception as e:
             return {"error": f"Vector store read failed: {e}"}
+
         missing_from_index = sorted(file_ids - indexed_ids)
         orphaned_in_index = sorted(indexed_ids - file_ids)
+        vector_healthy = not missing_from_index and not orphaned_in_index
 
-        return {
-            "total_files": len(note_files),
-            "valid_files": sum(len(v) for v in id_to_files.values()),
+        result: Dict[str, Any] = {
+            "total_files": scanned["total_files"],
+            "valid_files": scanned["valid_files"],
             "unique_ids": len(file_ids),
             "total_indexed": len(indexed_ids),
-            "unreadable_files": unreadable_files,
-            "duplicate_ids": duplicate_ids,
+            "unreadable_files": scanned["unreadable_files"],
+            "duplicate_ids": scanned["duplicate_ids"],
             "missing_from_index": missing_from_index,
             "orphaned_in_index": orphaned_in_index,
-            "healthy": not missing_from_index and not orphaned_in_index,
+            "healthy": vector_healthy,
             "checked": "vector_store",
         }
+
+        if self.bm25_index is not None:
+            bm25_diff = _reconcile_bm25_ids(file_ids, self.bm25_index)
+            if "error" in bm25_diff:
+                return bm25_diff
+            result["vector_healthy"] = vector_healthy
+            result.update(bm25_diff)
+            result["healthy"] = vector_healthy and bm25_diff["bm25_healthy"]
+            result["checked"] = "vector_store+bm25"
+
+        return result
+
+
+def _scan_note_file_ids(notes_dir: Path) -> Dict[str, Any]:
+    """按 frontmatter 真实 id 扫描笔记目录（含 archived 软删除，#407/#622 fail-closed）。"""
+    from .note_index import _parse_frontmatter_only
+
+    if not notes_dir.is_dir():
+        return {"error": "Notes directory not found"}
+
+    try:
+        note_files = _list_note_files(notes_dir)
+    except OSError as e:
+        return {"error": f"Notes directory read failed: {e}"}
+
+    id_to_files: Dict[str, List[str]] = {}
+    unreadable_files: List[str] = []
+    for f in note_files:
+        try:
+            fm = _parse_frontmatter_only(f, strict=True)
+        except OSError as e:
+            return {"error": f"Note file read failed: {e}"}
+        if fm is None or not fm.get("id"):
+            unreadable_files.append(str(f))
+            continue
+        note_id = str(fm["id"])
+        id_to_files.setdefault(note_id, []).append(str(f))
+
+    duplicate_ids = [
+        {"id": nid, "files": paths} for nid, paths in sorted(id_to_files.items()) if len(paths) > 1
+    ]
+    return {
+        "total_files": len(note_files),
+        "valid_files": sum(len(v) for v in id_to_files.values()),
+        "file_ids": set(id_to_files),
+        "unreadable_files": unreadable_files,
+        "duplicate_ids": duplicate_ids,
+    }
+
+
+def _reconcile_bm25_ids(file_ids: set[str], bm25_index: Any) -> Dict[str, Any]:
+    """只读计算 BM25 与笔记文件 ID 双向差集（#616；磁盘损坏时 fail-closed）。"""
+    try:
+        reload_fn = getattr(bm25_index, "check_stale_and_reload", None)
+        if callable(reload_fn):
+            reload_fn()
+        if getattr(bm25_index, "load_status", None) == "invalid":
+            return {"error": "BM25 index read failed: index on disk is corrupt"}
+        bm25_ids = set(bm25_index.doc_ids)
+    except Exception as e:
+        return {"error": f"BM25 index read failed: {e}"}
+
+    bm25_missing = sorted(file_ids - bm25_ids)
+    bm25_orphaned = sorted(bm25_ids - file_ids)
+    return {
+        "bm25_total_indexed": len(bm25_ids),
+        "bm25_missing_from_index": bm25_missing,
+        "bm25_orphaned_in_index": bm25_orphaned,
+        "bm25_healthy": not bm25_missing and not bm25_orphaned,
+    }
+
+
+def verify_bm25_index(config: ZKConfig, bm25_index: Any) -> Dict[str, Any]:
+    """独立只读 BM25 id 级差集诊断（不触碰向量库，口径与 verify_index 一致，#616）。"""
+    scanned = _scan_note_file_ids(Path(config.notes_dir))
+    if "error" in scanned:
+        return scanned
+    file_ids: set[str] = scanned["file_ids"]
+    bm25_diff = _reconcile_bm25_ids(file_ids, bm25_index)
+    if "error" in bm25_diff:
+        return bm25_diff
+    return {
+        "total_files": scanned["total_files"],
+        "valid_files": scanned["valid_files"],
+        "unique_ids": len(file_ids),
+        "unreadable_files": scanned["unreadable_files"],
+        "duplicate_ids": scanned["duplicate_ids"],
+        **bm25_diff,
+        "healthy": bm25_diff["bm25_healthy"],
+        "checked": "bm25",
+    }
 
 
 def _list_note_files(notes_dir: Path) -> List[Path]:
@@ -424,11 +501,12 @@ def _list_note_files(notes_dir: Path) -> List[Path]:
 
 
 def plan_repair(verification: Dict[str, Any], embedding_available: bool) -> RepairPlan:
-    """把 verify_index() 的结果分类为修复计划（#387，纯函数：不读磁盘、不碰索引、不加载模型）。
+    """把 verify_index() 的结果分类为修复计划（#387/#616，纯函数：不读磁盘、不碰索引、不加载模型）。
 
     Args:
         verification: verify_index() 的返回 dict
-        embedding_available: 语义组件是否可用；False 时 missing 全部进 skipped_no_embedding
+        embedding_available: 语义组件是否可用；False 时向量 missing 全部进 skipped_no_embedding
+            （BM25 侧不依赖语义组件，始终可执行）
 
     Returns:
         RepairPlan
@@ -441,6 +519,9 @@ def plan_repair(verification: Dict[str, Any], embedding_available: bool) -> Repa
 
     missing = list(verification.get("missing_from_index") or [])
     to_remove = list(verification.get("orphaned_in_index") or [])
+    bm25_to_add = list(verification.get("bm25_missing_from_index") or [])
+    bm25_to_remove = list(verification.get("bm25_orphaned_in_index") or [])
+    checked = str(verification.get("checked") or "vector_store")
 
     if embedding_available:
         to_index, skipped = missing, []
@@ -453,8 +534,18 @@ def plan_repair(verification: Dict[str, Any], embedding_available: bool) -> Repa
         skipped_no_embedding=skipped,
         duplicate_ids=list(verification.get("duplicate_ids") or []),
         unreadable_files=list(verification.get("unreadable_files") or []),
-        # 无编码能力时 missing 全进 skipped：此时不是「索引已一致」，不得判 noop
-        noop=not to_index and not to_remove and not skipped,
+        bm25_to_add=bm25_to_add,
+        bm25_to_remove=bm25_to_remove,
+        checked=checked,
+        # 无编码能力时 missing 全进 skipped：此时不是「索引已一致」，不得判 noop；
+        # 存在纯 BM25 差集时也不得判 noop（#616）
+        noop=(
+            not to_index
+            and not to_remove
+            and not skipped
+            and not bm25_to_add
+            and not bm25_to_remove
+        ),
     )
 
 
@@ -464,9 +555,10 @@ def execute_repair(
     bm25_index: Any,
     config: ZKConfig,
 ) -> RepairReport:
-    """按 RepairPlan 执行修复（#387）。依赖经参数注入，便于 fake 替换；不取全局单例。
+    """按 RepairPlan 执行修复（#387/#616）。依赖经参数注入，便于 fake 替换；不取全局单例。
 
-    顺序：先清 orphan（向量批量删 → BM25 批量删），再补 missing（逐条重嵌 → BM25 一次批量）。
+    顺序：先清 orphan（向量批量删 → BM25 一次批量删），再补 missing（向量逐条重嵌 +
+    纯 BM25 缺失加载 → BM25 一次批量写，仅触发 1 次 _rebuild_index + 1 次 _save）。
     逐条失败不中断；BM25 批量失败不回滚向量侧已成功的修复。
     """
     from .note import NoteManager
@@ -475,6 +567,7 @@ def execute_repair(
         skipped_no_embedding=list(plan.skipped_no_embedding),
         duplicate_ids=list(plan.duplicate_ids),
         unreadable_files=list(plan.unreadable_files),
+        checked=plan.checked,
         noop=plan.noop,
     )
     if plan.noop:
@@ -492,7 +585,10 @@ def execute_repair(
                     "error": f"vector delete failed for {len(plan.to_remove)} id(s)",
                 }
             )
-        removed_count = bm25_index.remove_documents_batch(plan.to_remove)
+
+    bm25_remove_ids = list(dict.fromkeys([*plan.to_remove, *plan.bm25_to_remove]))
+    if bm25_remove_ids:
+        removed_count = bm25_index.remove_documents_batch(bm25_remove_ids)
         if removed_count is None:
             report.bm25_saved = False
             report.failed.append(
@@ -501,32 +597,57 @@ def execute_repair(
         else:
             report.bm25_removed = removed_count
 
-    # ---- missing：逐条重嵌，收集后一次批量写 BM25 ----
-    docs: List[tuple] = []
+    # ---- missing：向量逐条重嵌 + 纯 BM25 缺失加载，汇总后一次批量写 BM25 ----
+    bm25_docs_by_id: Dict[str, tuple] = {}
+    bm25_wanted = set(plan.bm25_to_add)
     for note_id in plan.to_index:
+        loaded_note = None
         try:
             note_file = NoteManager.find_note_file(config, note_id)
             if not note_file:
                 raise FileNotFoundError("file not found")
-            note = NoteManager.load_note(note_file)
-            if note is None:
+            loaded_note = NoteManager.load_note(note_file)
+            if loaded_note is None:
                 raise ValueError("note parsed as None")
-            if not vector_store.add_or_update_note(note):
+            if not vector_store.add_or_update_note(loaded_note):
                 raise RuntimeError("vector store rejected note")
             report.repaired.append(note_id)
             # BM25 喂入拼接用空格，对齐 note.py / performance.py 既有约定
-            docs.append(
-                (
-                    note.id,
-                    f"{note.title} {note.content}",
-                    note.type.value if note.type else None,
-                )
+            bm25_docs_by_id[loaded_note.id] = (
+                loaded_note.id,
+                f"{loaded_note.title} {loaded_note.content}",
+                loaded_note.type.value if loaded_note.type else None,
             )
         except Exception as e:
             report.failed.append({"id": note_id, "stage": "index", "error": str(e)})
+            # 若该 id 也在 BM25 缺失清单且文件已读成功，仍补齐 BM25（向量失败不阻断关键词修复）
+            if loaded_note is not None and note_id in bm25_wanted:
+                bm25_docs_by_id[loaded_note.id] = (
+                    loaded_note.id,
+                    f"{loaded_note.title} {loaded_note.content}",
+                    loaded_note.type.value if loaded_note.type else None,
+                )
 
-    if docs:
-        added_count = bm25_index.add_documents_batch(docs)
+    for note_id in plan.bm25_to_add:
+        if note_id in bm25_docs_by_id:
+            continue
+        try:
+            note_file = NoteManager.find_note_file(config, note_id)
+            if not note_file:
+                raise FileNotFoundError("file not found")
+            loaded_note = NoteManager.load_note(note_file)
+            if loaded_note is None:
+                raise ValueError("note parsed as None")
+            bm25_docs_by_id[loaded_note.id] = (
+                loaded_note.id,
+                f"{loaded_note.title} {loaded_note.content}",
+                loaded_note.type.value if loaded_note.type else None,
+            )
+        except Exception as e:
+            report.failed.append({"id": note_id, "stage": "bm25_load", "error": str(e)})
+
+    if bm25_docs_by_id:
+        added_count = bm25_index.add_documents_batch(list(bm25_docs_by_id.values()))
         if added_count is None:
             report.bm25_saved = False
             report.failed.append({"id": None, "stage": "bm25_add", "error": "BM25 add failed"})
