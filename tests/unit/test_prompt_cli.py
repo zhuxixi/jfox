@@ -46,6 +46,7 @@ def test_status_reports_unjudged(tmp_path, monkeypatch):
 
     _make_prompts_db(tmp_path, n=3)
     monkeypatch.setenv("JFOX_FRAGMENTS_DB", str(tmp_path / "fragments.db"))
+    monkeypatch.setenv("JFOX_PROMPT_SPOOL_DIR", str(tmp_path / "empty-spool"))
     result = CliRunner().invoke(prompts_app, ["status", "--format", "json"])
     assert result.exit_code == 0
     import json
@@ -53,6 +54,42 @@ def test_status_reports_unjudged(tmp_path, monkeypatch):
     data = json.loads(result.output)
     assert data["total_prompts"] == 3
     assert data["unjudged"] == 3
+    assert data["spool_pending"] == 0
+
+
+def test_status_reports_spool_pending_in_json_and_table_hint(tmp_path, monkeypatch):
+    """status 在 JSON 中暴露 spool_pending，有积压时 table 输出提示运行 jfox prompts drain（#594）。"""
+    import json
+
+    from jfox.prompts.cli import prompts_app
+
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    (spool / "p1.json").write_text("{}", encoding="utf-8")
+    (spool / "p2.json").write_text("{}", encoding="utf-8")
+    (spool / "ignore.json.tmp").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setenv("JFOX_FRAGMENTS_DB", str(tmp_path / "fragments.db"))
+    monkeypatch.setenv("JFOX_PROMPT_SPOOL_DIR", str(spool))
+
+    json_res = CliRunner().invoke(prompts_app, ["status", "--json"])
+    assert json_res.exit_code == 0
+    data = json.loads(json_res.output)
+    assert data["success"] is True
+    assert data["spool_pending"] == 2
+
+    table_res = CliRunner().invoke(prompts_app, ["status"])
+    assert table_res.exit_code == 0
+    assert "spool_pending" in table_res.output
+    assert "jfox prompts drain" in table_res.output
+
+    # 无积压时不输出 drain 告警提示
+    empty_spool = tmp_path / "empty-spool"
+    empty_spool.mkdir()
+    monkeypatch.setenv("JFOX_PROMPT_SPOOL_DIR", str(empty_spool))
+    clean_res = CliRunner().invoke(prompts_app, ["status"])
+    assert clean_res.exit_code == 0
+    assert "jfox prompts drain" not in clean_res.output
 
 
 # ---------------------------------------------------------------------------

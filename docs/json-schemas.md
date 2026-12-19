@@ -91,7 +91,7 @@ else:
 |------|--------------|----------|----------|
 | `prompts list` | `success, items[]` | 列表 `items` | `{success, error}` |
 | `prompts show <id>` | `success` + 行平铺 + `judgment` | 顶层平铺 | `{success, error}` |
-| `prompts status` | `success, total_prompts, unjudged, processing, failed, succeeded, pending_disposition, active_unresolved` | 平铺统计 | — |
+| `prompts status` | `success, total_prompts, unjudged, processing, failed, succeeded, pending_disposition, active_unresolved, spool_pending` | 平铺统计 | — |
 | `prompts drain` | `success, imported, duplicates, remaining, ...` | 平铺 | spool 溢出：`{success:false, error, ...}` + 退出码 1 |
 | `prompts backfill` | `success, found, imported, skipped` | 平铺计数 | 失败为未捕获异常：非零退出码 + traceback，无 JSON 输出（已知例外，后续收敛） |
 | `prompts judge` | `success, total, succeeded, failed, batches, items[]` | 平铺 + 列表 | 失败为未捕获异常：非零退出码 + traceback，无 JSON 输出（已知例外，后续收敛） |

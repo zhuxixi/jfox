@@ -95,11 +95,12 @@ await test("A1 (#557) extractCaptureInput forwards mode and hasUI from ctx", () 
 });
 
 // ---- A2: buildCaptureEvent ----
-await test("A2 builds full CC-compatible event", () => {
+await test("A2 builds full CC-compatible event with captured_at", () => {
   const ev = ext.buildCaptureEvent(
     { source: "interactive", text: "/skill:foo 展开前的原句" },
     { id: "uuid-1", file: "/home/u/.pi/agent/sessions/x.jsonl", cwd: "/repo" },
     "cap-1",
+    "2026-10-26T02:09:00Z",
   );
   assert.deepEqual(ev, {
     hook_event_name: "UserPromptSubmit",
@@ -109,7 +110,18 @@ await test("A2 builds full CC-compatible event", () => {
     transcript_path: "/home/u/.pi/agent/sessions/x.jsonl",
     cwd: "/repo",
     jfox_capture_id: "cap-1",
+    captured_at: "2026-10-26T02:09:00Z",
   });
+});
+
+await test("A2 (#594) default captured_at is valid UTC ISO-8601", () => {
+  const ev = ext.buildCaptureEvent(
+    { source: "interactive", text: "default ts" },
+    { id: "uuid-ts", file: null, cwd: "/repo" },
+    "cap-ts",
+  );
+  assert.equal(typeof ev.captured_at, "string");
+  assert.match(ev.captured_at as string, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
 });
 
 await test("A2 null transcript fallback for in-memory session", () => {
@@ -173,6 +185,7 @@ await test("A4 failure flow: daemon unreachable keeps spool with payload", async
     assert.equal(payload.prompt, "offline prompt");
     assert.equal(payload.transcript_path, null);
     assert.ok(payload.jfox_capture_id);
+    assert.match(payload.captured_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

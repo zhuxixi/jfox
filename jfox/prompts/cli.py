@@ -137,9 +137,11 @@ def status_cmd(
     ),
     kb: Optional[str] = typer.Option(None, "--kb"),
 ):
-    """统计：总 prompt / 未判断 / 处理中 / 失败 / 待处置 / active unresolved。"""
+    """统计：总 prompt / 未判断 / 处理中 / 失败 / 待处置 / active unresolved / spool 积压。"""
     if json_output:
         format = "json"
+    from .service import count_spool_pending
+
     store = _get_store(kb)
     kb_name = kb or _current_kb_name()
     total = store.count_prompts()
@@ -152,6 +154,7 @@ def status_cmd(
         ]
     )
     active_unresolved = len(store.list_unresolved(kb_name, limit=10000))
+    spool_pending = count_spool_pending()
     data = {
         "total_prompts": total,
         "unjudged": total - sum(by_state.values()),
@@ -160,6 +163,7 @@ def status_cmd(
         "succeeded": by_state.get("succeeded", 0),
         "pending_disposition": pending,
         "active_unresolved": active_unresolved,
+        "spool_pending": spool_pending,
     }
     if format == "json":
         print(json.dumps({"success": True, **data}, ensure_ascii=False, indent=2))
@@ -170,6 +174,10 @@ def status_cmd(
     for k, v in data.items():
         table.add_row(k, str(v))
     console.print(table)
+    if spool_pending > 0:
+        console.print(
+            f"[yellow]检测到 {spool_pending} 条 spool 积压，请运行 jfox prompts drain 恢复[/yellow]"
+        )
 
 
 # ---------------------------------------------------------------------------
