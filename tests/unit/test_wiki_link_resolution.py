@@ -193,6 +193,41 @@ class TestResolveWikiLinks:
         assert unresolved == []
         assert any("Ambiguous wiki-link title" in r.getMessage() for r in caplog.records)
 
+    def test_duplicate_title_collects_structured_ambiguities_without_logger_spam(self, caplog):
+        """#470 CR：传入 ambiguities 列表时结构化去重收集，不再重复打 logger.warning"""
+        import logging
+
+        from jfox.cli import resolve_wiki_links
+        from jfox.models import NoteType
+
+        perm = _make_meta("20260830000001", "共享标题")
+        perm.type = NoteType.PERMANENT
+        perm.archived = False
+        cand = _make_meta("20260830000002", "共享标题")
+        cand.type = NoteType.CANDIDATE
+        cand.archived = False
+
+        idx = MagicMock()
+        idx.find_by_id.return_value = None
+        idx.find_by_title.return_value = perm
+        idx.find_all_by_title.return_value = [perm, cand]
+        idx.get_all_meta.return_value = [perm, cand]
+
+        collected = []
+        with caplog.at_level(logging.WARNING, logger="jfox.cli"):
+            with patch("jfox.note_index.get_note_index", return_value=idx):
+                resolved, unresolved = resolve_wiki_links(
+                    "引用 [[共享标题]] 和 [[共享标题]]",
+                    self_id="20260999999999",
+                    ambiguities=collected,
+                )
+
+        assert resolved == [perm.id]
+        assert unresolved == []
+        assert len(collected) == 1
+        assert perm.id in collected[0]
+        assert not caplog.records
+
     def test_duplicate_title_with_single_active_note_does_not_warn(self, caplog):
         """#470：仅有一条未归档笔记与已归档副本重名时，不打误报歧义告警"""
         import logging

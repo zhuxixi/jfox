@@ -290,3 +290,38 @@ class TestRebuildBacklinksImpl:
 
         out = capsys.readouterr().out
         assert "Skipped" not in out
+
+    @patch("jfox.note.apply_backlinks")
+    @patch("jfox.note_index.get_note_index")
+    @patch("jfox.note.list_notes")
+    def test_rebuild_deduplicates_ambiguous_links_across_notes(
+        self, mock_list_notes, mock_get_index, mock_apply
+    ):
+        """#470 CR：多篇笔记引用同一重名标题时，rebuild 结果按标题去重且不刷屏"""
+        from jfox.cli import _rebuild_backlinks_impl
+
+        perm = _FakeNote(id="202601010000000001", title="重名概念", content="p", type="permanent")
+        cand = _FakeNote(id="202601010000000002", title="重名概念", content="c", type="candidate")
+        ref1 = _FakeNote(id="202601010000000003", title="引用一", content="见 [[重名概念]]")
+        ref2 = _FakeNote(id="202601010000000004", title="引用二", content="也见 [[重名概念]]")
+
+        perm_meta = _make_fake_meta(perm)
+        perm_meta.archived = False
+        cand_meta = _make_fake_meta(cand)
+        cand_meta.archived = False
+
+        idx = _make_index([perm, cand, ref1, ref2])
+        idx.find_by_title.side_effect = lambda t: (perm_meta if t.lower() == "重名概念" else None)
+        idx.find_all_by_title.side_effect = lambda t: (
+            [perm_meta, cand_meta] if t.lower() == "重名概念" else []
+        )
+
+        mock_list_notes.return_value = [perm, cand, ref1, ref2]
+        mock_get_index.return_value = idx
+        mock_apply.return_value = "updated"
+
+        result = _rebuild_backlinks_impl(output_format="json")
+
+        assert len(result["ambiguous_links"]) == 1
+        assert "重名概念" in result["ambiguous_links"][0]
+        assert perm.id in result["ambiguous_links"][0]
