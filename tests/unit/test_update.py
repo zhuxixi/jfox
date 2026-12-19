@@ -18,9 +18,12 @@ from rich.console import Console
 from typer.testing import CliRunner
 
 from jfox.cli import (
+    _UPGRADE_IDLE_TIMEOUT,
     _UPGRADE_SENTINEL,
     _UPGRADE_STREAM_PREFIX,
+    _UPGRADE_TOTAL_TIMEOUT,
     _build_version_probe_env,
+    _coerce_process_text,
     _detect_install_method,
     _error_summary_from_output,
     _format_heartbeat,
@@ -1050,11 +1053,54 @@ class TestStreamingUpgrade:
         assert excinfo.value.output == "partial out\n"
         assert proc.killed == 1
 
-    def test_pump_deadline_checked_even_when_output_never_idles(self):
-        """子进程持续输出、从不空闲：deadline 仍须生效（Review Focus 1）"""
+    def test_pump_continuous_output_extends_idle_timeout(self):
+        """子进程持续有输出时不断顺延空闲超时，不因累计时长超过 timeout 被强杀（#663）"""
+        source = _ScriptedSource(["a\n", "b\n", "c\n", _UPGRADE_SENTINEL])
+        proc = _FakeProc()
+        emitted = []
+        out = _pump_upgrade_output(
+            source,
+            proc,
+            command=["uv"],
+            emit=emitted.append,
+            heartbeat=None,
+            idle_interval=10.0,
+            poll_interval=0.5,
+            timeout=5.0,
+            start=0.0,
+            clock=_clock(0, 3, 6, 9, 9),
+        )
+        assert out == "a\nb\nc\n"
+        assert emitted == ["a", "b", "c"]
+        assert proc.killed == 0
+
+    def test_pump_heartbeat_does_not_reset_idle_timeout(self):
+        """静默期间反复打心跳不能重置空闲超时计时，满 timeout 仍须止损（#663）"""
+        source = _ScriptedSource([_EMPTY, _EMPTY, _EMPTY, _EMPTY])
+        proc = _FakeProc()
+        beats = []
+        with pytest.raises(subprocess.TimeoutExpired) as excinfo:
+            _pump_upgrade_output(
+                source,
+                proc,
+                command=["uv"],
+                emit=lambda _l: None,
+                heartbeat=beats.append,
+                idle_interval=10.0,
+                poll_interval=0.5,
+                timeout=25.0,
+                start=0.0,
+                clock=_clock(0, 10, 20, 25),
+            )
+        assert beats == [10.0, 20.0]
+        assert excinfo.value.timeout == 25.0
+        assert proc.killed == 1
+
+    def test_pump_max_timeout_caps_even_continuous_output(self):
+        """达到 max_timeout 硬总上限时，即使持续输出也强制止损（#663）"""
         source = _ScriptedSource(["a\n", "b\n", "c\n"])
         proc = _FakeProc()
-        with pytest.raises(subprocess.TimeoutExpired):
+        with pytest.raises(subprocess.TimeoutExpired) as excinfo:
             _pump_upgrade_output(
                 source,
                 proc,
@@ -1064,9 +1110,11 @@ class TestStreamingUpgrade:
                 idle_interval=10.0,
                 poll_interval=0.5,
                 timeout=5.0,
+                max_timeout=5.0,
                 start=0.0,
                 clock=_clock(0, 3, 5, 6),
             )
+        assert excinfo.value.timeout == 5.0
         assert proc.killed == 1
 
     # --- A16: reader 提前哨兵、子进程仍存活 ---
@@ -1375,3 +1423,140 @@ class TestStreamingUpgradeIntegration:
                 assert result.exit_code == 0
                 assert "正在升级" not in result.output
                 assert "开发模式" in result.output
+
+
+class TestUpdateTimeoutAndBytesNormalization:
+    """#663: TimeoutExpired bytes 解码归一化、空闲/总超时默认值与 --timeout 选项"""
+
+    def test_coerce_process_text_handles_bytes_invalid_utf8_and_none(self):
+        assert _coerce_process_text(None) == ""
+        assert _coerce_process_text("plain") == "plain"
+        assert _coerce_process_text(b"Downloading torch\n") == "Downloading torch\n"
+        assert _coerce_process_text(bytearray(b"ok")) == "ok"
+        assert _coerce_process_text(b"\xff\xfeerr\n") == "\ufffd\ufffderr\n"
+
+    def test_error_summary_from_output_accepts_bytes(self):
+        """直接传入 TimeoutExpired.stderr (bytes) 时也返回 str 且可 JSON 序列化"""
+        raw = b"Downloading torch\nDownloaded nvidia-cublas\n"
+        summary = _error_summary_from_output(raw, "fallback")
+        assert isinstance(summary, str)
+        assert summary == "Downloaded nvidia-cublas"
+        assert json.loads(json.dumps({"error": summary}))["error"] == "Downloaded nvidia-cublas"
+
+    def test_update_impl_decodes_bytes_on_timeout_expired(self):
+        """_update_impl 捕获携带 bytes 的 TimeoutExpired 时，output/stderr/error 均为 str"""
+        err = subprocess.TimeoutExpired(
+            ["uv", "tool", "upgrade", "jfox-cli"],
+            timeout=300,
+            output=b"stdout bytes \xff\n",
+            stderr=b"Downloading torch\nDownloaded nvidia-cublas\n",
+        )
+        with patch("jfox.cli._detect_install_method", return_value="uv"):
+            with patch("jfox.__version__", "1.20.0"):
+                with patch("jfox.cli._run_upgrade", side_effect=err):
+                    result = _update_impl()
+                    assert result["success"] is False
+                    assert isinstance(result["output"], str)
+                    assert isinstance(result["stderr"], str)
+                    assert isinstance(result["error"], str)
+                    assert result["error"] == "Downloaded nvidia-cublas"
+                    assert "b'" not in result["stderr"]
+                    # 必须可被 json.dumps 序列化
+                    serialized = json.dumps(result, ensure_ascii=False)
+                    assert "Downloaded nvidia-cublas" in serialized
+
+    def test_json_cli_timeout_with_bytes_returns_valid_json(self):
+        """jfox update --json 超时携带 bytes 时返回合法 JSON，绝不报 bytes not JSON serializable"""
+        err = subprocess.TimeoutExpired(
+            ["uv", "tool", "upgrade", "jfox-cli"],
+            timeout=300,
+            output=b"",
+            stderr=b"Downloading nvidia-nccl\nerror-line\n",
+        )
+        with patch("jfox.cli._detect_install_method", return_value="uv"):
+            with patch("jfox.__version__", "1.20.0"):
+                with patch("jfox.cli._run_upgrade", side_effect=err):
+                    result = runner.invoke(app, ["update", "--json"])
+                    assert result.exit_code == 1
+                    data = json.loads(result.output)
+                    assert data["success"] is False
+                    assert data["error"] == "error-line"
+                    assert "not JSON serializable" not in result.output
+
+    def test_table_cli_timeout_with_bytes_never_prints_bytes_repr(self):
+        """table 模式收到 bytes 超时异常时不输出 b'...' repr，保留可读错误与手动命令"""
+        err = subprocess.TimeoutExpired(
+            ["uv", "tool", "upgrade", "jfox-cli"],
+            timeout=300,
+            output=b"partial stdout\n",
+            stderr=b"Downloading torch (521.8MiB)\n",
+        )
+        with patch("jfox.cli._detect_install_method", return_value="uv"):
+            with patch("jfox.__version__", "1.20.0"):
+                with patch("jfox.cli._run_upgrade", side_effect=err):
+                    result = runner.invoke(app, ["update"])
+                    assert result.exit_code == 1
+                    out = _strip_ansi(result.output)
+                    assert "b'" not in out
+                    assert "Downloading torch (521.8MiB)" in out
+                    assert "请手动执行: uv tool upgrade jfox-cli" in out
+
+    def test_real_subprocess_timeout_buffered_path_serializes_cleanly(self):
+        """真实子进程回归：缓冲路径超时产生的 bytes stderr 经 _update_impl + --json 完整输出合法 JSON"""
+        import sys as _sys
+
+        cmd = [
+            _sys.executable,
+            "-c",
+            "import sys, time; sys.stderr.write('err-line\\n'); sys.stderr.flush(); time.sleep(5)",
+        ]
+        with patch("jfox.cli._detect_install_method", return_value="uv"):
+            with patch("jfox.__version__", "1.20.0"):
+                with patch("jfox.cli._build_upgrade_command", return_value=cmd):
+                    result = runner.invoke(app, ["update", "--json", "--timeout", "0.2"])
+                    assert result.exit_code == 1
+                    data = json.loads(result.output)
+                    assert data["success"] is False
+                    assert isinstance(data["error"], str)
+                    assert data["error"] != ""
+                    assert "not JSON serializable" not in data["error"]
+
+    def test_run_upgrade_default_timeouts_cover_embed_install(self):
+        """默认超时：缓冲模式 1800s，流式模式空闲 300s / 硬总上限 1800s"""
+        mock_result = type("obj", (object,), {"stdout": "ok\n", "stderr": ""})()
+        with patch("jfox.cli.subprocess.run", return_value=mock_result) as mock_run:
+            _run_upgrade(["uv"], stream=False)
+        assert mock_run.call_args.kwargs["timeout"] == _UPGRADE_TOTAL_TIMEOUT
+
+        fake = _FakePopen(b"ok\n")
+        with patch("jfox.cli.subprocess.Popen", return_value=fake):
+            with patch("jfox.cli._pump_upgrade_output", return_value="ok\n") as mock_pump:
+                _run_upgrade(["uv"], stream=True)
+        assert mock_pump.call_args.kwargs["timeout"] == _UPGRADE_IDLE_TIMEOUT
+        assert mock_pump.call_args.kwargs["max_timeout"] == _UPGRADE_TOTAL_TIMEOUT
+
+    def test_cli_timeout_option_forwarded_and_validated(self):
+        """--timeout 正数透传给 _run_upgrade；<= 0 或 nan 拒绝并返回退出码 2"""
+        with patch("jfox.cli._detect_install_method", return_value="uv"):
+            with patch("jfox.__version__", "1.0.0"):
+                with patch(
+                    "jfox.cli._run_upgrade", return_value={"stdout": "ok", "stderr": ""}
+                ) as mock_run:
+                    with patch("jfox.cli._get_installed_version", return_value="1.1.0"):
+                        res = runner.invoke(app, ["update", "--json", "--timeout", "600"])
+                        assert res.exit_code == 0
+                        assert mock_run.call_args.kwargs["timeout"] == 600.0
+
+        bad_table = runner.invoke(app, ["update", "--timeout", "0"])
+        assert bad_table.exit_code == 2
+
+        bad_json = runner.invoke(app, ["update", "--json", "--timeout", "-10"])
+        assert bad_json.exit_code == 2
+        data = json.loads(bad_json.output)
+        assert data["success"] is False
+        assert "--timeout" in data["error"]
+
+        bad_nan = runner.invoke(app, ["update", "--json", "--timeout", "nan"])
+        assert bad_nan.exit_code == 2
+        data_nan = json.loads(bad_nan.output)
+        assert data_nan["success"] is False
