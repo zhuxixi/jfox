@@ -92,6 +92,15 @@ jfox kb remove <name> --force       # Delete (irreversible)
 
 ## Note CRUD
 
+### JSON Output & `jq` Conventions (#502 / #560)
+
+Every `--json` / `--format json` response is a JSON object with a top-level boolean `"success": true/false`. Never iterate the top-level object with `.[]` (it hits `success` and fails with `Cannot index boolean`). Both `jfox search --json` and `jfox suggest-links --json` expose isomorphic `.results[]` items with top-level `.id`, `.title`, `.type`, and `.score` (`suggest-links` also retains `.suggestions[]` for backward compatibility). Note that `suggest-links` mixes two score scales (`semantic` cosine vs `keyword` 0.3–0.6), so rely on `--threshold` or filter by `.match_type` rather than a blanket `select(.score >= 0.6)`:
+
+```bash
+jfox search "keyword" --type permanent --json | jq -r '.results[] | "\(.id)\t\(.title)\t\(.score)"'
+jfox suggest-links "summary" --json | jq -r '.results[] | "\(.id)\t\(.title)\t\(.match_type)\t\(.score)"'
+```
+
 ### Add Note
 
 ```bash
