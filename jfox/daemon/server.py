@@ -383,20 +383,55 @@ def search(req: SearchRequest):
         logger.warning("Daemon: BM25 stale check 失败（用内存快照兜底）: %s", exc)
 
     try:
-        results = engine.search(
+        search_mode = SearchMode(req.mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"invalid mode: {exc}") from exc
+
+    def _run_search():
+        return engine.search(
             req.query,
             top_k=req.top_k,
-            mode=SearchMode(req.mode),
+            mode=search_mode,
             note_type=req.note_type,
             tags=req.tags,
             include_archived=req.include_archived,
         )
+
+    vector_store = getattr(engine, "vector_store", None)
+    reopen_fn = getattr(vector_store, "reopen", None)
+    gen_before = getattr(vector_store, "handle_generation", None)
+
+    try:
+        results = _run_search()
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"invalid mode: {exc}") from exc
     except Exception as exc:  # noqa: BLE001
-        if _is_chroma_handle_error(exc):
+        if not _is_chroma_handle_error(exc):
+            raise
+        if not callable(reopen_fn):
             raise HTTPException(status_code=500, detail="chroma_handle_stale") from exc
-        raise
+
+        logger.warning("Daemon: Chroma 句柄失效，尝试重建后重试一次: %s", exc)
+        try:
+            if isinstance(gen_before, int) and not isinstance(gen_before, bool):
+                reopen_fn(expected_generation=gen_before)
+            else:
+                reopen_fn()
+        except Exception as reopen_exc:  # noqa: BLE001
+            logger.warning("Daemon: Chroma 句柄重建失败，回退 500: %s", reopen_exc)
+            raise HTTPException(status_code=500, detail="chroma_handle_stale") from reopen_exc
+
+        try:
+            results = _run_search()
+        except ValueError as retry_val_exc:
+            raise HTTPException(
+                status_code=422, detail=f"invalid mode: {retry_val_exc}"
+            ) from retry_val_exc
+        except Exception as retry_exc:  # noqa: BLE001
+            if _is_chroma_handle_error(retry_exc):
+                logger.warning("Daemon: Chroma 句柄重建后重试仍失败，回退 500: %s", retry_exc)
+                raise HTTPException(status_code=500, detail="chroma_handle_stale") from retry_exc
+            raise
 
     search_holder.note_request_served()
     return {

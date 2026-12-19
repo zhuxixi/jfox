@@ -260,8 +260,8 @@ topic: null                    # 会话主题（仅 session 类型）
 - **工具**: markdownlint-cli2 v0.23.2（Node 版），配置在根目录 `.markdownlint-cli2.jsonc`
 - **规则基线**: markdownlint 默认规则集，禁用项及理由见配置文件注释（行宽、表格对齐、fence 语言、粗体标题、内联 HTML、标题跳级等）
 - **本地命令**:
-  - 检查：`npx --yes markdownlint-cli2`
-  - 自动修复：`npx --yes markdownlint-cli2 --fix`
+  - 检查：`npx --yes markdownlint-cli2@0.23.2 "**/*.md" "#node_modules" "#.venv"`
+  - 自动修复：`npx --yes markdownlint-cli2@0.23.2 --fix "**/*.md" "#node_modules" "#.venv"`
 - **CI 门禁**: lint job 含 markdownlint 步骤，所有 git 跟踪的 md 文件必须通过（含 docs/、skills-recommend/）。注意：lint 尊重 .gitignore（模式匹配，不感知 tracked 状态），修改 .gitignore 时须 `git ls-files '*.md' | git check-ignore --stdin` 确认不命中已跟踪 md
 - **AI 生成文档**（docs/superpowers/plans、specs）同样受此约束，生成后需 lint 通过才能合入
 
