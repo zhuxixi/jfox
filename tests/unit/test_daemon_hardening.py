@@ -3,9 +3,12 @@
 Naming avoids tests/conftest.py auto-mark substrings so CI Fast runs every test.
 """
 
+import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 from fastapi import HTTPException
 
@@ -100,8 +103,13 @@ class TestChromaStoreReopen:
         assert len(created_clients) == 1
         first_client.close.assert_not_called()
 
-    def test_reopen_clears_half_init_state_on_failure(self, tmp_path, monkeypatch):
+    def test_reopen_preserves_state_and_closes_new_client_on_failure(self, tmp_path, monkeypatch):
         store = VectorStore(persist_directory=tmp_path / "chroma")
+        existing_client = MagicMock()
+        existing_collection = MagicMock()
+        store.client = existing_client
+        store.collection = existing_collection
+
         bad_client = MagicMock()
         bad_client.get_or_create_collection.side_effect = RuntimeError("disk io error")
         monkeypatch.setattr(
@@ -112,27 +120,134 @@ class TestChromaStoreReopen:
         with pytest.raises(RuntimeError, match="disk io error"):
             store.reopen()
 
-        assert store.client is None
-        assert store.collection is None
+        # Existing live handles must stay intact (never cleared to None on failure),
+        # and the partially constructed bad_client must be closed best-effort.
+        assert store.client is existing_client
+        assert store.collection is existing_collection
         assert store.handle_generation == 0
+        existing_client.close.assert_not_called()
+        bad_client.close.assert_called_once()
 
-    def test_reopen_discards_readonly_snapshot_before_reinit(self, tmp_path, monkeypatch):
+    def test_reopen_cleans_readonly_snapshot_after_swap(self, tmp_path, monkeypatch):
         store = VectorStore(persist_directory=tmp_path / "chroma")
+        old_ro_client = MagicMock()
+        ro_tempdir = tempfile.TemporaryDirectory(prefix="jfox-test-ro-")
+        ro_path = Path(ro_tempdir.name)
+        store.client = old_ro_client
+        store.collection = MagicMock()
         store._owns_read_only_client = True
-        discarded = []
-        monkeypatch.setattr(store, "_discard_read_only_snapshot", lambda: discarded.append(True))
+        store._read_only_tempdir = ro_tempdir
+        store._read_only_snapshot = ro_path
 
         new_client = MagicMock()
-        new_client.get_or_create_collection.return_value = MagicMock()
+        new_collection = MagicMock()
+        new_client.get_or_create_collection.return_value = new_collection
         monkeypatch.setattr(
             "jfox.vector_store.chromadb.PersistentClient",
             lambda **kwargs: new_client,
         )
 
         assert store.reopen() is True
-        assert discarded == [True]
         assert store.client is new_client
+        assert store.collection is new_collection
+        assert store._owns_read_only_client is False
+        assert store._read_only_tempdir is None
+        assert store._read_only_snapshot is None
         assert store.handle_generation == 1
+        old_ro_client.close.assert_called_once()
+        assert not ro_path.exists()
+
+    def test_reopen_keeps_live_handles_visible_during_slow_rebuild(self, tmp_path, monkeypatch):
+        """Concurrent reader during reopen() must never observe None handles or silent []."""
+        store = VectorStore(persist_directory=tmp_path / "chroma")
+        old_client = MagicMock()
+        old_collection = MagicMock()
+        old_collection.query.return_value = {
+            "ids": [["n-old"]],
+            "documents": [["doc"]],
+            "metadatas": [[{"title": "old"}]],
+            "distances": [[0.1]],
+        }
+        store.client = old_client
+        store.collection = old_collection
+
+        entered_rebuild = threading.Event()
+        release_rebuild = threading.Event()
+        new_client = MagicMock()
+        new_collection = MagicMock()
+        new_collection.query.return_value = {
+            "ids": [["n-new"]],
+            "documents": [["doc"]],
+            "metadatas": [[{"title": "new"}]],
+            "distances": [[0.05]],
+        }
+        new_client.get_or_create_collection.return_value = new_collection
+
+        def slow_persistent_client(**kwargs):
+            entered_rebuild.set()
+            assert release_rebuild.wait(timeout=5.0)
+            return new_client
+
+        class _FakeBackend:
+            def encode_single(self, text):
+                return np.zeros(4)
+
+        monkeypatch.setattr("jfox.vector_store.chromadb.PersistentClient", slow_persistent_client)
+        monkeypatch.setattr("jfox.embedding_backend.get_backend", lambda: _FakeBackend())
+
+        reopen_errors = []
+
+        def _do_reopen():
+            try:
+                store.reopen(expected_generation=0)
+            except BaseException as exc:  # noqa: BLE001
+                reopen_errors.append(exc)
+
+        t = threading.Thread(target=_do_reopen)
+        t.start()
+        try:
+            assert entered_rebuild.wait(timeout=5.0)
+            # While reopen is blocked in PersistentClient(), live handles must stay non-None
+            # and a concurrent lookup must return results (never silent []).
+            assert store.client is old_client
+            assert store.collection is old_collection
+            old_client.close.assert_not_called()
+
+            mid_results = store.search("hello", top_k=3)
+            assert [item["id"] for item in mid_results] == ["n-old"]
+        finally:
+            release_rebuild.set()
+            t.join(timeout=5.0)
+
+        assert not reopen_errors
+        assert store.client is new_client
+        assert store.collection is new_collection
+        old_client.close.assert_called_once()
+        after_results = store.search("hello", top_k=3)
+        assert [item["id"] for item in after_results] == ["n-new"]
+
+    def test_inflight_call_error_after_handle_swap_raises_unavailable(self, tmp_path, monkeypatch):
+        """If reopen() swaps handles mid-flight and old handle errors without 'does not exist',
+        search() must raise VectorStoreUnavailableError instead of swallowing to []."""
+        store = VectorStore(persist_directory=tmp_path / "chroma")
+        new_collection = MagicMock()
+
+        class _SwappedOldCollection:
+            def query(self, **kwargs):
+                # Simulate concurrent reopen() swapping store.collection before old handle fails
+                store.collection = new_collection
+                raise RuntimeError("sqlite connection closed by concurrent stop")
+
+        class _FakeBackend:
+            def encode_single(self, text):
+                return np.zeros(4)
+
+        store.client = MagicMock()
+        store.collection = _SwappedOldCollection()
+        monkeypatch.setattr("jfox.embedding_backend.get_backend", lambda: _FakeBackend())
+
+        with pytest.raises(VectorStoreUnavailableError, match="sqlite connection closed"):
+            store.search("hello", top_k=3)
 
 
 class _HealStubStore:

@@ -60,7 +60,7 @@ class VectorStore:
         self._read_only_tempdir: Optional[tempfile.TemporaryDirectory[str]] = None
         self._read_only_snapshot: Optional[Path] = None
         self._owns_read_only_client = False
-        self._reopen_lock = threading.Lock()
+        self._reopen_lock = threading.RLock()
         self._handle_generation: int = 0
         # Surfaced dimension-mismatch warning for CLI display (#442).
         # Set by add_note()/search() when ChromaDB reports dim mismatch;
@@ -113,29 +113,44 @@ class VectorStore:
             "请执行 jfox daemon restart 获取迁移引导，或 jfox index rebuild 重建索引。"
         )
 
-    def init(self):
-        """初始化 ChromaDB"""
-        if self.client is not None:
-            return
-
+    def _open_persistent_handles(self) -> Tuple[Any, Any]:
+        """构建新的 PersistentClient 与 notes 集合到局部变量，失败时尽力关闭新建客户端。"""
         # 确保目录存在
         self.persist_directory.mkdir(parents=True, exist_ok=True)
 
-        # 创建客户端
-        self.client = chromadb.PersistentClient(
+        new_client = chromadb.PersistentClient(
             path=str(self.persist_directory),
             settings=Settings(
                 anonymized_telemetry=False,
                 allow_reset=True,
             ),
         )
+        try:
+            new_collection = new_client.get_or_create_collection(
+                name="notes", metadata={"hnsw:space": "cosine"}
+            )
+        except Exception:
+            close_fn = getattr(new_client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as close_exc:  # noqa: BLE001 - best-effort cleanup
+                    logger.debug("VectorStore 清理失败的新建客户端异常（忽略）: %s", close_exc)
+            raise
 
-        # 获取或创建集合
-        self.collection = self.client.get_or_create_collection(
-            name="notes", metadata={"hnsw:space": "cosine"}
-        )
+        return new_client, new_collection
 
-        logger.info(f"VectorStore initialized at {self.persist_directory}")
+    def init(self):
+        """初始化 ChromaDB（线程安全；局部变量构建完成后再写入实例属性）"""
+        with self._reopen_lock:
+            if self.client is not None and self.collection is not None:
+                return
+
+            new_client, new_collection = self._open_persistent_handles()
+            self.client = new_client
+            self.collection = new_collection
+
+            logger.info(f"VectorStore initialized at {self.persist_directory}")
 
     @property
     def handle_generation(self) -> int:
@@ -143,10 +158,11 @@ class VectorStore:
         return self._handle_generation
 
     def reopen(self, *, expected_generation: Optional[int] = None) -> bool:
-        """释放旧的 Chroma 客户端/集合句柄并重新初始化（#611 项 2）。
+        """重建 Chroma 客户端/集合句柄并释放旧句柄（#611 项 2）。
 
-        使用实例锁与代际检查保证并发失效请求只重建一次；
-        不会改动 _get_existing_collection() 的只读快照读取路径。
+        使用可重入锁与代际检查保证并发失效请求只重建一次；
+        先构建新句柄到局部变量、锁内一次性替换属性、锁外再关闭旧客户端，
+        避免向并发读者暴露 None；不改动 _get_existing_collection() 的只读快照读取路径。
 
         Args:
             expected_generation: 调用方观测到的旧代际。若期间已有其他线程完成重建，
@@ -155,41 +171,57 @@ class VectorStore:
         Returns:
             True 表示本次实际执行了重建；False 表示已被其他并发调用提前重建。
         """
+        old_client: Any = None
+        old_ro_tempdir: Optional[tempfile.TemporaryDirectory[str]] = None
+        old_owns_ro = False
+
         with self._reopen_lock:
             if expected_generation is not None and self._handle_generation != expected_generation:
                 return False
 
-            if self._owns_read_only_client or self._read_only_tempdir is not None:
-                try:
-                    self._discard_read_only_snapshot()
-                except Exception as exc:  # noqa: BLE001 - best-effort cleanup before reopen
-                    logger.debug("VectorStore reopen 清理只读快照失败（忽略并继续）: %s", exc)
-            else:
-                old_client = self.client
+            # 先构建到局部变量；若重建失败，现有句柄不会被提前置 None
+            new_client, new_collection = self._open_persistent_handles()
+
+            old_client = self.client
+            old_ro_tempdir = self._read_only_tempdir
+            old_owns_ro = self._owns_read_only_client
+
+            self.client = new_client
+            self.collection = new_collection
+            self._owns_read_only_client = False
+            self._read_only_snapshot = None
+            self._read_only_tempdir = None
+            self._handle_generation += 1
+            new_gen = self._handle_generation
+
+        # 交换完成后在锁外释放旧句柄/旧只读快照，不阻塞读者线程
+        if old_owns_ro or old_ro_tempdir is not None:
+            if old_owns_ro:
                 close_fn = getattr(old_client, "close", None)
                 if callable(close_fn):
                     try:
                         close_fn()
                     except Exception as exc:  # noqa: BLE001 - best-effort close
-                        logger.debug("VectorStore reopen 关闭旧客户端失败（忽略并继续）: %s", exc)
+                        logger.debug("VectorStore reopen 关闭旧只读客户端失败（忽略）: %s", exc)
+            if old_ro_tempdir is not None:
+                try:
+                    old_ro_tempdir.cleanup()
+                except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+                    logger.debug("VectorStore reopen 清理旧只读快照目录失败（忽略）: %s", exc)
+        elif old_client is not None and old_client is not new_client:
+            close_fn = getattr(old_client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:  # noqa: BLE001 - best-effort close
+                    logger.debug("VectorStore reopen 关闭旧客户端失败（忽略并继续）: %s", exc)
 
-            self.client = None
-            self.collection = None
-            try:
-                self.init()
-            except Exception:
-                # 避免留下半初始化的 client/collection 导致后续 init() 提前返回
-                self.client = None
-                self.collection = None
-                raise
-
-            self._handle_generation += 1
-            logger.info(
-                "VectorStore reopened at %s (generation=%d)",
-                self.persist_directory,
-                self._handle_generation,
-            )
-            return True
+        logger.info(
+            "VectorStore reopened at %s (generation=%d)",
+            self.persist_directory,
+            new_gen,
+        )
+        return True
 
     def add_note(self, note: Note) -> bool:
         """添加笔记到向量存储"""
@@ -249,8 +281,10 @@ class VectorStore:
         tags: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """语义搜索"""
-        if self.collection is None:
+        collection = self.collection
+        if collection is None:
             self.init()
+            collection = self.collection
 
         try:
             # 获取查询向量
@@ -275,8 +309,11 @@ class VectorStore:
                 else:
                     where = tag_clauses[0]
 
-            # 搜索
+            # 搜索：取最新句柄引用，并在异常分支与 self.collection 比对以识别并发 reopen 切换
             collection = self.collection
+            if collection is None:
+                self.init()
+                collection = self.collection
             assert collection is not None
             results = collection.query(
                 query_embeddings=[query_embedding],
@@ -305,8 +342,10 @@ class VectorStore:
             self.last_embed_warning = str(e)
             raise
         except Exception as e:
-            if _is_collection_gone(e):
-                logger.error(f"Search failed (collection gone): {e}")
+            if _is_collection_gone(e) or (
+                collection is not None and self.collection is not collection
+            ):
+                logger.error(f"Search failed (collection gone or handle swapped): {e}")
                 raise VectorStoreUnavailableError(str(e)) from e
             warning = self._dimension_warning_text(str(e))
             if warning:
