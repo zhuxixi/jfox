@@ -2,6 +2,32 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
+## [1.20.0] - 2026-12-19
+
+### Features
+
+- **bookshelf**: detect manifest page drift on add, add --reconcile, and add bookshelf fix command (#360) (#649)
+- **candidates**: add --json shorthand to candidates subcommands and update promote skill docs (#459) (#644)
+- **skills**: decouple Pi hardcoding to support Antigravity (#639) (#640)
+
+### Fixes
+
+- **update**: stream upgrade output live with idle heartbeat (#637) (#638)
+- **index**: remove hardcoded limit=10000 in full rebuild paths (#563) (#648)
+- **bm25**: auto-mark needs_rebuild on corrupted index load and reset load_status after rebuild (#385) (#646)
+- **links**: reject ambiguous and too-short wiki-link substring fallbacks (#576) (#645)
+- **daemon**: unify daemon address probing and reuse probe in status (#600) (#642)
+- **index**: align repair/status reporting with actual work (#620, #623, #624) (#633)
+
+### Changes
+
+- **claude.md**: consolidate 9 incremental refresh PRs (#605,#615,#619,#631,#635,#636,#641,#650,#652) (#653)
+- **skill**: highlight --type permanent filter in search skills (#270) (#647)
+- **skill**: remove redundant jq in session-to-permanent and declare jq prerequisite in promote (#558) (#643)
+- **skill**: make repair-first guidance consistent across skills and docs (#621) (#634)
+
+[1.20.0]: https://github.com/zhuxixi/jfox/compare/v1.19.0...v1.20.0
+
 ## [1.19.0] - 2026-12-06
 
 ### Features
