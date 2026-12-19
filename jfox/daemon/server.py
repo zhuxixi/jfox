@@ -34,6 +34,9 @@ _auto_summary_stop_event: Optional[threading.Event] = None
 _backup_task: Optional[asyncio.Task] = None
 _backup_stop_event: Optional[threading.Event] = None
 
+# 启动期一次性 prompt spool 自动补送 task（#594）
+_startup_spool_drain_task: Optional[asyncio.Task] = None
+
 
 def _load_model() -> None:
     """加载 embedding 模型（#609：与检索栈共享同一个 backend 单例）。
@@ -207,6 +210,76 @@ async def _maybe_stop_backup() -> None:
     _backup_stop_event = None
 
 
+def _run_startup_spool_drain() -> Optional[dict]:
+    """执行一次启动期 prompt spool 补送（幂等、异常自吸收，#594）。"""
+    try:
+        from ..global_config import get_global_config_manager
+        from ..prompts.service import drain_spool
+
+        cfg = get_global_config_manager().get_prompt_capture_config()
+        if not cfg.enabled:
+            logger.info("Daemon: prompt_capture 未启用，跳过启动期 spool drain")
+            return None
+
+        result = drain_spool()
+        if "error" in result:
+            logger.warning(
+                "Daemon: 启动期 spool drain 未完成（remaining=%d）: %s",
+                result.get("remaining", 0),
+                result["error"],
+            )
+        elif any(result.get(k, 0) for k in ("imported", "duplicates", "failed", "remaining")):
+            logger.info(
+                "Daemon: 启动期 spool drain 完成 "
+                "(imported=%d, duplicates=%d, failed=%d, remaining=%d)",
+                result.get("imported", 0),
+                result.get("duplicates", 0),
+                result.get("failed", 0),
+                result.get("remaining", 0),
+            )
+        else:
+            logger.debug("Daemon: 启动期 spool 目录为空，无需补送")
+        return result
+    except Exception as e:  # noqa: BLE001 — 启动补送失败绝不能影响 daemon 服务
+        logger.warning("Daemon: 启动期 spool drain 异常（已忽略）: %s", e)
+        return None
+
+
+def _maybe_start_startup_spool_drain() -> None:
+    """在后台异步调度一次启动期 prompt spool drain，不阻塞 HTTP 启动就绪（#594）。"""
+    global _startup_spool_drain_task
+    try:
+        from ..global_config import get_global_config_manager
+
+        cfg = get_global_config_manager().get_prompt_capture_config()
+        if not cfg.enabled:
+            logger.info("Daemon: prompt_capture 未启用，跳过启动期 spool drain")
+            return
+
+        async def _runner() -> None:
+            try:
+                await asyncio.to_thread(_run_startup_spool_drain)
+            except asyncio.CancelledError:
+                return
+
+        _startup_spool_drain_task = asyncio.create_task(_runner())
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Daemon: 调度启动期 spool drain 失败（已忽略）: %s", e)
+
+
+async def _maybe_stop_startup_spool_drain() -> None:
+    """shutdown 时清理仍在运行的启动期 spool drain task。"""
+    global _startup_spool_drain_task
+    if _startup_spool_drain_task is not None:
+        if not _startup_spool_drain_task.done():
+            _startup_spool_drain_task.cancel()
+        try:
+            await asyncio.gather(_startup_spool_drain_task, return_exceptions=True)
+        except Exception:
+            pass
+    _startup_spool_drain_task = None
+
+
 @asynccontextmanager
 async def lifespan(app):
     # prompt/fragment store 先于 embedding 模型初始化：
@@ -216,9 +289,11 @@ async def lifespan(app):
     _maybe_init_search()
     _maybe_start_auto_summary()
     _maybe_start_backup()
+    _maybe_start_startup_spool_drain()
     try:
         yield
     finally:
+        await _maybe_stop_startup_spool_drain()
         await _maybe_stop_backup()
         await _maybe_stop_auto_summary()
         from . import search_holder

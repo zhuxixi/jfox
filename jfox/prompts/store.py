@@ -12,7 +12,7 @@ import re
 import sqlite3
 import threading
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -120,9 +120,39 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_MIN_VALID_CAPTURED_AT = datetime(2020, 1, 1, tzinfo=timezone.utc)
+_MAX_FUTURE_SKEW = timedelta(minutes=5)
+
+
 def _parse_ts(ts: str) -> datetime:
     """容忍 Z 后缀的 ISO 解析（Python 3.10 fromisoformat 不认 Z）。"""
     return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+
+def _resolve_captured_at(event: Dict[str, Any], fallback_now: str) -> str:
+    """从 event 提取可验证的采集时间（优先 captured_at，次选 ts），非法则回落 fallback_now。
+
+    规则（#594）：
+    - 必须是非空 ISO-8601 字符串且显式携带时区信息（拒绝 naive 本地时间）；
+    - 转 UTC 后须落在 [2020-01-01T00:00:00Z, fallback_now + 5m] 合理区间内；
+    - 规范化为统一 UTC 格式 YYYY-MM-DDTHH:MM:SSZ。
+    """
+    raw = event.get("captured_at")
+    if not isinstance(raw, str) or not raw.strip():
+        raw = event.get("ts")
+    if not isinstance(raw, str) or not raw.strip():
+        return fallback_now
+    try:
+        dt = _parse_ts(raw.strip())
+    except (ValueError, TypeError):
+        return fallback_now
+    if dt.tzinfo is None:
+        return fallback_now
+    dt_utc = dt.astimezone(timezone.utc)
+    max_allowed = _parse_ts(fallback_now) + _MAX_FUTURE_SKEW
+    if dt_utc < _MIN_VALID_CAPTURED_AT or dt_utc > max_allowed:
+        return fallback_now
+    return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _normalize_prompt_text(text: str) -> str:
@@ -224,8 +254,8 @@ class PromptStore:
         )
 
         now = _utc_now()
-        # 事件内可验证时间优先（CC event 无标准时间字段，MVP 用摄入时间）
-        captured_at = now
+        # 事件内可验证时间优先（#594：补录 spool 时保留原始采集时间，非法则回落摄入时间）
+        captured_at = _resolve_captured_at(event, now)
         ph = _prompt_hash(prompt)
 
         try:

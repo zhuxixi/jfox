@@ -38,13 +38,16 @@ else
 fi
 [ -n "$CAPTURE_ID" ] || exit 0
 
-# 注入 jfox_capture_id（python3 权威解析，失败跳过避免坏 payload）
+# 注入 jfox_capture_id 与 captured_at（python3 权威解析，失败跳过避免坏 payload；#594）
 if command -v python3 >/dev/null 2>&1; then
     PAYLOAD="$(printf '%s' "$PAYLOAD" | python3 -c '
 import sys, json
+from datetime import datetime, timezone
 try:
     event = json.loads(sys.stdin.read())
     event["jfox_capture_id"] = sys.argv[1]
+    if not isinstance(event.get("captured_at"), str) or not event["captured_at"].strip():
+        event["captured_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     sys.stdout.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")))
 except Exception:
     sys.exit(1)

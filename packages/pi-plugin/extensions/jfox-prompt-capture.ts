@@ -66,6 +66,7 @@ export function buildCaptureEvent(
   input: CaptureInput,
   session: SessionInfo,
   captureId: string,
+  capturedAt: string = new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
 ): Record<string, unknown> {
   return {
     hook_event_name: "UserPromptSubmit",
@@ -75,6 +76,7 @@ export function buildCaptureEvent(
     transcript_path: session.file,
     cwd: session.cwd,
     jfox_capture_id: captureId,
+    captured_at: capturedAt,
   };
 }
 

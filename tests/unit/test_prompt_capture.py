@@ -257,3 +257,232 @@ def test_ingest_prompt_defaults_source_without_field(tmp_path):
     assert result["status"] == "stored"
     row = store.get_prompt(result["prompt_id"])
     assert row["source"] == "claude-code"
+
+
+# ---------------------------------------------------------------------------
+# #594: spool 目录解析/计数、原始采集时间保留、daemon 启动自动 drain、CC hook 时间注入
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_spool_dir_precedence(tmp_path, monkeypatch):
+    """spool 目录优先级：显式参数 > JFOX_PROMPT_SPOOL_DIR > config.spool_dir > 默认路径。"""
+    from jfox.global_config import PromptCaptureConfig
+    from jfox.prompts.service import default_spool_dir, resolve_spool_dir
+
+    explicit = tmp_path / "explicit"
+    env_dir = tmp_path / "from-env"
+    cfg_dir = tmp_path / "from-cfg"
+    cfg = PromptCaptureConfig(spool_dir=str(cfg_dir))
+
+    monkeypatch.setenv("JFOX_PROMPT_SPOOL_DIR", str(env_dir))
+    assert resolve_spool_dir(spool_dir=explicit, config=cfg) == explicit
+    assert resolve_spool_dir(config=cfg) == env_dir
+
+    monkeypatch.delenv("JFOX_PROMPT_SPOOL_DIR", raising=False)
+    assert resolve_spool_dir(config=cfg) == cfg_dir
+    assert resolve_spool_dir(config=PromptCaptureConfig(spool_dir=None)) == default_spool_dir()
+
+
+def test_count_spool_pending_counts_only_json_files(tmp_path, monkeypatch):
+    """count_spool_pending 只统计 *.json 常规文件，跳过 .tmp 和子目录，目录不存在返回 0。"""
+    from jfox.prompts.service import count_spool_pending
+
+    missing = tmp_path / "missing-spool"
+    monkeypatch.setenv("JFOX_PROMPT_SPOOL_DIR", str(missing))
+    assert count_spool_pending() == 0
+
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    (spool / "a.json").write_text("{}", encoding="utf-8")
+    (spool / "b.json").write_text("{}", encoding="utf-8")
+    (spool / "c.json.tmp").write_text("{}", encoding="utf-8")
+    (spool / "dir.json").mkdir()
+    monkeypatch.setenv("JFOX_PROMPT_SPOOL_DIR", str(spool))
+    assert count_spool_pending() == 2
+
+
+def test_insert_prompt_preserves_valid_captured_at_and_normalizes_utc(tmp_path):
+    """事件自带合法带时区 captured_at 或 ts 时保留原采集时间并统一为 UTC Z 后缀。"""
+    store = _store(tmp_path)
+    r1 = store.insert_prompt(
+        {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s1",
+            "prompt": "utc time",
+            "captured_at": "2026-10-26T02:09:15Z",
+        },
+        source_key="capture:ts-1",
+    )
+    assert store.get_prompt(r1["prompt_id"])["captured_at"] == "2026-10-26T02:09:15Z"
+
+    r2 = store.insert_prompt(
+        {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s1",
+            "prompt": "offset time",
+            "captured_at": "2026-10-26T10:09:15+08:00",
+        },
+        source_key="capture:ts-2",
+    )
+    assert store.get_prompt(r2["prompt_id"])["captured_at"] == "2026-10-26T02:09:15Z"
+
+    r3 = store.insert_prompt(
+        {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s1",
+            "prompt": "ts fallback",
+            "ts": "2026-10-26T03:00:00Z",
+        },
+        source_key="capture:ts-3",
+    )
+    assert store.get_prompt(r3["prompt_id"])["captured_at"] == "2026-10-26T03:00:00Z"
+
+
+@pytest.mark.parametrize(
+    "bad_ts",
+    [
+        "",
+        "not-a-timestamp",
+        "2026-10-26T02:09:15",  # naive without tzinfo
+        "2019-12-31T23:59:59Z",  # before 2020
+        "2099-01-01T00:00:00Z",  # far future
+        1234567890,  # non-string
+    ],
+)
+def test_insert_prompt_falls_back_on_invalid_or_untrusted_captured_at(tmp_path, bad_ts):
+    """非法、无时区、过早或超前未来的 captured_at 必须安全回退为当前 UTC 时间。"""
+    store = _store(tmp_path)
+    res = store.insert_prompt(
+        {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s1",
+            "prompt": "bad ts",
+            "captured_at": bad_ts,
+        },
+        source_key="capture:bad-ts",
+    )
+    assert res["status"] == "stored"
+    stored_ts = store.get_prompt(res["prompt_id"])["captured_at"]
+    assert stored_ts.endswith("Z")
+    assert stored_ts != str(bad_ts)
+
+
+def test_drain_spool_preserves_original_captured_at(tmp_path, monkeypatch):
+    """离线 spool 文件在后续 drain 补录后保留原始 captured_at，不再覆写为 drain 瞬间。"""
+    from jfox.prompts.service import drain_spool
+
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    orig_ts = "2026-10-26T02:09:30Z"
+    (spool / "cap-offline.json").write_text(
+        json.dumps(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "source": "pi-coding-agent",
+                "session_id": "sess-offline",
+                "prompt": "停机期间发送的问题",
+                "jfox_capture_id": "cap-offline",
+                "captured_at": orig_ts,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("JFOX_PROMPT_SPOOL_DIR", str(spool))
+    store = _store(tmp_path)
+    result = drain_spool(store=store)
+    assert result == {"imported": 1, "duplicates": 0, "failed": 0, "remaining": 0}
+    row = store.get_prompt(1)
+    assert row["captured_at"] == orig_ts
+    assert row["source"] == "pi-coding-agent"
+
+
+def test_startup_spool_drain_recovers_backlog_and_skips_when_disabled(tmp_path, monkeypatch):
+    """daemon 启动期 _run_startup_spool_drain 自动恢复积压；禁用时跳过不触碰 spool。"""
+    from jfox.daemon.server import _run_startup_spool_drain
+    from jfox.global_config import PromptCaptureConfig
+
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    db_path = tmp_path / "fragments.db"
+    (spool / "cap-boot.json").write_text(
+        json.dumps(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-boot",
+                "prompt": "停机期积压消息",
+                "jfox_capture_id": "cap-boot",
+                "captured_at": "2026-10-26T02:15:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("JFOX_PROMPT_SPOOL_DIR", str(spool))
+    monkeypatch.setenv("JFOX_FRAGMENTS_DB", str(db_path))
+
+    # 1) disabled → 跳过且保留 spool 文件
+    monkeypatch.setattr(
+        "jfox.global_config.get_global_config_manager",
+        lambda: type(
+            "M", (), {"get_prompt_capture_config": lambda self: PromptCaptureConfig(enabled=False)}
+        )(),
+    )
+    assert _run_startup_spool_drain() is None
+    assert (spool / "cap-boot.json").exists()
+
+    # 2) enabled → 自动导入并清空 spool，保留原采集时间
+    monkeypatch.setattr(
+        "jfox.global_config.get_global_config_manager",
+        lambda: type(
+            "M", (), {"get_prompt_capture_config": lambda self: PromptCaptureConfig(enabled=True)}
+        )(),
+    )
+    res = _run_startup_spool_drain()
+    assert res == {"imported": 1, "duplicates": 0, "failed": 0, "remaining": 0}
+    assert not (spool / "cap-boot.json").exists()
+
+    store = PromptStore(db_path=db_path)
+    try:
+        row = store.get_prompt(1)
+        assert row["prompt"] == "停机期积压消息"
+        assert row["captured_at"] == "2026-10-26T02:15:00Z"
+    finally:
+        store.close()
+
+
+def test_cc_hook_injects_utc_captured_at_into_spool(tmp_path):
+    """CC fragment-capture.sh 离线写 spool 时自动注入合法 UTC captured_at（不覆盖已有值）。"""
+    import os
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    bash = shutil.which("bash")
+    if not bash or os.name == "nt":
+        pytest.skip("bash hook test runs on POSIX")
+
+    hook = Path(__file__).resolve().parents[2] / "packages/cc-plugin/hooks/fragment-capture.sh"
+    spool = tmp_path / "cc-spool"
+    env = {
+        **os.environ,
+        "JFOX_PROMPT_SPOOL_DIR": str(spool),
+        "JFOX_DAEMON_URL": "http://127.0.0.1:1",  # 强制离线留 spool，绝不触碰 live daemon
+    }
+    env.pop("JFOX_INTERNAL_SESSION", None)
+
+    event = {"hook_event_name": "UserPromptSubmit", "session_id": "cc-s1", "prompt": "hi cc"}
+    proc = subprocess.run(
+        [bash, str(hook)],
+        input=json.dumps(event),
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0
+    files = list(spool.glob("*.json"))
+    assert len(files) == 1
+    payload = json.loads(files[0].read_text(encoding="utf-8"))
+    assert payload["jfox_capture_id"]
+    assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", payload["captured_at"])
