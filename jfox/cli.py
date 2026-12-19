@@ -1197,6 +1197,18 @@ def add(
         raise typer.Exit(1)
 
 
+def _format_search_json_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    """构造 search --json 的单条结果项：保留 metadata 并提升 title/type 顶层快捷字段（#560）。"""
+    formatted = dict(item)
+    metadata = item.get("metadata")
+    if isinstance(metadata, dict):
+        if "title" not in formatted and "title" in metadata:
+            formatted["title"] = metadata["title"]
+        if "type" not in formatted and "type" in metadata:
+            formatted["type"] = metadata["type"]
+    return formatted
+
+
 def _search_impl(
     query: str,
     top: int,
@@ -1230,12 +1242,13 @@ def _search_impl(
         include_archived=include_archived,
     )
 
+    formatted_results = [_format_search_json_item(r) for r in results]
     result = {
         "query": query,
         "mode": search_mode,
         "include_archived": include_archived,
-        "total": len(results),
-        "results": results,
+        "total": len(formatted_results),
+        "results": formatted_results,
     }
 
     if output_format == "json":
@@ -2882,6 +2895,32 @@ def _inbox_impl(
             console.print(f"- [{time_str}] [{type_badge}] {m.title}")
 
 
+def _build_suggest_links_payload(
+    content: str,
+    suggestions: List[Dict[str, Any]],
+    threshold: float,
+    warning: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """构造 suggest-links --json 输出（#502/#560）。
+
+    保留既有 suggestions / total_suggestions 字段，同时提供与 search --json 同构的
+    results / total 快捷别名，使 `.results[].title` 等 jq 表达式在两命令间通用。
+    """
+    items = list(suggestions)
+    payload: Dict[str, Any] = {
+        "success": True,
+        "content": content[:200] + "..." if len(content) > 200 else content,
+        "total": len(items),
+        "total_suggestions": len(items),
+        "threshold": threshold,
+        "results": items,
+        "suggestions": items,
+    }
+    if warning is not None:
+        payload["warnings"] = [warning]
+    return payload
+
+
 def _suggest_links_impl(
     content: str,
     top_k: int,
@@ -2898,18 +2937,14 @@ def _suggest_links_impl(
     engine = get_search_engine()
     degraded = engine.last_embed_warning is not None
 
-    result = {
-        "content": content[:200] + "..." if len(content) > 200 else content,
-        "total_suggestions": len(suggestions),
-        "threshold": threshold,
-        "suggestions": suggestions,
-    }
-
     if output_format == "json":
-        if degraded:
-            result["warnings"] = [_embed_warning_payload(engine)]
-        # #502 统一 schema：成功路径携带 success 标志
-        print(output_json({"success": True, **result}))
+        warning = _embed_warning_payload(engine) if degraded else None
+        # #502/#560 统一 schema：成功路径携带 success 标志及 results/total 同构别名
+        print(
+            output_json(
+                _build_suggest_links_payload(content, suggestions, threshold, warning=warning)
+            )
+        )
     else:
         if degraded:
             console.print("[yellow]⚠ 语义组件不可用，当前仅使用关键词匹配[/yellow]")
