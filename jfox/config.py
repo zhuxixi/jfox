@@ -132,13 +132,19 @@ def _reset_singletons():
     """重置所有缓存的单例（搜索引擎、向量存储、BM25 索引、embedding 后端、元数据索引）"""
     import importlib
 
-    for module_name, fn_name in [
+    # daemon 进程内 embedding backend 由 /encode 与常驻检索共享，跨库共用同一模型；
+    # use_kb() 切库时跳过 reset_backend，避免下一次检索重新加载模型（#611 项 1）。
+    in_daemon = bool(os.environ.get("JFOX_DAEMON_PROCESS"))
+    targets = [
         (".bm25_index", "reset_bm25_index"),
         (".search_engine", "reset_search_engine"),
         (".vector_store", "reset_vector_store"),
-        (".embedding_backend", "reset_backend"),
         (".note_index", "reset_note_index"),
-    ]:
+    ]
+    if not in_daemon:
+        targets.insert(3, (".embedding_backend", "reset_backend"))
+
+    for module_name, fn_name in targets:
         try:
             module = importlib.import_module(module_name, package="jfox")
             getattr(module, fn_name)()

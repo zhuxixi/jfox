@@ -5,6 +5,7 @@ import logging
 import re
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -59,6 +60,8 @@ class VectorStore:
         self._read_only_tempdir: Optional[tempfile.TemporaryDirectory[str]] = None
         self._read_only_snapshot: Optional[Path] = None
         self._owns_read_only_client = False
+        self._reopen_lock = threading.Lock()
+        self._handle_generation: int = 0
         # Surfaced dimension-mismatch warning for CLI display (#442).
         # Set by add_note()/search() when ChromaDB reports dim mismatch;
         # CLI add/search commands print it after their main work.
@@ -133,6 +136,60 @@ class VectorStore:
         )
 
         logger.info(f"VectorStore initialized at {self.persist_directory}")
+
+    @property
+    def handle_generation(self) -> int:
+        """当前 Chroma 句柄代际，每次 reopen 成功递增。"""
+        return self._handle_generation
+
+    def reopen(self, *, expected_generation: Optional[int] = None) -> bool:
+        """释放旧的 Chroma 客户端/集合句柄并重新初始化（#611 项 2）。
+
+        使用实例锁与代际检查保证并发失效请求只重建一次；
+        不会改动 _get_existing_collection() 的只读快照读取路径。
+
+        Args:
+            expected_generation: 调用方观测到的旧代际。若期间已有其他线程完成重建，
+                则直接返回 False，避免重复关闭刚建好的客户端。
+
+        Returns:
+            True 表示本次实际执行了重建；False 表示已被其他并发调用提前重建。
+        """
+        with self._reopen_lock:
+            if expected_generation is not None and self._handle_generation != expected_generation:
+                return False
+
+            if self._owns_read_only_client or self._read_only_tempdir is not None:
+                try:
+                    self._discard_read_only_snapshot()
+                except Exception as exc:  # noqa: BLE001 - best-effort cleanup before reopen
+                    logger.debug("VectorStore reopen 清理只读快照失败（忽略并继续）: %s", exc)
+            else:
+                old_client = self.client
+                close_fn = getattr(old_client, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception as exc:  # noqa: BLE001 - best-effort close
+                        logger.debug("VectorStore reopen 关闭旧客户端失败（忽略并继续）: %s", exc)
+
+            self.client = None
+            self.collection = None
+            try:
+                self.init()
+            except Exception:
+                # 避免留下半初始化的 client/collection 导致后续 init() 提前返回
+                self.client = None
+                self.collection = None
+                raise
+
+            self._handle_generation += 1
+            logger.info(
+                "VectorStore reopened at %s (generation=%d)",
+                self.persist_directory,
+                self._handle_generation,
+            )
+            return True
 
     def add_note(self, note: Note) -> bool:
         """添加笔记到向量存储"""

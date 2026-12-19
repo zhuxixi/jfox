@@ -132,7 +132,7 @@ def _post_search(
 
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read().decode("utf-8")
+            raw_bytes = response.read()
     except urllib.error.HTTPError as exc:
         raise SearchTransportError(f"HTTP {exc.code} from {endpoint}") from exc
     except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
@@ -141,8 +141,10 @@ def _post_search(
         raise SearchTransportError(f"cannot reach {endpoint}: {exc}") from exc
 
     try:
+        raw = raw_bytes.decode("utf-8")
         return json.loads(raw)
     except ValueError as exc:
+        # UnicodeDecodeError 是 ValueError 子类，与非法 JSON 统一转为传输错误（#611 项 4）
         raise SearchTransportError(f"invalid JSON from {endpoint}: {exc}") from exc
 
 
