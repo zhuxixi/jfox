@@ -68,7 +68,7 @@ Notes are Markdown files with YAML frontmatter stored under `~/.zettelkasten/<kb
 | `git_extractor.py` | Git 仓库数据提取器（ingest 功能） |
 | `model_downloader.py` | Embedding 模型下载与缓存管理 |
 | `note_index.py` | 笔记索引管理（文件名↔ID 映射） |
-| `indexer.py` | File monitoring (watchdog) + incremental indexing；`index repair` 的 plan/execute（#387）：`plan_repair` 纯函数把 `verify_index()` 差集分类成 `RepairPlan`（无 IO、不加载模型），`execute_repair` 按计划先批量清孤儿再逐条重嵌 missing |
+| `indexer.py` | File monitoring (watchdog) + incremental indexing；`index verify`/`repair` 双索引 id 级对账与增量修复（#387/#616，`checked: "vector_store+bm25"`）：`verify_bm25_index()` / `Indexer(bm25_index=...).verify_index()` 共用一次 frontmatter 扫盘（含 archived），`plan_repair` 纯函数把差集分类成 `RepairPlan`（无 IO、不加载模型，BM25 漂移不依赖语义组件），`execute_repair` 先批量清孤儿再补缺失（BM25 聚合后仅触发一次 `_rebuild_index` + `_save`） |
 | `index_state.py` | 索引状态持久层（#539）：`.zk/index_state.json` 原子写；`index rebuild`/`rebuild-bm25`/`repair` 成功后落盘，`index status` 的 `last_rebuild`/`bm25_indexed`/`last_repair` 事实来源（watcher 内存计数器已删，status 只报持久化真实状态），#624 起另带 `last_repair_repaired`/`last_repair_removed`（上次 repair 实际计数，int 或 null）；repair JSON 的 `bm25_added`/`bm25_removed` 同为实际变更数非提交数（#623） |
 | `note.py` | Markdown file CRUD with YAML frontmatter |
 | `models.py` | `Note` data model with frontmatter serialization |

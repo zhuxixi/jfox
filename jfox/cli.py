@@ -3221,6 +3221,9 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                             console.print(f"[yellow]  ... and {len(unresolved) - 5} more[/yellow]")
 
         elif action == "verify":
+            from .bm25_index import get_bm25_index
+
+            indexer.bm25_index = get_bm25_index()
             verification = indexer.verify_index()
 
             result = verification
@@ -3235,18 +3238,25 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                     console.print(f"[red]✗[/red] {verification['error']}")
                     raise typer.Exit(1)
 
-                console.print(
-                    "[bold]Vector Store Verification[/bold] "
-                    "[dim](BM25 not covered — see `jfox index bm25-status`)[/dim]"
-                )
-                if verification["healthy"]:
-                    console.print("[green]✓[/green] Vector index is healthy")
+                checked = verification.get("checked", "vector_store")
+                if checked == "vector_store+bm25":
+                    console.print("[bold]Index Verification (Vector Store + BM25)[/bold]")
                 else:
-                    console.print("[yellow]⚠[/yellow] Vector index has issues")
+                    console.print(
+                        "[bold]Vector Store Verification[/bold] "
+                        "[dim](BM25 not covered — see `jfox index bm25-status`)[/dim]"
+                    )
+                if verification["healthy"]:
+                    console.print("[green]✓[/green] Index is healthy")
+                else:
+                    console.print("[yellow]⚠[/yellow] Index has issues")
 
+                console.print(f"  Checked: {checked}")
                 console.print(f"  Files: {verification['total_files']}")
                 console.print(f"  Valid IDs: {verification['unique_ids']}")
-                console.print(f"  Indexed: {verification['total_indexed']}")
+                console.print(f"  Vector Indexed: {verification['total_indexed']}")
+                if "bm25_total_indexed" in verification:
+                    console.print(f"  BM25 Indexed: {verification['bm25_total_indexed']}")
 
                 if verification["unreadable_files"]:
                     console.print(
@@ -3265,7 +3275,7 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
 
                 if verification["missing_from_index"]:
                     console.print(
-                        f"\n[yellow]Missing from index "
+                        f"\n[yellow]Missing from vector index "
                         f"({len(verification['missing_from_index'])}):[/yellow]"
                     )
                     for nid in verification["missing_from_index"][:5]:
@@ -3273,10 +3283,26 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
 
                 if verification["orphaned_in_index"]:
                     console.print(
-                        f"\n[yellow]Orphaned in index "
+                        f"\n[yellow]Orphaned in vector index "
                         f"({len(verification['orphaned_in_index'])}):[/yellow]"
                     )
                     for nid in verification["orphaned_in_index"][:5]:
+                        console.print(f"  - {nid}")
+
+                if verification.get("bm25_missing_from_index"):
+                    console.print(
+                        f"\n[yellow]Missing from BM25 index "
+                        f"({len(verification['bm25_missing_from_index'])}):[/yellow]"
+                    )
+                    for nid in verification["bm25_missing_from_index"][:5]:
+                        console.print(f"  - {nid}")
+
+                if verification.get("bm25_orphaned_in_index"):
+                    console.print(
+                        f"\n[yellow]Orphaned in BM25 index "
+                        f"({len(verification['bm25_orphaned_in_index'])}):[/yellow]"
+                    )
+                    for nid in verification["bm25_orphaned_in_index"][:5]:
                         console.print(f"  - {nid}")
 
         elif action == "repair":
@@ -3290,6 +3316,8 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
             )
             from .indexer import execute_repair, plan_repair
 
+            bm25_index = get_bm25_index()
+            indexer.bm25_index = bm25_index
             verification = indexer.verify_index()
             try:
                 plan = plan_repair(verification, is_embedding_service_available())
@@ -3301,7 +3329,6 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                     console.print(f"[red]✗[/red] {e}")
                 raise typer.Exit(1)
 
-            bm25_index = get_bm25_index()
             try:
                 report = execute_repair(plan, indexer.vector_store, bm25_index, config)
             except Exception as e:
@@ -3335,9 +3362,12 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                 else:
                     console.print(f"[red]✗[/red] {result['error']}")
 
-                console.print(f"  Repaired: {len(report.repaired)}")
-                console.print(f"  Removed:  {len(report.removed)}")
-                console.print(f"  Failed:   {len(report.failed)}")
+                console.print(f"  Checked:      {report.checked}")
+                console.print(f"  Repaired:     {len(report.repaired)}")
+                console.print(f"  Removed:      {len(report.removed)}")
+                console.print(f"  BM25 Added:   {report.bm25_added}")
+                console.print(f"  BM25 Removed: {report.bm25_removed}")
+                console.print(f"  Failed:       {len(report.failed)}")
                 console.print(f"  Skipped (no embedding): {len(report.skipped_no_embedding)}")
 
                 for warning in result.get("vector_dimension_warning"), result.get(
@@ -3374,24 +3404,38 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                     for p in report.unreadable_files[:5]:
                         console.print(f"  - {p}")
 
-                # noop 文案分两种情形（R2-G1）
+                # noop 文案分两种情形（R2-G1 / #616 双索引口径）
                 if report.noop:
                     if not report.skipped_no_embedding:
-                        console.print("[green]向量差集已一致，无需修复[/green]")
+                        if report.checked == "vector_store+bm25":
+                            console.print("[green]向量与 BM25 差集均已一致，无需修复[/green]")
+                        else:
+                            console.print("[green]向量差集已一致，无需修复[/green]")
                         if report.duplicate_ids or report.unreadable_files:
                             console.print(
                                 f"[yellow]另有 {len(report.duplicate_ids)} 条重复 id / "
                                 f"{len(report.unreadable_files)} 个不可读文件，见 `index verify`[/yellow]"
                             )
-                elif not report.repaired and not report.removed and report.skipped_no_embedding:
+                elif (
+                    not report.repaired
+                    and not report.removed
+                    and not report.bm25_added
+                    and not report.bm25_removed
+                    and report.skipped_no_embedding
+                ):
                     console.print(
                         f"[yellow]无可执行的修复：{len(report.skipped_no_embedding)} 条 missing "
                         f"因语义组件不可用被跳过（见 skipped_no_embedding）[/yellow]"
                     )
 
-                console.print(
-                    "[dim]BM25 自身漂移不在本次覆盖范围，见 `jfox index bm25-status`[/dim]"
-                )
+                if report.checked == "vector_store+bm25":
+                    console.print(
+                        "[dim]覆盖范围: 向量索引 + BM25 索引（id 级差集修复；内部损坏请用 `jfox index rebuild`）[/dim]"
+                    )
+                else:
+                    console.print(
+                        "[dim]BM25 自身漂移不在本次覆盖范围，见 `jfox index bm25-status`[/dim]"
+                    )
 
             # D12：success:false → exit 1，与输出格式无关（JSON 先打印再退出）
             if not result["success"]:

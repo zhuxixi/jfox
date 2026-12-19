@@ -45,7 +45,7 @@ class TestRepairCli:
         data = json.loads(r.output)
         assert data["success"] is True
         assert data["noop"] is True
-        assert data["checked"] == "vector_store"
+        assert data["checked"] == "vector_store+bm25"
         for k in ("repaired", "removed", "failed", "skipped_no_embedding"):
             assert data[k] == []
         assert "error" not in data
@@ -192,7 +192,7 @@ class TestRepairCli:
     def test_table_mode_shows_two_noop_wordings(self, cli):
         _reset_global_config_cache()
         r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name])
-        assert "向量差集已一致" in r.output
+        assert "向量与 BM25 差集均已一致" in r.output
         assert "BM25" in r.output  # 固定覆盖范围提示
 
     def test_table_mode_no_encode_wording(self, cli):
@@ -208,7 +208,7 @@ class TestRepairCli:
         with patch("jfox.embedding_backend.is_embedding_service_available", return_value=False):
             r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name])
         assert "语义组件不可用" in r.output
-        assert "向量差集已一致" not in r.output
+        assert "差集均已一致" not in r.output
 
     def test_verify_error_never_calls_execute_repair(self, cli, monkeypatch):
         """A9：verify 返回 error 时 repair 必须零写入（不进入 execute_repair）。"""
