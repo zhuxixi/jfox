@@ -3,6 +3,7 @@
 import codecs
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -17,7 +18,7 @@ import time
 import warnings
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 import yaml
 
@@ -4750,6 +4751,8 @@ def _build_upgrade_command(method: str) -> Optional[List[str]]:
 # update 流式输出的常量（设计见 docs/superpowers/specs/2026-12-08-self-update-stream-output-design.md）
 _UPGRADE_STREAM_PREFIX = "│ "  # 子进程每行的展示前缀
 _UPGRADE_IDLE_INTERVAL = 10.0  # 空闲多久打一次心跳（秒）
+_UPGRADE_IDLE_TIMEOUT = 300.0  # 流式模式默认空闲超时（秒）：静默超过此值才止损（#663）
+_UPGRADE_TOTAL_TIMEOUT = 1800.0  # 缓冲模式默认总超时 & 流式模式兜底硬总上限（秒，#663）
 _UPGRADE_POLL_INTERVAL = 0.5  # 主循环从队列取数据的单次等待上限（秒）
 _UPGRADE_READ_CHUNK = 4096  # reader 线程每次读取的字节数
 _UPGRADE_SENTINEL = None  # reader 线程结束标记（队列里出现 None 即结束）
@@ -4776,9 +4779,19 @@ def _format_heartbeat(elapsed_seconds: float) -> str:
     return f"{_UPGRADE_STREAM_PREFIX} …仍在进行（已 {int(elapsed_seconds)}s）"
 
 
-def _error_summary_from_output(text: str, fallback: str) -> str:
-    """取输出最后一个非空行作为失败摘要；没有则用 fallback"""
-    for line in reversed(text.splitlines()):
+def _coerce_process_text(value: Any) -> str:
+    """将子进程异常上的 stdout/stderr 归一化为 str（CPython 在 TimeoutExpired 下仍返回 bytes）。"""
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _error_summary_from_output(text: Union[str, bytes, bytearray, None], fallback: str) -> str:
+    """取输出最后一个非空行作为失败摘要；没有则用 fallback（自动解码 bytes，#663）"""
+    normalized = _coerce_process_text(text)
+    for line in reversed(normalized.splitlines()):
         if line.strip():
             return line.strip()
     return fallback
@@ -4809,51 +4822,78 @@ def _pump_upgrade_output(
     timeout: float,
     start: float,
     clock: Callable[[], float] = time.monotonic,
+    max_timeout: Optional[float] = None,
 ) -> str:
-    """消费 reader 线程放入队列的文本块：切行转发、空闲心跳、超时止损。
+    """消费 reader 线程放入队列的文本块：切行转发、空闲心跳、空闲超时止损（#663）。
 
     source 只需 queue.Queue 的 get(timeout=...) 协议，proc 只需 kill() / wait(timeout=...)，
     两者都可注入替身，单测不启动真实子进程。返回累积的子进程全文。
 
-    - 每轮循环先查 deadline：子进程持续输出、从不空闲时超时也必须生效。
-    - reader 结束（哨兵）后用剩余 deadline 等子进程退出：reader 若异常提前退出，
+    - 超时语义（#663）：`timeout` 为空闲超时（持续有真实输出即顺延，心跳不重置空闲计时）；
+      `max_timeout` 为可选硬总上限，防止异常输出无限续命。
+    - reader 结束（哨兵）后用剩余有效 deadline 等子进程退出：reader 若异常提前退出，
       子进程仍在跑，没有这层兜底就会无限阻塞。
     - 超时 / 非零退出各自抛 TimeoutExpired / CalledProcessError（已 kill 的不重复 kill）；
       其余异常（KeyboardInterrupt、emit / heartbeat 抛错）先 kill 再重抛。
     """
-    deadline = start + timeout
+    hard_deadline = start + max_timeout if max_timeout is not None else None
     carry = ""
     chunks: List[str] = []
-    last_output = start
+    last_real_output = start
+    last_heartbeat = start
+
+    def _effective_deadline() -> float:
+        idle_deadline = last_real_output + timeout
+        if hard_deadline is not None:
+            return min(idle_deadline, hard_deadline)
+        return idle_deadline
+
+    def _timeout_duration(now_val: float) -> float:
+        if (
+            max_timeout is not None
+            and hard_deadline is not None
+            and now_val >= hard_deadline
+            and now_val < last_real_output + timeout
+        ):
+            return max_timeout
+        return timeout
+
     try:
         while True:
             now = clock()
+            deadline = _effective_deadline()
             if now >= deadline:
                 _kill_upgrade_process(proc)
-                raise subprocess.TimeoutExpired(command, timeout, output="".join(chunks))
+                raise subprocess.TimeoutExpired(
+                    command, _timeout_duration(now), output="".join(chunks)
+                )
             try:
                 item = source.get(timeout=min(poll_interval, deadline - now))
             except queue.Empty:
-                if heartbeat is not None and now - last_output >= idle_interval:
+                if heartbeat is not None and now - last_heartbeat >= idle_interval:
                     heartbeat(now - start)
-                    last_output = now
+                    last_heartbeat = now
                 continue
             if item is _UPGRADE_SENTINEL:
                 break
             if item:
                 chunks.append(item)
-                last_output = now
+                last_real_output = now
+                last_heartbeat = now
                 lines, carry = _split_output_lines(carry + item)
                 for line in lines:
                     emit(line)
         if carry.strip():
             emit(carry)
-        remaining = max(0.0, deadline - clock())
+        now_after = clock()
+        remaining = max(0.0, _effective_deadline() - now_after)
         try:
             returncode = proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             _kill_upgrade_process(proc)
-            raise subprocess.TimeoutExpired(command, timeout, output="".join(chunks))
+            raise subprocess.TimeoutExpired(
+                command, _timeout_duration(now_after), output="".join(chunks)
+            )
         if returncode != 0:
             raise subprocess.CalledProcessError(
                 returncode, command, output="".join(chunks), stderr="".join(chunks)
@@ -4873,16 +4913,18 @@ def _run_upgrade(
     emit: Optional[Callable[[str], None]] = None,
     heartbeat: Optional[Callable[[float], None]] = None,
     idle_interval: float = _UPGRADE_IDLE_INTERVAL,
-    timeout: float = 300.0,
+    timeout: Optional[float] = None,
+    max_timeout: Optional[float] = None,
 ) -> dict:
     """执行升级命令并分别返回标准输出与错误输出。
 
-    stream=False：缓冲模式（json 路径），行为与历史一致。
+    stream=False：缓冲模式（json 路径），默认总超时 1800s 以覆盖 embed 大依赖重下载。
     stream=True：二进制管道合并 stdout/stderr（uv 的进度全在 stderr），reader 线程
     read1 + 增量 UTF-8 解码后逐块入队，主线程边收边转发（emit），空闲超阈值打心跳，
-    超时 kill。返回 stdout=合并全文、stderr=""。
+    默认空闲超时 300s（持续输出自动续命，兜底总上限 1800s）。返回 stdout=合并全文、stderr=""。
     """
     if not stream:
+        effective_timeout = _UPGRADE_TOTAL_TIMEOUT if timeout is None else timeout
         result = subprocess.run(
             command,
             check=True,
@@ -4891,12 +4933,17 @@ def _run_upgrade(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
+            timeout=effective_timeout,
         )
         return {
             "stdout": (result.stdout or "").strip(),
             "stderr": (result.stderr or "").strip(),
         }
+
+    effective_idle_timeout = _UPGRADE_IDLE_TIMEOUT if timeout is None else timeout
+    effective_max_timeout = (
+        max(_UPGRADE_TOTAL_TIMEOUT, effective_idle_timeout) if max_timeout is None else max_timeout
+    )
 
     sink: Callable[[str], None] = emit if emit is not None else (lambda _line: None)
     proc = subprocess.Popen(
@@ -4944,8 +4991,9 @@ def _run_upgrade(
             heartbeat=heartbeat,
             idle_interval=idle_interval,
             poll_interval=_UPGRADE_POLL_INTERVAL,
-            timeout=timeout,
+            timeout=effective_idle_timeout,
             start=time.monotonic(),
+            max_timeout=effective_max_timeout,
         )
     finally:
         # 成功 / CalledProcessError / TimeoutExpired / KeyboardInterrupt 都 join，不留游离线程
@@ -5030,6 +5078,7 @@ def _update_impl(
     stream: bool = False,
     emit: Optional[Callable[[str], None]] = None,
     heartbeat: Optional[Callable[[float], None]] = None,
+    timeout: Optional[float] = None,
 ) -> dict:
     """update 命令的内部实现"""
     from . import __version__
@@ -5056,9 +5105,14 @@ def _update_impl(
     command_str = _format_upgrade_command(command) if command else None
 
     try:
-        upgrade_result = _run_upgrade(  # type: ignore[arg-type]
-            command, stream=stream, emit=emit, heartbeat=heartbeat
-        )
+        upgrade_kwargs: Dict[str, Any] = {
+            "stream": stream,
+            "emit": emit,
+            "heartbeat": heartbeat,
+        }
+        if timeout is not None:
+            upgrade_kwargs["timeout"] = timeout
+        upgrade_result = _run_upgrade(command, **upgrade_kwargs)  # type: ignore[arg-type]
     except (
         subprocess.CalledProcessError,
         subprocess.TimeoutExpired,
@@ -5066,8 +5120,8 @@ def _update_impl(
         OSError,
         UnicodeDecodeError,
     ) as e:
-        stderr = getattr(e, "stderr", None) or ""
-        stdout = getattr(e, "stdout", None) or ""
+        stderr = _coerce_process_text(getattr(e, "stderr", None))
+        stdout = _coerce_process_text(getattr(e, "stdout", None))
         return {
             "success": False,
             "method": method,
@@ -5105,6 +5159,11 @@ def update(
     json_output: bool = typer.Option(
         False, "--json", help="JSON 输出（快捷方式，等同于 --format json）"
     ),
+    timeout: Optional[float] = typer.Option(
+        None,
+        "--timeout",
+        help="升级超时秒数（table 流式模式为空闲超时，默认 300s；--json 模式为总超时，默认 1800s）",
+    ),
 ):
     """升级 jfox 到最新版本"""
     try:
@@ -5113,6 +5172,14 @@ def update(
 
         if output_format not in {"table", "json"}:
             console.print("[red]X[/red] Error: --format 必须是 table 或 json")
+            raise typer.Exit(2)
+
+        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+            err_msg = "--timeout 必须是大于 0 的有限数值"
+            if output_format == "json":
+                print(output_json({"success": False, "error": err_msg}))
+                raise typer.Exit(1)
+            console.print(f"[red]X[/red] Error: {err_msg}")
             raise typer.Exit(2)
 
         # table 模式：升级前打印进度提示，并流式透传子进程输出（设计见
@@ -5125,7 +5192,7 @@ def update(
         if stream:
             console.print(
                 "[bold green]正在升级 jfox...[/bold green] "
-                "可能需要 1-3 分钟（取决于网络速度），请耐心等待"
+                "可能需要数分钟（视下载量与网络速度而定，含 embed 依赖时耗时更长），请耐心等待"
             )
             command = _build_upgrade_command(method)
             if command:
@@ -5143,7 +5210,7 @@ def update(
             # 心跳只在 TTY 打：重定向 / CI 的日志里不要噪声
             heartbeat = _heartbeat if console.is_terminal else None
 
-        result = _update_impl(stream=stream, emit=emit, heartbeat=heartbeat)
+        result = _update_impl(stream=stream, emit=emit, heartbeat=heartbeat, timeout=timeout)
 
         if output_format == "json":
             print(output_json(result))

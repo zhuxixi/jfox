@@ -1466,3 +1466,4 @@ jfox update [OPTIONS]
 |---|---|---|---|---|---|---|---|
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+| `timeout` | `--timeout` | FLOAT | no | — | — | no | no |
