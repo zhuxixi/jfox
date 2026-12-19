@@ -14,3 +14,4 @@ def test_edit_link_fields_documented():
     text = DOC.read_text(encoding="utf-8")
     assert "note{id,title,type,filepath,links,backlinks}" in text
     assert "`links_added[], links_removed[]`（恒有，可为空数组）" in text
+    assert "ambiguous_links[]" in text

@@ -228,6 +228,35 @@ class TestResolveWikiLinks:
         assert perm.id in collected[0]
         assert not caplog.records
 
+    def test_duplicate_title_self_winner_still_reports_ambiguity(self):
+        """#470 CR：当自身恰为同名标题赢家被自链过滤时，仍应上报同名歧义以便改用 [[ID|Title]]"""
+        from jfox.cli import resolve_wiki_links
+        from jfox.models import NoteType
+
+        perm = _make_meta("20260830000001", "共享标题")
+        perm.type = NoteType.PERMANENT
+        perm.archived = False
+        cand = _make_meta("20260830000002", "共享标题")
+        cand.type = NoteType.CANDIDATE
+        cand.archived = False
+
+        idx = MagicMock()
+        idx.find_by_id.return_value = None
+        idx.find_by_title.return_value = perm
+        idx.find_all_by_title.return_value = [perm, cand]
+        idx.get_all_meta.return_value = [perm, cand]
+
+        collected = []
+        with patch("jfox.note_index.get_note_index", return_value=idx):
+            resolved, unresolved = resolve_wiki_links(
+                "引用 [[共享标题]]", self_id=perm.id, ambiguities=collected
+            )
+
+        assert resolved == []
+        assert unresolved == []
+        assert len(collected) == 1
+        assert cand.id in collected[0]
+
     def test_duplicate_title_with_single_active_note_does_not_warn(self, caplog):
         """#470：仅有一条未归档笔记与已归档副本重名时，不打误报歧义告警"""
         import logging

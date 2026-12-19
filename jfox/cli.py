@@ -544,7 +544,7 @@ def resolve_wiki_links(
         content: 笔记正文（原文，不会被修改）
         self_id: 当前笔记 ID，用于自链过滤；add 场景传 None（新笔记尚未入索引，
                  resolve_link_target 不可能命中自身）
-        ambiguities: 可选输出列表，透传给 resolve_link_target 收集同名歧义摘要（跳过自链）
+        ambiguities: 可选输出列表，透传给 resolve_link_target 收集同名歧义摘要（即使命中自身被自链过滤仍保留歧义提示）
 
     Returns:
         (resolved_links, unresolved_titles)
@@ -558,14 +558,15 @@ def resolve_wiki_links(
         local_ambig: Optional[List[str]] = [] if ambiguities is not None else None
         target_id = resolve_link_target(candidates, ambiguities=local_ambig)
         if target_id:
-            if target_id == self_id:
-                continue
-            if target_id not in resolved_links:
-                resolved_links.append(target_id)
+            # 即使命中的首选条目恰为自身（自链过滤），仍保留同名歧义提示以便用户改用 [[ID|Title]] 指向另一条同名笔记（#470）
             if ambiguities is not None and local_ambig:
                 for item in local_ambig:
                     if item not in ambiguities:
                         ambiguities.append(item)
+            if target_id == self_id:
+                continue
+            if target_id not in resolved_links:
+                resolved_links.append(target_id)
         else:
             # 报告完整原文（candidates[0]），保持用户可读
             unresolved.append(candidates[0])
