@@ -34,8 +34,9 @@ _auto_summary_stop_event: Optional[threading.Event] = None
 _backup_task: Optional[asyncio.Task] = None
 _backup_stop_event: Optional[threading.Event] = None
 
-# 启动期一次性 prompt spool 自动补送 task（#594）
+# 启动期一次性 prompt spool 自动补送 task 与停止信号（#594）
 _startup_spool_drain_task: Optional[asyncio.Task] = None
+_startup_spool_drain_stop_event: Optional[threading.Event] = None
 
 
 def _load_model() -> None:
@@ -210,9 +211,12 @@ async def _maybe_stop_backup() -> None:
     _backup_stop_event = None
 
 
-def _run_startup_spool_drain() -> Optional[dict]:
-    """执行一次启动期 prompt spool 补送（幂等、异常自吸收，#594）。"""
+def _run_startup_spool_drain(
+    stop_event: Optional[threading.Event] = None,
+) -> Optional[dict]:
+    """执行一次启动期 prompt spool 补送（幂等、遵守备份静默与停止信号、异常自吸收，#594）。"""
     try:
+        from ..backup.manager import BackupCoordinator
         from ..global_config import get_global_config_manager
         from ..prompts.service import drain_spool
 
@@ -221,7 +225,14 @@ def _run_startup_spool_drain() -> Optional[dict]:
             logger.info("Daemon: prompt_capture 未启用，跳过启动期 spool drain")
             return None
 
-        result = drain_spool()
+        if BackupCoordinator.is_running():
+            logger.info("Daemon: 备份运行中，跳过启动期 spool drain（遵守静默约定）")
+            return None
+
+        result = drain_spool(
+            stop_event=stop_event,
+            should_pause=BackupCoordinator.is_running,
+        )
         if "error" in result:
             logger.warning(
                 "Daemon: 启动期 spool drain 未完成（remaining=%d）: %s",
@@ -247,7 +258,7 @@ def _run_startup_spool_drain() -> Optional[dict]:
 
 def _maybe_start_startup_spool_drain() -> None:
     """在后台异步调度一次启动期 prompt spool drain，不阻塞 HTTP 启动就绪（#594）。"""
-    global _startup_spool_drain_task
+    global _startup_spool_drain_task, _startup_spool_drain_stop_event
     try:
         from ..global_config import get_global_config_manager
 
@@ -256,9 +267,12 @@ def _maybe_start_startup_spool_drain() -> None:
             logger.info("Daemon: prompt_capture 未启用，跳过启动期 spool drain")
             return
 
+        stop_event = threading.Event()
+        _startup_spool_drain_stop_event = stop_event
+
         async def _runner() -> None:
             try:
-                await asyncio.to_thread(_run_startup_spool_drain)
+                await asyncio.to_thread(_run_startup_spool_drain, stop_event)
             except asyncio.CancelledError:
                 return
 
@@ -268,16 +282,24 @@ def _maybe_start_startup_spool_drain() -> None:
 
 
 async def _maybe_stop_startup_spool_drain() -> None:
-    """shutdown 时清理仍在运行的启动期 spool drain task。"""
-    global _startup_spool_drain_task
+    """shutdown 时发停止信号并有界等待启动期 spool drain 退出。"""
+    global _startup_spool_drain_task, _startup_spool_drain_stop_event
+    if _startup_spool_drain_stop_event is not None:
+        _startup_spool_drain_stop_event.set()
     if _startup_spool_drain_task is not None:
         if not _startup_spool_drain_task.done():
-            _startup_spool_drain_task.cancel()
-        try:
-            await asyncio.gather(_startup_spool_drain_task, return_exceptions=True)
-        except Exception:
-            pass
+            try:
+                await asyncio.wait_for(_startup_spool_drain_task, timeout=10)
+            except asyncio.TimeoutError:
+                logger.warning("Daemon: 启动期 spool drain 10s 内未退出，取消任务")
+                _startup_spool_drain_task.cancel()
+                await asyncio.gather(_startup_spool_drain_task, return_exceptions=True)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Daemon: 等待启动期 spool drain 退出异常: %s", e)
+                _startup_spool_drain_task.cancel()
+                await asyncio.gather(_startup_spool_drain_task, return_exceptions=True)
     _startup_spool_drain_task = None
+    _startup_spool_drain_stop_event = None
 
 
 @asynccontextmanager

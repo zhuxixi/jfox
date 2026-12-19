@@ -486,3 +486,82 @@ def test_cc_hook_injects_utc_captured_at_into_spool(tmp_path):
     payload = json.loads(files[0].read_text(encoding="utf-8"))
     assert payload["jfox_capture_id"]
     assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", payload["captured_at"])
+
+
+def test_conftest_isolates_spool_dir_outside_real_home():
+    """conftest 必须把 JFOX_PROMPT_SPOOL_DIR 隔离在临时目录，绝不能指向真实 HOME spool（#594 CR）。"""
+    import os
+    from pathlib import Path
+
+    from jfox.prompts.service import default_spool_dir, resolve_spool_dir
+
+    env_val = os.environ.get("JFOX_PROMPT_SPOOL_DIR", "")
+    assert env_val, "tests/conftest.py must set JFOX_PROMPT_SPOOL_DIR"
+    resolved = resolve_spool_dir().resolve()
+    real_default = default_spool_dir().resolve()
+    assert resolved != real_default
+    assert not resolved.is_relative_to(Path.home().resolve() / ".zettelkasten")
+
+
+def test_drain_spool_respects_stop_event_and_pause_callback(tmp_path):
+    """stop_event 置位或 should_pause 返回 True 时立即停止循环并保留未处理 spool 文件。"""
+    import threading
+
+    from jfox.prompts.service import drain_spool
+
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    for i in range(2):
+        (spool / f"cap-{i}.json").write_text(
+            json.dumps(
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "s1",
+                    "prompt": f"msg {i}",
+                    "jfox_capture_id": f"cap-{i}",
+                }
+            ),
+            encoding="utf-8",
+        )
+    store = _store(tmp_path)
+
+    stop = threading.Event()
+    stop.set()
+    r_stop = drain_spool(spool_dir=spool, store=store, stop_event=stop)
+    assert r_stop == {"imported": 0, "duplicates": 0, "failed": 0, "remaining": 2}
+
+    r_pause = drain_spool(spool_dir=spool, store=store, should_pause=lambda: True)
+    assert r_pause == {"imported": 0, "duplicates": 0, "failed": 0, "remaining": 2}
+
+
+def test_startup_spool_drain_yields_when_backup_running(tmp_path, monkeypatch):
+    """BackupCoordinator.quiesce() 期间启动期 spool drain 必须主动跳过，保护备份 tar 快照。"""
+    from jfox.backup.manager import BackupCoordinator
+    from jfox.daemon.server import _run_startup_spool_drain
+    from jfox.global_config import PromptCaptureConfig
+
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    (spool / "cap-bk.json").write_text(
+        json.dumps(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "s-bk",
+                "prompt": "during backup",
+                "jfox_capture_id": "cap-bk",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("JFOX_PROMPT_SPOOL_DIR", str(spool))
+    monkeypatch.setenv("JFOX_FRAGMENTS_DB", str(tmp_path / "fragments.db"))
+    monkeypatch.setattr(
+        "jfox.global_config.get_global_config_manager",
+        lambda: type(
+            "M", (), {"get_prompt_capture_config": lambda self: PromptCaptureConfig(enabled=True)}
+        )(),
+    )
+
+    with BackupCoordinator.quiesce():
+        assert _run_startup_spool_drain() is None
+    assert (spool / "cap-bk.json").exists()

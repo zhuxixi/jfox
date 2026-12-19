@@ -7,8 +7,9 @@
 import json
 import logging
 import os
+import threading
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from ..global_config import PromptCaptureConfig, get_global_config_manager
 from .store import PromptStore
@@ -144,11 +145,16 @@ def ingest_prompt(
 def drain_spool(
     spool_dir: Optional[Path] = None,
     store: Optional[PromptStore] = None,
+    *,
+    stop_event: Optional[threading.Event] = None,
+    should_pause: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """扫描 spool 目录的 .json 文件，幂等导入 PromptStore。
 
     返回 {imported, duplicates, failed, remaining}。
     导入成功（stored 或 duplicate）后删除文件；失败文件保留供诊断。
+    可选 stop_event / should_pause 允许后台调用方（如 daemon shutdown 或 backup
+    静默窗口）在逐文件边界提前终止本轮补送，剩余文件留待下次恢复。
     """
     cfg = get_global_config_manager().get_prompt_capture_config()
     spool_dir = resolve_spool_dir(spool_dir=spool_dir, config=cfg)
@@ -180,6 +186,12 @@ def drain_spool(
         imported = duplicates = failed = 0
         # 按文件名排序保证 drain 顺序确定（同 session 的 session_seq 稳定）
         for path in sorted(json_files):
+            if stop_event is not None and stop_event.is_set():
+                logger.info("drain_spool: 收到停止信号，提前终止补送（剩余文件留待下次恢复）")
+                break
+            if should_pause is not None and should_pause():
+                logger.info("drain_spool: 检测到暂停信号（如备份运行中），提前终止本轮补送")
+                break
             try:
                 raw = path.read_text(encoding="utf-8")
                 payload = json.loads(raw)
