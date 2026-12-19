@@ -4515,24 +4515,122 @@ def _check_impl(clean: bool = False, output_format: str = "table"):
         raise typer.Exit(1)
 
 
+def _check_links_impl(suggest_fix: bool = False, output_format: str = "table"):
+    """check --links 的内部实现：只读扫描并分型正文中的悬空 wiki-link（#573）"""
+    from rich.markup import escape
+
+    from .link_check import scan_dangling_links
+
+    report = scan_dangling_links()
+
+    if output_format == "json":
+        print(output_json({"success": True, **report.to_dict(include_suggestions=suggest_fix)}))
+    else:
+        scope = report.scope
+        console.print(
+            f"扫描口径: {scope['note_source']}（索引 {scope['notes_scanned']} 篇 / "
+            f"磁盘 {scope['disk_notes_total']} 篇；已跳过 {', '.join(scope['exclusions'])}；"
+            f"解析规则 {scope['resolution_rules']}）"
+        )
+        console.print(
+            f"引用统计: 总计 {report.total_references} 处，"
+            f"可解析 {report.resolved_references} 处，"
+            f"悬空目标 {report.dangling_targets_count} 个"
+            f"（共 {report.dangling_references_count} 处引用）"
+        )
+
+        if not report.dangling_targets:
+            console.print("[green]No dangling wiki-links found.[/green]")
+        else:
+            if report.by_category:
+                cat_summary = ", ".join(f"{k}={v}" for k, v in sorted(report.by_category.items()))
+                console.print(f"分型汇总: {cat_summary}")
+
+            table = Table(title="Dangling Wiki-Links")
+            table.add_column("Target", style="yellow")
+            table.add_column("Count", justify="right")
+            table.add_column("Category", style="cyan")
+            table.add_column("Referencing IDs", style="dim")
+            table.add_column("Suggested Target", style="green")
+
+            for item in report.dangling_targets:
+                refs_preview = ", ".join(item.referencing_ids[:5])
+                if len(item.referencing_ids) > 5:
+                    refs_preview += f" (+{len(item.referencing_ids) - 5})"
+                suggested_str = escape(item.suggested_target) if item.suggested_target else "-"
+                table.add_row(
+                    escape(item.target),
+                    str(item.count),
+                    item.category,
+                    refs_preview,
+                    suggested_str,
+                )
+            console.print(table)
+
+            if suggest_fix:
+                if report.suggestions:
+                    fix_table = Table(title="Suggested Fixes (Read-Only)")
+                    fix_table.add_column("Source ID", style="dim")
+                    fix_table.add_column("Current Link", style="yellow")
+                    fix_table.add_column("Suggested Target", style="green")
+                    fix_table.add_column("Category", style="cyan")
+                    for s in report.suggestions:
+                        fix_table.add_row(
+                            s.source_id,
+                            escape(s.current_link),
+                            escape(s.suggested_target),
+                            s.category,
+                        )
+                    console.print(fix_table)
+                else:
+                    console.print(
+                        "[dim]No high-confidence mechanical fix suggestions available.[/dim]"
+                    )
+
+    if report.dangling_targets_count > 0:
+        raise typer.Exit(1)
+
+
 @app.command()
 def check(
     clean: bool = typer.Option(False, "--clean", help="删除空文件（需确认）"),
+    links: bool = typer.Option(
+        False, "--links", help="检查正文中的悬空 wiki-link 并输出分型报告（只读）"
+    ),
+    suggest_fix: bool = typer.Option(
+        False,
+        "--suggest-fix",
+        help="配合 --links 输出可机械修复的链接建议（只读，不修改文件）",
+    ),
     output_format: str = typer.Option("table", "--format", "-f", help="输出格式: json, table"),
     json_output: bool = typer.Option(
         False, "--json", help="JSON 输出（快捷方式，等同于 --format json）"
     ),
     kb: Optional[str] = typer.Option(None, "--kb", "-k", help="目标知识库名称"),
 ):
-    """检查知识库中的空文件和损坏文件"""
+    """检查知识库中的空文件、损坏文件或悬空 wiki-link"""
     try:
         if json_output:
             output_format = "json"
 
+        if suggest_fix:
+            links = True
+
+        if links and clean:
+            err_msg = "--links 为只读模式，不能与 --clean 同时使用"
+            if output_format == "json":
+                print(output_json({"success": False, "error": err_msg}))
+                raise typer.Exit(1)
+            console.print(f"[red]X[/red] Error: {err_msg}")
+            raise typer.Exit(2)
+
         from .config import use_kb
 
         with use_kb(kb):
-            _check_impl(clean=clean, output_format=output_format)
+            if links:
+                _check_links_impl(suggest_fix=suggest_fix, output_format=output_format)
+            else:
+                _check_impl(clean=clean, output_format=output_format)
 
     except typer.Exit:
         raise
