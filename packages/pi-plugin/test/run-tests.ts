@@ -52,6 +52,48 @@ await test("A1 unrelated sentinel value does not block", () => {
   assert.equal(ext.shouldCapture({ source: "interactive", text: "hi" }, { JFOX_INTERNAL_SESSION: "other" }), true);
 });
 
+await test("A1 (#557) print/json mode and hasUI=false are rejected", () => {
+  assert.equal(
+    ext.shouldCapture({ source: "interactive", text: "Classify the LAST assistant response", mode: "json", hasUI: false }, {}),
+    false,
+  );
+  assert.equal(
+    ext.shouldCapture({ source: "interactive", text: "single-shot prompt", mode: "print", hasUI: false }, {}),
+    false,
+  );
+  // 旧版 pi 无 ctx.mode，仅靠 hasUI=false 也能拦截
+  assert.equal(
+    ext.shouldCapture({ source: "interactive", text: "headless without mode", hasUI: false }, {}),
+    false,
+  );
+  // 前向兼容上游新增 source="print"
+  assert.equal(
+    ext.shouldCapture({ source: "print", text: "upstream print source" }, {}),
+    false,
+  );
+});
+
+await test("A1 (#557) interactive tui and rpc modes with hasUI=true are captured", () => {
+  assert.equal(
+    ext.shouldCapture({ source: "interactive", text: "真人 TUI 输入", mode: "tui", hasUI: true }, {}),
+    true,
+  );
+  assert.equal(
+    ext.shouldCapture({ source: "rpc", text: "agent-board RPC 输入", mode: "rpc", hasUI: true }, {}),
+    true,
+  );
+});
+
+await test("A1 (#557) extractCaptureInput forwards mode and hasUI from ctx", () => {
+  assert.deepEqual(
+    ext.extractCaptureInput(
+      { source: "interactive", text: "hi" },
+      { mode: "json", hasUI: false },
+    ),
+    { source: "interactive", text: "hi", mode: "json", hasUI: false },
+  );
+});
+
 // ---- A2: buildCaptureEvent ----
 await test("A2 builds full CC-compatible event", () => {
   const ev = ext.buildCaptureEvent(
@@ -168,6 +210,86 @@ await test("A4 duplicate status also deletes spool", async () => {
   } finally {
     await rm(dir, { recursive: true, force: true });
     server.close();
+  }
+});
+
+await test("A4 (#557) factory wiring skips print/json mode and captures tui mode", async () => {
+  type InputHandler = (
+    event: { source?: string; text?: string },
+    ctx: {
+      mode?: string;
+      hasUI: boolean;
+      sessionManager: { getSessionId: () => string; getSessionFile: () => string | null; getCwd: () => string };
+    },
+  ) => Promise<{ action: string }>;
+
+  let registered: InputHandler | null = null;
+  const fakePi = {
+    on(eventName: string, handler: InputHandler) {
+      if (eventName === "input") registered = handler;
+    },
+  };
+  ext.default(fakePi as never);
+  assert.ok(registered, "input handler must be registered");
+
+  const dir = await mkdtemp(join(tmpdir(), "jfox-prompt-factory-"));
+  const prevSpool = process.env.JFOX_PROMPT_SPOOL_DIR;
+  const prevUrl = process.env.JFOX_DAEMON_URL;
+  process.env.JFOX_PROMPT_SPOOL_DIR = dir;
+  process.env.JFOX_DAEMON_URL = "http://127.0.0.1:1";
+  try {
+    const mkCtx = (mode: string, hasUI: boolean, id: string) => ({
+      mode,
+      hasUI,
+      sessionManager: {
+        getSessionId: () => id,
+        getSessionFile: () => null,
+        getCwd: () => "/repo",
+      },
+    });
+
+    // 1. agent-board 分类器场景：mode=json + hasUI=false（即使 source="interactive"）→ 必须不写盘
+    const r1 = await registered(
+      { source: "interactive", text: "Classify the LAST assistant response..." },
+      mkCtx("json", false, "fork-classifier"),
+    );
+    assert.deepEqual(r1, { action: "continue" });
+
+    // 2. CLI print-mode 场景：mode=print + hasUI=false → 必须不写盘
+    const r2 = await registered(
+      { source: "interactive", text: "one-shot cli prompt" },
+      mkCtx("print", false, "fork-print"),
+    );
+    assert.deepEqual(r2, { action: "continue" });
+
+    // 等待异步 fire-and-forget 完成（如有写入会立即落地）
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(await readdir(dir), [], "print/json mode must not create spool files");
+
+    // 3. 正常 TUI 会话：mode=tui + hasUI=true → 正常写 spool
+    const r3 = await registered(
+      { source: "interactive", text: "真实用户提问" },
+      mkCtx("tui", true, "real-tui"),
+    );
+    assert.deepEqual(r3, { action: "continue" });
+
+    // 轮询等待异步落盘（daemon 127.0.0.1:1 立即 ECONNREFUSED，spool 保留）
+    let files: string[] = [];
+    for (let i = 0; i < 30; i++) {
+      files = (await readdir(dir)).filter((f) => f.endsWith(".json"));
+      if (files.length > 0) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(files.length, 1, "tui mode must write one spool file");
+    const payload = JSON.parse(await readFile(join(dir, files[0]), "utf8"));
+    assert.equal(payload.session_id, "real-tui");
+    assert.equal(payload.prompt, "真实用户提问");
+  } finally {
+    if (prevSpool === undefined) delete process.env.JFOX_PROMPT_SPOOL_DIR;
+    else process.env.JFOX_PROMPT_SPOOL_DIR = prevSpool;
+    if (prevUrl === undefined) delete process.env.JFOX_DAEMON_URL;
+    else process.env.JFOX_DAEMON_URL = prevUrl;
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

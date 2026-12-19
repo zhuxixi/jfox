@@ -16,10 +16,16 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const INTERNAL_SOURCES = new Set(["auto-summary", "gem-synth", "prompt-judge"]);
+const NON_CAPTURE_SOURCES = new Set(["extension", "print"]);
+const NON_CAPTURE_MODES = new Set(["print", "json"]);
 
 export interface CaptureInput {
   source: string;
   text: string;
+  /** pi ExtensionContext.mode ("tui" | "rpc" | "json" | "print") when available (#557). */
+  mode?: string;
+  /** pi ExtensionContext.hasUI (true in tui/rpc, false in print/json) when available (#557). */
+  hasUI?: boolean;
 }
 
 export interface SessionInfo {
@@ -28,14 +34,29 @@ export interface SessionInfo {
   cwd: string;
 }
 
-/** Filter: internal-session sentinel, programmatic injections, empty text. */
+/** Extract CaptureInput from pi's input event and ExtensionContext (#557). */
+export function extractCaptureInput(
+  event: { source?: string; text?: string },
+  ctx: { mode?: string; hasUI?: boolean },
+): CaptureInput {
+  return {
+    source: event.source ?? "",
+    text: event.text ?? "",
+    mode: ctx.mode,
+    hasUI: ctx.hasUI,
+  };
+}
+
+/** Filter: internal sentinel, programmatic injections, non-interactive print/json mode, empty text. */
 export function shouldCapture(
   input: CaptureInput,
   env: Record<string, string | undefined>,
 ): boolean {
   const sentinel = env.JFOX_INTERNAL_SESSION;
   if (sentinel !== undefined && INTERNAL_SOURCES.has(sentinel)) return false;
-  if (input.source === "extension") return false;
+  if (NON_CAPTURE_SOURCES.has(input.source)) return false;
+  if (input.mode !== undefined && NON_CAPTURE_MODES.has(input.mode)) return false;
+  if (input.hasUI === false) return false;
   if (typeof input.text !== "string" || input.text.trim() === "") return false;
   return true;
 }
@@ -135,7 +156,7 @@ export default function jfoxPromptCapture(pi: ExtensionAPI): void {
   pi.on("input", async (event, ctx) => {
     // fire-and-forget: the POST has a 2s timeout, must not delay agent start
     void capturePrompt(
-      { source: event.source ?? "", text: event.text ?? "" },
+      extractCaptureInput(event, ctx as { mode?: string; hasUI?: boolean }),
       {
         id: ctx.sessionManager.getSessionId(),
         file: ctx.sessionManager.getSessionFile() ?? null,
