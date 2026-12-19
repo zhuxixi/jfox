@@ -5,10 +5,7 @@ prompt 记录进 jfox 记录层（#399），与 Claude Code 侧对齐。
 
 ## 工作原理
 
-监听 pi 的 `input` 事件，过滤程序注入（`source === "extension"`）与 JFox 内部
-session，把用户输入合成为 CC 兼容事件后：先原子写本地 spool，再尽力 POST
-jfox daemon 的 `/api/prompt`。daemon 确认落盘（stored/duplicate/skipped）后删除
-spool；daemon 不可用时 spool 保留，`jfox prompts drain` 恢复。全程不阻塞 pi。
+监听 pi 的 `input` 事件，过滤程序注入（`source === "extension"` / `"print"`）、非交互单发模式（`ctx.mode` 为 `"print"` / `"json"` 或 `ctx.hasUI === false`，如 `pi -p` / `pi --mode json` 后台分类器，#557）与 JFox 内部 session，仅采集交互 TUI 与 RPC 真人会话输入。把用户输入合成为 CC 兼容事件后：先原子写本地 spool，再尽力 POST jfox daemon 的 `/api/prompt`。daemon 确认落盘（stored/duplicate/skipped）后删除 spool；daemon 不可用时 spool 保留，`jfox prompts drain` 恢复。全程不阻塞 pi。
 
 ## 前置条件
 
