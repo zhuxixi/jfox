@@ -795,3 +795,61 @@ class TestEditJSONLinks:
         assert data["note"]["links"] == [t2.id, t1.id]
         assert data["links_added"] == [t2.id, t1.id]
         assert data["links_removed"] == []
+
+    @patch("jfox.vector_store.get_vector_store")
+    @patch("jfox.note.config")
+    @patch("jfox.config.config")
+    def test_edit_preserves_frontmatter_only_links_and_drops_removed_body_link(
+        self, mock_global_config, mock_note_config, mock_vs, tmp_path, capsys
+    ):
+        """#470：edit 保留仅在 frontmatter 中的活链接，同时移除正文中主动删掉的链接"""
+        from jfox.cli import _edit_impl
+        from jfox.note_index import reset_note_index
+
+        cfg = self._make_config(tmp_path)
+        mock_global_config.base_dir = cfg.base_dir
+        mock_global_config.notes_dir = cfg.notes_dir
+        mock_note_config.notes_dir = cfg.notes_dir
+        mock_vs.return_value.last_embed_warning = None
+        reset_note_index()
+
+        manual_target = create_note("manual", title="ManualTarget", note_type=NoteType.PERMANENT)
+        save_note(manual_target, add_to_index=False)
+        body_target = create_note("body", title="BodyTarget", note_type=NoteType.PERMANENT)
+        save_note(body_target, add_to_index=False)
+        new_target = create_note("new", title="NewTarget", note_type=NoteType.PERMANENT)
+        save_note(new_target, add_to_index=False)
+
+        source = create_note(
+            "only references [[BodyTarget]] in body",
+            title="MixedSource",
+            note_type=NoteType.PERMANENT,
+            links=[manual_target.id, manual_target.id, body_target.id],
+        )
+        save_note(source, add_to_index=False)
+        manual_target.backlinks.append(source.id)
+        save_note(manual_target, add_to_index=False)
+        body_target.backlinks.append(source.id)
+        save_note(body_target, add_to_index=False)
+        reset_note_index()
+
+        _edit_impl(
+            note_id=source.id,
+            content="now references [[NewTarget]] instead",
+            content_file=None,
+            title=None,
+            tags=None,
+            note_type=None,
+            source=None,
+            output_format="json",
+        )
+
+        data = json.loads(capsys.readouterr().out)
+        assert data["note"]["links"] == [manual_target.id, new_target.id]
+        assert data["links_added"] == [new_target.id]
+        assert data["links_removed"] == [body_target.id]
+
+        # manual_target 反向链接必须保留；body_target 反向链接被移除；new_target 新增反向链接
+        assert source.id in load_note_by_id(manual_target.id, cfg=cfg).backlinks
+        assert source.id not in load_note_by_id(body_target.id, cfg=cfg).backlinks
+        assert source.id in load_note_by_id(new_target.id, cfg=cfg).backlinks

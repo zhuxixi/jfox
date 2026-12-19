@@ -34,6 +34,35 @@ _EXCLUSION_RE = re.compile(
 # wiki-link 模糊子串兜底的最小有效长度（去首尾空白后按字符计，#576）
 MIN_FUZZY_SUBSTRING_LENGTH = 3
 
+# 同名标题解析优先级（数值越小优先级越高，#470）：
+# permanent > structure > literature > fleeting > session > candidate
+_TITLE_TYPE_PRIORITY: Dict[NoteType, int] = {
+    NoteType.PERMANENT: 0,
+    NoteType.STRUCTURE: 1,
+    NoteType.LITERATURE: 2,
+    NoteType.FLEETING: 3,
+    NoteType.SESSION: 4,
+    NoteType.CANDIDATE: 5,
+}
+
+
+def title_priority_key(note_or_meta: object) -> Tuple[int, int, str]:
+    """同名标题选优比较键（越大越优先）：未归档 > 类型优先级 > 较新 ID（#470）。
+
+    同时兼容 Note 与 NoteMeta（两者均含 archived / type / id 属性）。
+    """
+    archived = bool(getattr(note_or_meta, "archived", False))
+    note_type = getattr(note_or_meta, "type", None)
+    note_id = str(getattr(note_or_meta, "id", ""))
+    active_score = 0 if archived else 1
+    type_score = -_TITLE_TYPE_PRIORITY.get(note_type, 99)
+    return (active_score, type_score, note_id)
+
+
+def select_preferred_title_meta(metas: Iterable["NoteMeta"]) -> Optional["NoteMeta"]:
+    """从同名候选中按确定性优先级选出首选条目；空集合返回 None（#470）。"""
+    return max(metas, key=title_priority_key, default=None)
+
 
 def match_unique_substring_target(
     query: str,
@@ -194,7 +223,8 @@ class NoteIndex:
     def __init__(self, cfg: ZKConfig):
         self._cfg = cfg
         self._by_id: Dict[str, NoteMeta] = {}
-        self._by_title: Dict[str, NoteMeta] = {}  # title.lower() -> meta
+        self._by_title: Dict[str, NoteMeta] = {}  # title.lower() -> preferred meta
+        self._by_title_all: Dict[str, List[NoteMeta]] = {}  # title.lower() -> all metas
         self._by_type: Dict[NoteType, List[NoteMeta]] = {t: [] for t in NoteType}
         self._invalid_files: List[str] = []
 
@@ -202,6 +232,7 @@ class NoteIndex:
         """重建索引：遍历所有笔记目录，只解析 frontmatter"""
         self._by_id.clear()
         self._by_title.clear()
+        self._by_title_all.clear()
         for t in NoteType:
             self._by_type[t] = []
         self._invalid_files.clear()
@@ -252,12 +283,27 @@ class NoteIndex:
 
                     self._by_id[meta.id] = meta
                     lower_title = meta.title.lower()
-                    if lower_title in self._by_title:
+                    bucket = self._by_title_all.setdefault(lower_title, [])
+                    bucket.append(meta)
+                    prev = self._by_title.get(lower_title)
+                    if prev is None:
+                        self._by_title[lower_title] = meta
+                    else:
+                        winner = select_preferred_title_meta((prev, meta))
+                        assert winner is not None
+                        loser = meta if winner is prev else prev
+                        self._by_title[lower_title] = winner
                         logger.debug(
-                            f"Duplicate title '{meta.title}': "
-                            f"overwriting {self._by_title[lower_title].id} with {meta.id}"
+                            "Duplicate title '%s': keeping %s (%s, archived=%s) "
+                            "over %s (%s, archived=%s)",
+                            meta.title,
+                            winner.id,
+                            winner.type.value,
+                            winner.archived,
+                            loser.id,
+                            loser.type.value,
+                            loser.archived,
                         )
-                    self._by_title[lower_title] = meta
                     self._by_type[meta.type].append(meta)
 
                 except (ValueError, KeyError):
@@ -276,8 +322,16 @@ class NoteIndex:
         return self._by_id.get(note_id)
 
     def find_by_title(self, title: str) -> Optional[NoteMeta]:
-        """按标题查找（大小写不敏感）"""
+        """按标题查找（大小写不敏感；同名时返回确定性优先级最高的条目，#470）"""
         return self._by_title.get(title.lower())
+
+    def find_all_by_title(self, title: str) -> List[NoteMeta]:
+        """按标题返回所有同名条目（大小写不敏感），按解析优先级降序排列（#470）"""
+        return sorted(
+            self._by_title_all.get(title.lower(), ()),
+            key=title_priority_key,
+            reverse=True,
+        )
 
     def find_by_title_prefix(self, prefix: str) -> List[NoteMeta]:
         """按标题前缀模糊匹配"""
@@ -367,6 +421,8 @@ class NoteIndex:
             self.rebuild()
             return
 
+        old_lower_title = meta.title.lower()
+
         # 类型变化时，先从旧类型列表移除
         old_type = meta.type
         new_type = note.type
@@ -375,16 +431,7 @@ class NoteIndex:
             self._by_type.setdefault(new_type, []).append(meta)
             meta.type = new_type
 
-        # 标题变化时，同步 title 索引
-        new_lower_title = note.title.lower()
-        if meta.title.lower() != new_lower_title:
-            # 删除旧 title 映射（仅当该映射指向当前笔记时）
-            old_lower_title = meta.title.lower()
-            if self._by_title.get(old_lower_title) is meta:
-                del self._by_title[old_lower_title]
-            self._by_title[new_lower_title] = meta
-
-        # 更新其余字段
+        # 更新字段（先更新 title/type/archived，确保优先级重算使用最新状态）
         meta.title = note.title
         meta.tags = list(note.tags) if note.tags else []
         meta.updated = note.updated.isoformat() if note.updated else ""
@@ -392,6 +439,26 @@ class NoteIndex:
         meta.links = list(note.links) if note.links else []
         meta.backlinks = list(note.backlinks) if note.backlinks else []
         meta.archived = note.archived
+
+        # 同步 title 桶与赢家：改标题、改类型或改归档状态都可能影响同名选优（#470）
+        new_lower_title = meta.title.lower()
+        if old_lower_title != new_lower_title:
+            old_bucket = [m for m in self._by_title_all.get(old_lower_title, []) if m is not meta]
+            if old_bucket:
+                self._by_title_all[old_lower_title] = old_bucket
+                winner = select_preferred_title_meta(old_bucket)
+                assert winner is not None
+                self._by_title[old_lower_title] = winner
+            else:
+                self._by_title_all.pop(old_lower_title, None)
+                self._by_title.pop(old_lower_title, None)
+
+        new_bucket = self._by_title_all.setdefault(new_lower_title, [])
+        if meta not in new_bucket:
+            new_bucket.append(meta)
+        winner = select_preferred_title_meta(new_bucket)
+        assert winner is not None
+        self._by_title[new_lower_title] = winner
 
 
 # 模块级缓存：同一命令进程内只构建一次

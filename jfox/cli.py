@@ -401,16 +401,21 @@ def find_note_id_by_title_or_id(
     all_notes 参数保留用于向后兼容。
     """
     if all_notes is not None:
-        # 向后兼容：调用者已提供全量列表
+        # 向后兼容：调用者已提供全量列表（同名精确标题按确定性优先级选优，#470）
+        from .note_index import title_priority_key
+
         title_lower = title_or_id.lower()
+        exact_title_matches = []
         contains_match = None
         for n in all_notes:
             if n.id == title_or_id:
                 return n.id
             if n.title.lower() == title_lower:
-                return n.id
-            if contains_match is None and title_lower in n.title.lower():
+                exact_title_matches.append(n)
+            elif contains_match is None and title_lower in n.title.lower():
                 contains_match = n.id
+        if exact_title_matches:
+            return max(exact_title_matches, key=title_priority_key).id
         return contains_match
 
     # 通过 NoteIndex 直接查找
@@ -460,8 +465,33 @@ def resolve_link_target(candidates: List[str]) -> Optional[str]:
     for candidate in candidates:
         if not candidate:
             continue
-        meta = idx.find_by_id(candidate) or idx.find_by_title(candidate)
+        meta = idx.find_by_id(candidate)
         if meta:
+            return meta.id
+        meta = idx.find_by_title(candidate)
+        if meta:
+            find_all = getattr(idx, "find_all_by_title", None)
+            if callable(find_all):
+                matches = find_all(candidate)
+                if isinstance(matches, list) and len(matches) > 1:
+                    active_matches = [m for m in matches if not getattr(m, "archived", False)]
+                    ambiguous_pool = active_matches if active_matches else matches
+                    if len(ambiguous_pool) > 1:
+                        candidates_desc = ", ".join(
+                            f"{m.id}:{getattr(getattr(m, 'type', None), 'value', '?')}"
+                            for m in ambiguous_pool
+                        )
+                        logger.warning(
+                            "Ambiguous wiki-link title '%s': resolved to %s (%s) among %d notes "
+                            "(%s); use [[%s|%s]] to pin explicitly",
+                            candidate,
+                            meta.id,
+                            getattr(getattr(meta, "type", None), "value", "?"),
+                            len(ambiguous_pool),
+                            candidates_desc,
+                            meta.id,
+                            candidate,
+                        )
             return meta.id
 
     # 子串兜底：只对完整原文，且要求长度 >= 3 并全局唯一命中（#458/#576）
@@ -506,6 +536,35 @@ def resolve_wiki_links(content: str, self_id: Optional[str] = None) -> Tuple[Lis
             # 报告完整原文（candidates[0]），保持用户可读
             unresolved.append(candidates[0])
     return resolved_links, unresolved
+
+
+def merge_edit_links(
+    existing_links: Iterable[str],
+    old_body_links: Iterable[str],
+    new_body_links: Iterable[str],
+) -> List[str]:
+    """三方合并 edit 后的正向链接：保留 frontmatter 独有链接，移除正文主动删链，去重保序（#470）。
+
+    - 在 old_body_links 中但不在 new_body_links 中的链接：视为正文主动删除 → 移除；
+    - 在 existing_links 中且不在上述删链集合中的链接（含仅存在于 frontmatter 的手工链接）：保留；
+    - new_body_links 中新增的链接：按正文出现顺序追加。
+    """
+    new_body_dedup = list(dict.fromkeys(new_body_links))
+    new_body_set = set(new_body_dedup)
+    removed_from_body = set(old_body_links) - new_body_set
+
+    merged: List[str] = []
+    seen = set()
+    for link_id in existing_links:
+        if link_id in removed_from_body or link_id in seen:
+            continue
+        seen.add(link_id)
+        merged.append(link_id)
+    for link_id in new_body_dedup:
+        if link_id not in seen:
+            seen.add(link_id)
+            merged.append(link_id)
+    return merged
 
 
 def diff_links(old_links: Iterable[str], new_links: Iterable[str]) -> Tuple[List[str], List[str]]:
@@ -2215,6 +2274,7 @@ def _edit_impl(
         raise ValueError(f"笔记不存在: {note_id}")
 
     old_title = n.title
+    old_content = n.content
     old_links_order = list(n.links)
     old_links = set(old_links_order)
 
@@ -2240,10 +2300,11 @@ def _edit_impl(
     if topic is not None:
         n.topic = topic
 
-    # 如果内容被更新，解析 wiki links（统一规则：剥离→自链过滤→去重，见 #511）
+    # 如果内容被更新，解析 wiki links 并三方合并（剥离→自链过滤→去重→保留 frontmatter 独有链接，#511/#470）
     if content is not None:
+        old_body_links, _ = resolve_wiki_links(old_content, self_id=n.id)
         resolved_links, unresolved = resolve_wiki_links(content, self_id=n.id)
-        n.links = resolved_links
+        n.links = merge_edit_links(old_links_order, old_body_links, resolved_links)
     else:
         unresolved = []
 

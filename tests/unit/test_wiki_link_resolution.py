@@ -162,3 +162,89 @@ class TestResolveWikiLinks:
             )
         assert resolved == []
         assert unresolved == []
+
+    def test_duplicate_title_logs_warning_and_resolves_preferred(self, caplog):
+        """#470：同名标题解析命中多条时返回首选条目并打 WARNING 日志"""
+        import logging
+
+        from jfox.cli import resolve_wiki_links
+        from jfox.models import NoteType
+
+        perm = _make_meta("20260830000001", "共享标题")
+        perm.type = NoteType.PERMANENT
+        perm.archived = False
+        cand = _make_meta("20260830000002", "共享标题")
+        cand.type = NoteType.CANDIDATE
+        cand.archived = False
+
+        idx = MagicMock()
+        idx.find_by_id.return_value = None
+        idx.find_by_title.return_value = perm
+        idx.find_all_by_title.return_value = [perm, cand]
+        idx.get_all_meta.return_value = [perm, cand]
+
+        with caplog.at_level(logging.WARNING, logger="jfox.cli"):
+            with patch("jfox.note_index.get_note_index", return_value=idx):
+                resolved, unresolved = resolve_wiki_links(
+                    "引用 [[共享标题]]", self_id="20260999999999"
+                )
+
+        assert resolved == [perm.id]
+        assert unresolved == []
+        assert any("Ambiguous wiki-link title" in r.getMessage() for r in caplog.records)
+
+    def test_duplicate_title_with_single_active_note_does_not_warn(self, caplog):
+        """#470：仅有一条未归档笔记与已归档副本重名时，不打误报歧义告警"""
+        import logging
+
+        from jfox.cli import resolve_wiki_links
+        from jfox.models import NoteType
+
+        perm = _make_meta("20260830000001", "单活标题")
+        perm.type = NoteType.PERMANENT
+        perm.archived = False
+        archived_cand = _make_meta("20260830000002", "单活标题")
+        archived_cand.type = NoteType.CANDIDATE
+        archived_cand.archived = True
+
+        idx = MagicMock()
+        idx.find_by_id.return_value = None
+        idx.find_by_title.return_value = perm
+        idx.find_all_by_title.return_value = [perm, archived_cand]
+        idx.get_all_meta.return_value = [perm, archived_cand]
+
+        with caplog.at_level(logging.WARNING, logger="jfox.cli"):
+            with patch("jfox.note_index.get_note_index", return_value=idx):
+                resolved, unresolved = resolve_wiki_links(
+                    "引用 [[单活标题]]", self_id="20260999999999"
+                )
+
+        assert resolved == [perm.id]
+        assert unresolved == []
+        assert not any("Ambiguous wiki-link title" in r.getMessage() for r in caplog.records)
+
+    def test_find_note_id_all_notes_prefers_permanent_over_candidate(self):
+        """#470：all_notes 兼容路径遇同名精确标题也按优先级选 permanent"""
+        from datetime import datetime
+
+        from jfox.cli import find_note_id_by_title_or_id
+        from jfox.models import Note, NoteType
+
+        now = datetime(2026, 8, 30, 10, 0)
+        cand = Note(
+            id="20260830000009",
+            title="重名笔记",
+            content="c",
+            type=NoteType.CANDIDATE,
+            created=now,
+            updated=now,
+        )
+        perm = Note(
+            id="20260830000001",
+            title="重名笔记",
+            content="p",
+            type=NoteType.PERMANENT,
+            created=now,
+            updated=now,
+        )
+        assert find_note_id_by_title_or_id("重名笔记", all_notes=[cand, perm]) == perm.id
