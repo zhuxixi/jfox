@@ -95,3 +95,47 @@ class TestEditResultNote:
 
         assert payload["links"] == []
         assert payload["backlinks"] == []
+
+
+class TestMergeEditLinks:
+    """#470：merge_edit_links 三方合并纯函数单元测试"""
+
+    def test_preserves_frontmatter_only_links_when_body_edited(self):
+        from jfox.cli import merge_edit_links
+
+        merged = merge_edit_links(
+            existing_links=["body_a", "manual_b"],
+            old_body_links=["body_a"],
+            new_body_links=["body_a", "body_c"],
+        )
+        assert merged == ["body_a", "manual_b", "body_c"]
+
+    def test_removes_link_explicitly_deleted_from_body_while_keeping_manual(self):
+        from jfox.cli import merge_edit_links
+
+        merged = merge_edit_links(
+            existing_links=["body_a", "manual_b"],
+            old_body_links=["body_a"],
+            new_body_links=["body_c"],
+        )
+        assert merged == ["manual_b", "body_c"]
+
+    def test_deduplicates_legacy_dirty_existing_and_new_links(self):
+        from jfox.cli import merge_edit_links
+
+        merged = merge_edit_links(
+            existing_links=["a", "a", "manual", "manual"],
+            old_body_links=["a"],
+            new_body_links=["a", "b", "b"],
+        )
+        assert merged == ["a", "manual", "b"]
+
+    def test_readds_body_link_when_frontmatter_was_empty(self):
+        from jfox.cli import merge_edit_links
+
+        merged = merge_edit_links(
+            existing_links=[],
+            old_body_links=["a"],
+            new_body_links=["a", "b"],
+        )
+        assert merged == ["a", "b"]

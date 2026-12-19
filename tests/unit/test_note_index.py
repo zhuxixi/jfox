@@ -645,3 +645,200 @@ class TestParseFrontmatterStrict:
         p = tmp_path / "bad-encoding.md"
         p.write_bytes(b"---\nid: \xff\xfe\ntype: permanent\n---\n\nbody\n")
         assert _parse_frontmatter_only(p, strict=True) is None
+
+
+class TestDuplicateTitleResolution:
+    """#470：同名标题解析按确定性优先级选优，并在 update_note_meta 同步更新"""
+
+    def _write_note(self, cfg: ZKConfig, note: Note) -> Note:
+        note_dir = cfg.notes_dir / note.type.value
+        note_dir.mkdir(parents=True, exist_ok=True)
+        filepath = note_dir / f"{note.id}.md"
+        filepath.write_text(note.to_markdown(), encoding="utf-8")
+        note.set_filepath(filepath)
+        return note
+
+    def test_permanent_beats_session_candidate_and_structure(self, temp_kb):
+        """同名时 permanent 优先于 structure/literature/fleeting/session/candidate"""
+        cfg = ZKConfig(base_dir=temp_kb)
+        cfg.ensure_dirs()
+        now = datetime(2026, 8, 30, 10, 0)
+
+        perm = self._write_note(
+            cfg,
+            Note(
+                id="20260830000001",
+                title="同名主题",
+                content="permanent body",
+                type=NoteType.PERMANENT,
+                created=now,
+                updated=now,
+            ),
+        )
+        sess = self._write_note(
+            cfg,
+            Note(
+                id="20260830000002",
+                title="同名主题",
+                content="session body",
+                type=NoteType.SESSION,
+                topic="dup",
+                created=now,
+                updated=now,
+            ),
+        )
+        cand = self._write_note(
+            cfg,
+            Note(
+                id="20260830000003",
+                title="同名主题",
+                content="candidate body",
+                type=NoteType.CANDIDATE,
+                created=now,
+                updated=now,
+            ),
+        )
+        struct = self._write_note(
+            cfg,
+            Note(
+                id="20260830000004",
+                title="同名主题",
+                content="structure body",
+                type=NoteType.STRUCTURE,
+                created=now,
+                updated=now,
+            ),
+        )
+
+        idx = NoteIndex(cfg)
+        idx.rebuild()
+
+        winner = idx.find_by_title("同名主题")
+        assert winner is not None
+        assert winner.id == perm.id
+
+        all_matches = idx.find_all_by_title("同名主题")
+        assert [m.id for m in all_matches] == [perm.id, struct.id, sess.id, cand.id]
+
+    def test_active_beats_archived_regardless_of_type(self, temp_kb):
+        """未归档的 candidate 应优先于已归档的 permanent"""
+        cfg = ZKConfig(base_dir=temp_kb)
+        cfg.ensure_dirs()
+        now = datetime(2026, 8, 30, 10, 0)
+
+        self._write_note(
+            cfg,
+            Note(
+                id="20260830000001",
+                title="归档重名",
+                content="archived permanent",
+                type=NoteType.PERMANENT,
+                archived=True,
+                created=now,
+                updated=now,
+            ),
+        )
+        active_cand = self._write_note(
+            cfg,
+            Note(
+                id="20260830000002",
+                title="归档重名",
+                content="active candidate",
+                type=NoteType.CANDIDATE,
+                archived=False,
+                created=now,
+                updated=now,
+            ),
+        )
+
+        idx = NoteIndex(cfg)
+        idx.rebuild()
+        assert idx.find_by_title("归档重名").id == active_cand.id
+
+    def test_same_type_tie_breaker_picks_newer_id(self, temp_kb):
+        """同类型且均未归档时，较新 ID 确定性胜出"""
+        cfg = ZKConfig(base_dir=temp_kb)
+        cfg.ensure_dirs()
+        now = datetime(2026, 8, 30, 10, 0)
+
+        self._write_note(
+            cfg,
+            Note(
+                id="20260830000001",
+                title="同型重名",
+                content="older",
+                type=NoteType.PERMANENT,
+                created=now,
+                updated=now,
+            ),
+        )
+        newer = self._write_note(
+            cfg,
+            Note(
+                id="20260830000009",
+                title="同型重名",
+                content="newer",
+                type=NoteType.PERMANENT,
+                created=now,
+                updated=now,
+            ),
+        )
+
+        idx = NoteIndex(cfg)
+        idx.rebuild()
+        assert idx.find_by_title("同型重名").id == newer.id
+
+    def test_update_note_meta_recomputes_winner_on_title_type_and_archive_changes(self, temp_kb):
+        """update_note_meta 变更标题、类型或归档状态时同步维护同名赢家"""
+        cfg = ZKConfig(base_dir=temp_kb)
+        cfg.ensure_dirs()
+        now = datetime(2026, 8, 30, 10, 0)
+
+        perm = self._write_note(
+            cfg,
+            Note(
+                id="20260830000001",
+                title="演化标题",
+                content="perm",
+                type=NoteType.PERMANENT,
+                created=now,
+                updated=now,
+            ),
+        )
+        cand = self._write_note(
+            cfg,
+            Note(
+                id="20260830000002",
+                title="演化标题",
+                content="cand",
+                type=NoteType.CANDIDATE,
+                created=now,
+                updated=now,
+            ),
+        )
+
+        idx = NoteIndex(cfg)
+        idx.rebuild()
+        assert idx.find_by_title("演化标题").id == perm.id
+
+        # 1. candidate 改名成与另一 permanent 同名时不得覆盖 permanent；改回后仍由 permanent 胜出
+        cand.title = "其他标题"
+        idx.update_note_meta(cand)
+        assert idx.find_by_title("其他标题").id == cand.id
+        assert idx.find_by_title("演化标题").id == perm.id
+
+        cand.title = "演化标题"
+        idx.update_note_meta(cand)
+        assert idx.find_by_title("演化标题").id == perm.id
+
+        # 2. permanent 归档后，未归档的 candidate 接替为赢家
+        perm.archived = True
+        idx.update_note_meta(perm)
+        assert idx.find_by_title("演化标题").id == cand.id
+
+        # 3. permanent 恢复未归档，但改名为新标题后，旧标题仍保留 candidate 而不是空洞
+        perm.archived = False
+        perm.title = "已迁走标题"
+        idx.update_note_meta(perm)
+        assert idx.find_by_title("演化标题").id == cand.id
+        assert idx.find_by_title("已迁走标题").id == perm.id

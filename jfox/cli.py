@@ -401,16 +401,21 @@ def find_note_id_by_title_or_id(
     all_notes 参数保留用于向后兼容。
     """
     if all_notes is not None:
-        # 向后兼容：调用者已提供全量列表
+        # 向后兼容：调用者已提供全量列表（同名精确标题按确定性优先级选优，#470）
+        from .note_index import title_priority_key
+
         title_lower = title_or_id.lower()
+        exact_title_matches = []
         contains_match = None
         for n in all_notes:
             if n.id == title_or_id:
                 return n.id
             if n.title.lower() == title_lower:
-                return n.id
-            if contains_match is None and title_lower in n.title.lower():
+                exact_title_matches.append(n)
+            elif contains_match is None and title_lower in n.title.lower():
                 contains_match = n.id
+        if exact_title_matches:
+            return max(exact_title_matches, key=title_priority_key).id
         return contains_match
 
     # 通过 NoteIndex 直接查找
@@ -437,7 +442,21 @@ def find_note_id_by_title_or_id(
     return None
 
 
-def resolve_link_target(candidates: List[str]) -> Optional[str]:
+def _format_link_warnings(unresolved: List[str], ambiguous: List[str]) -> Optional[str]:
+    """合并未解析链接与同名歧义链接的告警文案；均为空时返回 None（#470）。"""
+    parts: List[str] = []
+    if unresolved:
+        parts.append(f"Unresolved links: {', '.join(unresolved)}")
+    if ambiguous:
+        parts.append(f"Ambiguous links (use [[ID|Title]] to pin): {'; '.join(ambiguous)}")
+    return "; ".join(parts) if parts else None
+
+
+def resolve_link_target(
+    candidates: List[str],
+    *,
+    ambiguities: Optional[List[str]] = None,
+) -> Optional[str]:
     """按候选顺序解析 wiki-link 目标。
 
     对每个候选依次试「精确 ID → 精确标题（大小写不敏感）」；命中即返回。
@@ -445,8 +464,13 @@ def resolve_link_target(candidates: List[str]) -> Optional[str]:
     不对 `#` 前缀做子串匹配（#458），且长度 < 3 字符或命中 ≥ 2 条笔记时一律拒配
     进入 unresolved，防止随索引顺序静默指向无关笔记（#576）。
 
+    副作用（#470）：当精确标题命中多条未归档笔记（或全部归档时的多条同名笔记）时，
+    若调用方传入 `ambiguities` 列表则把去重后的歧义摘要追加进该列表（供 `--json`
+    与汇总输出消费，不再刷屏 logger）；未传 `ambiguities` 时直接打一条 `logger.warning`。
+
     Args:
         candidates: split_wiki_target 产出的候选列表（顺序即优先级）
+        ambiguities: 可选输出列表，用于收集同名标题歧义摘要（保序去重）
 
     Returns:
         命中的 note id，或 None（悬空）
@@ -460,8 +484,37 @@ def resolve_link_target(candidates: List[str]) -> Optional[str]:
     for candidate in candidates:
         if not candidate:
             continue
-        meta = idx.find_by_id(candidate) or idx.find_by_title(candidate)
+        meta = idx.find_by_id(candidate)
         if meta:
+            return meta.id
+        meta = idx.find_by_title(candidate)
+        if meta:
+            find_all = getattr(idx, "find_all_by_title", None)
+            if callable(find_all):
+                matches = find_all(candidate)
+                if isinstance(matches, list) and len(matches) > 1:
+                    active_matches = [m for m in matches if not getattr(m, "archived", False)]
+                    ambiguous_pool = active_matches if active_matches else matches
+                    if len(ambiguous_pool) > 1:
+                        candidates_desc = ", ".join(
+                            f"{m.id}:{getattr(getattr(m, 'type', None), 'value', '?')}"
+                            for m in ambiguous_pool
+                        )
+                        summary = (
+                            f"'{candidate}' → {meta.id} "
+                            f"({getattr(getattr(meta, 'type', None), 'value', '?')}) "
+                            f"among {len(ambiguous_pool)} notes ({candidates_desc})"
+                        )
+                        if ambiguities is not None:
+                            if summary not in ambiguities:
+                                ambiguities.append(summary)
+                        else:
+                            logger.warning(
+                                "Ambiguous wiki-link title %s; use [[%s|%s]] to pin explicitly",
+                                summary,
+                                meta.id,
+                                candidate,
+                            )
             return meta.id
 
     # 子串兜底：只对完整原文，且要求长度 >= 3 并全局唯一命中（#458/#576）
@@ -471,7 +524,12 @@ def resolve_link_target(candidates: List[str]) -> Optional[str]:
     )
 
 
-def resolve_wiki_links(content: str, self_id: Optional[str] = None) -> Tuple[List[str], List[str]]:
+def resolve_wiki_links(
+    content: str,
+    self_id: Optional[str] = None,
+    *,
+    ambiguities: Optional[List[str]] = None,
+) -> Tuple[List[str], List[str]]:
     """统一解析正文 wiki links：先剥离代码块/注释，再解析，过滤自链并去重。
 
     规则（edit/add/rebuild 三路径共用，杜绝规则漂移）：
@@ -486,6 +544,7 @@ def resolve_wiki_links(content: str, self_id: Optional[str] = None) -> Tuple[Lis
         content: 笔记正文（原文，不会被修改）
         self_id: 当前笔记 ID，用于自链过滤；add 场景传 None（新笔记尚未入索引，
                  resolve_link_target 不可能命中自身）
+        ambiguities: 可选输出列表，透传给 resolve_link_target 收集同名歧义摘要（即使命中自身被自链过滤仍保留歧义提示）
 
     Returns:
         (resolved_links, unresolved_titles)
@@ -496,8 +555,14 @@ def resolve_wiki_links(content: str, self_id: Optional[str] = None) -> Tuple[Lis
     resolved_links: List[str] = []
     unresolved: List[str] = []
     for candidates in extract_wiki_link_targets(stripped):
-        target_id = resolve_link_target(candidates)
+        local_ambig: Optional[List[str]] = [] if ambiguities is not None else None
+        target_id = resolve_link_target(candidates, ambiguities=local_ambig)
         if target_id:
+            # 即使命中的首选条目恰为自身（自链过滤），仍保留同名歧义提示以便用户改用 [[ID|Title]] 指向另一条同名笔记（#470）
+            if ambiguities is not None and local_ambig:
+                for item in local_ambig:
+                    if item not in ambiguities:
+                        ambiguities.append(item)
             if target_id == self_id:
                 continue
             if target_id not in resolved_links:
@@ -506,6 +571,35 @@ def resolve_wiki_links(content: str, self_id: Optional[str] = None) -> Tuple[Lis
             # 报告完整原文（candidates[0]），保持用户可读
             unresolved.append(candidates[0])
     return resolved_links, unresolved
+
+
+def merge_edit_links(
+    existing_links: Iterable[str],
+    old_body_links: Iterable[str],
+    new_body_links: Iterable[str],
+) -> List[str]:
+    """三方合并 edit 后的正向链接：保留 frontmatter 独有链接，移除正文主动删链，去重保序（#470）。
+
+    - 在 old_body_links 中但不在 new_body_links 中的链接：视为正文主动删除 → 移除；
+    - 在 existing_links 中且不在上述删链集合中的链接（含仅存在于 frontmatter 的手工链接）：保留；
+    - new_body_links 中新增的链接：按正文出现顺序追加。
+    """
+    new_body_dedup = list(dict.fromkeys(new_body_links))
+    new_body_set = set(new_body_dedup)
+    removed_from_body = set(old_body_links) - new_body_set
+
+    merged: List[str] = []
+    seen = set()
+    for link_id in existing_links:
+        if link_id in removed_from_body or link_id in seen:
+            continue
+        seen.add(link_id)
+        merged.append(link_id)
+    for link_id in new_body_dedup:
+        if link_id not in seen:
+            seen.add(link_id)
+            merged.append(link_id)
+    return merged
 
 
 def diff_links(old_links: Iterable[str], new_links: Iterable[str]) -> Tuple[List[str], List[str]]:
@@ -572,18 +666,20 @@ def _rebuild_backlinks_impl(output_format: str = "table") -> Dict[str, Any]:
             "backlinks_failed": 0,
             "backlinks_skipped": 0,
             "unresolved_links": [],
+            "ambiguous_links": [],
         }
 
     # 构建 id -> note 映射，用于后续 backlinks 计算
     note_by_id = {n.id: n for n in notes}
 
-    # 第一阶段：解析每篇笔记的 wiki links，过滤自链接
+    # 第一阶段：解析每篇笔记的 wiki links，过滤自链接；按标题去重收集同名歧义（#470）
     parsed_links: Dict[str, List[str]] = {n.id: [] for n in notes}
     unresolved: List[str] = []
+    ambiguous_links: List[str] = []
 
     for n in notes:
         # 统一解析规则（剥离→自链过滤→去重，见 #511）
-        parsed, unres = resolve_wiki_links(n.content, self_id=n.id)
+        parsed, unres = resolve_wiki_links(n.content, self_id=n.id, ambiguities=ambiguous_links)
         for target_id in parsed:
             # 存在性对账兜底：索引命中但文件系统无此笔记时视为悬空
             if target_id in note_by_id:
@@ -663,6 +759,13 @@ def _rebuild_backlinks_impl(output_format: str = "table") -> Dict[str, Any]:
             )
             if len(unresolved_unique) > 5:
                 console.print(f"[yellow]  ... and {len(unresolved_unique) - 5} more[/yellow]")
+        if ambiguous_links:
+            console.print(
+                f"[yellow]⚠[/yellow] Ambiguous links (use [[ID|Title]] to pin): "
+                f"{'; '.join(ambiguous_links[:5])}"
+            )
+            if len(ambiguous_links) > 5:
+                console.print(f"[yellow]  ... and {len(ambiguous_links) - 5} more[/yellow]")
 
     return {
         "backlinks_rebuilt": True,
@@ -671,6 +774,7 @@ def _rebuild_backlinks_impl(output_format: str = "table") -> Dict[str, Any]:
         "backlinks_failed": failed_count,
         "backlinks_skipped": skipped_count,
         "unresolved_links": unresolved_unique,
+        "ambiguous_links": ambiguous_links,
     }
 
 
@@ -757,9 +861,12 @@ def _add_note_impl(
 
         check_add_duplicate(note.derive_note_title(title, content), content)
 
-    # 从内容中提取维基链接（统一规则：剥离→去重，见 #511；
+    # 从内容中提取维基链接（统一规则：剥离→去重，见 #511；同步收集同名歧义，#470；
     # 新笔记尚未入索引不会命中自身，self_id 传 None）
-    resolved_links, unresolved = resolve_wiki_links(content, self_id=None)
+    ambiguous_links: List[str] = []
+    resolved_links, unresolved = resolve_wiki_links(
+        content, self_id=None, ambiguities=ambiguous_links
+    )
 
     # agent 元数据（--agent / --session-path / --agent-model）
     from .utils import normalize_agent, resolve_session_path
@@ -897,8 +1004,11 @@ def _add_note_impl(
         if agent_model:
             result["note"]["agent_model"] = agent_model
 
-        if unresolved:
-            result["warnings"] = f"Unresolved links: {', '.join(unresolved)}"
+        link_warnings = _format_link_warnings(unresolved, ambiguous_links)
+        if link_warnings:
+            result["warnings"] = link_warnings
+        if ambiguous_links:
+            result["ambiguous_links"] = ambiguous_links
         if kb_warning:
             # CR-B1：与 vector_dimension_warning 同型的条件字段，仅在命中时写入
             result["kb_warning"] = kb_warning
@@ -950,6 +1060,11 @@ def _add_note_impl(
             if unresolved:
                 console.print(
                     f"  [yellow]Warning: Unresolved links - {', '.join(unresolved)}[/yellow]"
+                )
+            if ambiguous_links:
+                console.print(
+                    f"  [yellow]Warning: Ambiguous links (use [[ID|Title]] to pin) - "
+                    f"{'; '.join(ambiguous_links)}[/yellow]"
                 )
 
             # Dimension-mismatch safety net (#442): the note file itself is saved;
@@ -2215,6 +2330,7 @@ def _edit_impl(
         raise ValueError(f"笔记不存在: {note_id}")
 
     old_title = n.title
+    old_content = n.content
     old_links_order = list(n.links)
     old_links = set(old_links_order)
 
@@ -2240,10 +2356,15 @@ def _edit_impl(
     if topic is not None:
         n.topic = topic
 
-    # 如果内容被更新，解析 wiki links（统一规则：剥离→自链过滤→去重，见 #511）
+    # 如果内容被更新，解析 wiki links 并三方合并（剥离→自链过滤→去重→保留 frontmatter 独有链接，#511/#470）
+    ambiguous_links: List[str] = []
     if content is not None:
-        resolved_links, unresolved = resolve_wiki_links(content, self_id=n.id)
-        n.links = resolved_links
+        # 旧正文只用于计算正文删链差集，不重复产出歧义告警
+        old_body_links, _ = resolve_wiki_links(old_content, self_id=n.id, ambiguities=[])
+        resolved_links, unresolved = resolve_wiki_links(
+            content, self_id=n.id, ambiguities=ambiguous_links
+        )
+        n.links = merge_edit_links(old_links_order, old_body_links, resolved_links)
     else:
         unresolved = []
 
@@ -2283,8 +2404,11 @@ def _edit_impl(
         }
         if old_title != n.title:
             result["title_changed"] = {"old": old_title, "new": n.title}
-        if unresolved:
-            result["warnings"] = f"Unresolved links: {', '.join(unresolved)}"
+        link_warnings = _format_link_warnings(unresolved, ambiguous_links)
+        if link_warnings:
+            result["warnings"] = link_warnings
+        if ambiguous_links:
+            result["ambiguous_links"] = ambiguous_links
         if kb_warning:
             # CR-B1：与 add 成功 result 同型的条件字段，仅在命中时写入
             result["kb_warning"] = kb_warning
@@ -2324,6 +2448,11 @@ def _edit_impl(
             if unresolved:
                 console.print(
                     f"  [yellow]Warning: Unresolved links - {', '.join(unresolved)}[/yellow]"
+                )
+            if ambiguous_links:
+                console.print(
+                    f"  [yellow]Warning: Ambiguous links (use [[ID|Title]] to pin) - "
+                    f"{'; '.join(ambiguous_links)}[/yellow]"
                 )
 
             # #519 语义组件缺失提示（对齐 dim warning 的展示模式）
