@@ -123,6 +123,9 @@ def test_prompt_capture_config_defaults():
     assert cfg.max_spool_bytes == 1024 * 1024 * 1024
     assert cfg.retain_raw_event is True
     assert "~/.claude/projects" in cfg.transcript_roots
+    assert "~/.gemini/antigravity/brain" in cfg.transcript_roots
+    assert "~/.gemini/antigravity-cli/brain" in cfg.transcript_roots
+    assert "~/.gemini/antigravity-ide/brain" in cfg.transcript_roots
 
 
 def test_prompt_capture_config_from_dict():
@@ -565,3 +568,37 @@ def test_startup_spool_drain_yields_when_backup_running(tmp_path, monkeypatch):
     with BackupCoordinator.quiesce():
         assert _run_startup_spool_drain() is None
     assert (spool / "cap-bk.json").exists()
+
+
+def test_antigravity_spool_drain_preserves_source_and_captured_at(tmp_path):
+    """#651: antigravity-plugin 落盘的 spool 文件经 drain 入库保留 source='antigravity' 与原时间戳。"""
+    from jfox.prompts.service import drain_spool
+
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    tp = str(tmp_path / "brain" / "conv-agy" / ".system_generated" / "logs" / "transcript.jsonl")
+    (spool / "cap-agy.json").write_text(
+        json.dumps(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "source": "antigravity",
+                "session_id": "conv-agy",
+                "prompt": "Antigravity 会话测试输入",
+                "transcript_path": tp,
+                "cwd": "/repo/jfox",
+                "jfox_capture_id": "cap-agy",
+                "captured_at": "2026-12-20T03:15:00Z",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    store = _store(tmp_path)
+    report = drain_spool(spool_dir=spool, store=store)
+    assert report == {"imported": 1, "duplicates": 0, "failed": 0, "remaining": 0}
+    rows = store.list_prompts(session_id="conv-agy")
+    assert len(rows) == 1
+    assert rows[0]["source"] == "antigravity"
+    assert rows[0]["captured_at"] == "2026-12-20T03:15:00Z"
+    assert rows[0]["transcript_path"] == tp
+    assert rows[0]["prompt"] == "Antigravity 会话测试输入"

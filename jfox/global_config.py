@@ -12,7 +12,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -346,9 +346,18 @@ class FragmentCaptureConfig:
         )
 
 
+# prompt judge 允许读取的默认 transcript 根目录白名单（CC + Antigravity 三端，#399/#651）
+DEFAULT_TRANSCRIPT_ROOTS: Tuple[str, ...] = (
+    "~/.claude/projects",
+    "~/.gemini/antigravity/brain",
+    "~/.gemini/antigravity-cli/brain",
+    "~/.gemini/antigravity-ide/brain",
+)
+
+
 @dataclass
 class PromptCaptureConfig:
-    """Claude Code UserPromptSubmit 全量记录配置（默认启用）。
+    """UserPromptSubmit 全量记录配置（默认启用，覆盖 CC / pi / Antigravity）。
 
     与旧 FragmentCaptureConfig 的区别：不截断、不分类，prompt 原文全量落盘。
     """
@@ -360,7 +369,7 @@ class PromptCaptureConfig:
     max_payload_bytes: int = 16777216  # 16 MiB：单请求上限
     max_spool_bytes: int = 1073741824  # 1 GiB：spool 总量上限
     retain_raw_event: bool = True  # metadata_json 保存完整原始 event
-    transcript_roots: List[str] = field(default_factory=lambda: ["~/.claude/projects"])
+    transcript_roots: List[str] = field(default_factory=lambda: list(DEFAULT_TRANSCRIPT_ROOTS))
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

@@ -1,16 +1,26 @@
 """transcript 读取与 context 选择：full / targeted / prompt_only 三种模式。
 
-从 CC transcript JSONL 解析 user/assistant 消息，为目标 prompt 定位 occurrence，
-按预算选择完整上下文或目标周围的有界上下文。不发送原始 hook metadata。
+支持解析 Claude Code（`type in ("user", "assistant")`）与 Google Antigravity
+（`type in ("USER_INPUT", "PLANNER_RESPONSE")`）两种 transcript JSONL 格式，
+为目标 prompt 定位 occurrence，按预算选择完整上下文或目标周围的有界上下文。
+不发送原始 hook metadata。
 """
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+# Antigravity USER_INPUT 外层模板：<USER_REQUEST>\n...\n</USER_REQUEST> 后常附带
+# <ADDITIONAL_METADATA> / <USER_SETTINGS_CHANGE> 等系统元数据；抽取正文以免污染上下文
+_AGY_USER_REQUEST_RE = re.compile(
+    r"^\s*<USER_REQUEST>\r?\n?(.*?)\r?\n?</USER_REQUEST>",
+    re.DOTALL,
+)
 
 # 默认上下文预算（字符）
 DEFAULT_MAX_TRANSCRIPT_CHARS = 4_000_000
@@ -94,8 +104,46 @@ def _msg_text(raw: Dict[str, Any]) -> str:
     return ""
 
 
+def _agy_user_text(raw: Dict[str, Any]) -> str:
+    """从 Antigravity USER_INPUT 提取用户正文（剥离 <USER_REQUEST> 外层元数据，#651）。"""
+    content = raw.get("content")
+    if isinstance(content, str):
+        match = _AGY_USER_REQUEST_RE.match(content)
+        if match:
+            return match.group(1)
+        return content
+    if isinstance(content, list):
+        return "\n".join(text for text in (_block_to_text(b) for b in content) if text)
+    return ""
+
+
+def _agy_planner_text(raw: Dict[str, Any]) -> str:
+    """从 Antigravity PLANNER_RESPONSE 提取可见正文与工具调用摘要，跳过 thinking（#651）。"""
+    parts: List[str] = []
+    content = raw.get("content")
+    if isinstance(content, str) and content.strip():
+        parts.append(content)
+    elif isinstance(content, list):
+        for block in content:
+            text = _block_to_text(block)
+            if text:
+                parts.append(text)
+
+    tool_calls = raw.get("tool_calls")
+    if isinstance(tool_calls, list):
+        for tc in tool_calls:
+            if isinstance(tc, dict):
+                parts.append(f"[工具调用:{tc.get('name', '?')}]")
+
+    return "\n".join(parts)
+
+
 def read_transcript(path: Path) -> TranscriptDocument:
-    """解析 transcript JSONL → TranscriptDocument。只保留 user/assistant 消息。"""
+    """解析 transcript JSONL → TranscriptDocument。
+
+    同时支持 Claude Code（user/assistant）与 Antigravity（USER_INPUT/PLANNER_RESPONSE），
+    其余元数据行（summary/system/GENERIC/SYSTEM_MESSAGE/CHECKPOINT 等）跳过。
+    """
     path = Path(path)
     messages: List[Dict[str, Any]] = []
     user_texts: List[str] = []
@@ -103,10 +151,21 @@ def read_transcript(path: Path) -> TranscriptDocument:
 
     for raw in _iter_jsonl(path):
         msg_type = raw.get("type")
-        if msg_type not in ("user", "assistant"):
+        if msg_type in ("user", "assistant"):
+            text = _msg_text(raw)
+            role = "user" if msg_type == "user" else "assistant"
+        elif msg_type == "USER_INPUT":
+            text = _agy_user_text(raw)
+            role = "user"
+        elif msg_type == "PLANNER_RESPONSE":
+            text = _agy_planner_text(raw)
+            if not text:
+                # 仅含 thinking 的中间步骤不占对话槽位
+                continue
+            role = "assistant"
+        else:
             continue
-        text = _msg_text(raw)
-        role = "user" if msg_type == "user" else "assistant"
+
         messages.append({"role": role, "text": text})
         if role == "user":
             user_texts.append(text)

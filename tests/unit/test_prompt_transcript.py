@@ -213,3 +213,117 @@ def test_path_inside_allowed_root_accepted(tmp_path):
     path = _write_transcript(allowed, _simple_session())
     doc = read_transcript_safe(path, allowed_roots=[str(allowed)])
     assert doc.user_count == 3
+
+
+# ---------------------------------------------------------------------------
+# Antigravity transcript.jsonl 适配（#651）
+# ---------------------------------------------------------------------------
+
+
+def _antigravity_session():
+    return [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": (
+                "<USER_REQUEST>\n分析 Antigravity transcript 解析\n</USER_REQUEST>\n"
+                "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-20T10:00:00+08:00.\n"
+                "</ADDITIONAL_METADATA>"
+            ),
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "thinking": "internal secret chain-of-thought only",
+        },
+        {
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "thinking": "should never appear in output",
+            "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/a.py"}}],
+        },
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "content": "raw tool output should be skipped",
+        },
+        {
+            "step_index": 4,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "thinking": "more private reasoning",
+            "content": "已经读完文件，结论如下。",
+        },
+        {
+            "step_index": 5,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "content": "system notice skipped",
+        },
+        {
+            "step_index": 6,
+            "source": "SYSTEM",
+            "type": "CHECKPOINT",
+            "content": "checkpoint skipped",
+        },
+        {
+            "step_index": 7,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": "纯文本无标签追问",
+        },
+        {
+            "step_index": 8,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "content": "收到追问并执行。",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest"}}],
+        },
+    ]
+
+
+def test_read_transcript_parses_antigravity_user_and_planner(tmp_path):
+    path = _write_transcript(tmp_path, _antigravity_session(), name="transcript.jsonl")
+    doc = read_transcript(path)
+
+    assert doc.user_count == 2
+    assert doc.user_texts == ["分析 Antigravity transcript 解析", "纯文本无标签追问"]
+    # 2 user + 3 non-empty assistant (thinking-only step 1 & GENERIC/SYSTEM_MESSAGE/CHECKPOINT skipped)
+    assert doc.total_messages == 5
+    all_text = "\n".join(m["text"] for m in doc.messages)
+    assert "internal secret" not in all_text
+    assert "should never appear" not in all_text
+    assert "more private reasoning" not in all_text
+    assert "ADDITIONAL_METADATA" not in all_text
+    assert "raw tool output" not in all_text
+    assert "[工具调用:read_file]" in doc.messages[1]["text"]
+    assert doc.messages[2]["text"] == "已经读完文件，结论如下。"
+    assert "收到追问并执行。" in doc.messages[4]["text"]
+    assert "[工具调用:run_command]" in doc.messages[4]["text"]
+
+
+def test_select_context_antigravity_occurrence_and_modes(tmp_path):
+    path = _write_transcript(tmp_path, _antigravity_session(), name="transcript.jsonl")
+    doc = read_transcript(path)
+    targets = [
+        {
+            "prompt_id": 10,
+            "prompt": "分析 Antigravity transcript 解析",
+            "transcript_user_index": None,
+        },
+    ]
+    full = select_context(doc, targets, max_transcript_chars=100000)
+    assert full.mode == "full"
+    assert full.found_occurrences == {10: 1}
+    assert "[用户] 分析 Antigravity transcript 解析" in full.text
+    assert "[助手] [工具调用:read_file]" in full.text
+    assert "[助手] 已经读完文件，结论如下。" in full.text
+
+    targeted = select_context(doc, targets, max_transcript_chars=40, turns_before=0, turns_after=1)
+    assert targeted.mode == "targeted"
+    assert "分析 Antigravity transcript 解析" in targeted.text

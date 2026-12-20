@@ -182,6 +182,8 @@ def judge_prompts(
     gm = get_global_config_manager()
     if cfg is None:
         cfg = gm.get_prompt_judge_config()
+    capture_cfg = gm.get_prompt_capture_config()
+    allowed_roots = list(capture_cfg.transcript_roots)
     if store is None:
         store = PromptStore()
     if session_batch_limit is None:
@@ -241,13 +243,11 @@ def judge_prompts(
         if not s_pids:
             continue
 
-        # 5) 读取 transcript（缓存）
+        # 5) 读取 transcript（缓存；按 prompt_capture.transcript_roots 白名单校验，#651）
         tp = prompt_rows[s_pids[0]].get("transcript_path")
         if sid not in transcript_cache:
             if tp:
-                transcript_cache[sid] = read_transcript_safe(
-                    Path(tp), allowed_roots=["~/.claude/projects"]
-                )
+                transcript_cache[sid] = read_transcript_safe(Path(tp), allowed_roots=allowed_roots)
             else:
                 transcript_cache[sid] = TranscriptDocument(
                     messages=[], user_texts=[], user_indices=[]

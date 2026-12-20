@@ -1,0 +1,11 @@
+{
+  "jfox-prompt-capture": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/jfox-prompt-capture.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}
