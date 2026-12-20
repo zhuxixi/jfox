@@ -34,9 +34,9 @@ _auto_summary_stop_event: Optional[threading.Event] = None
 _backup_task: Optional[asyncio.Task] = None
 _backup_stop_event: Optional[threading.Event] = None
 
-# 启动期一次性 prompt spool 自动补送 task 与停止信号（#594）
-_startup_spool_drain_task: Optional[asyncio.Task] = None
-_startup_spool_drain_stop_event: Optional[threading.Event] = None
+# 启动期一次性恢复任务（共用调度：#594 prompt spool drain + #625 索引巡检修复）
+_startup_recovery_task: Optional[asyncio.Task] = None
+_startup_recovery_stop_event: Optional[threading.Event] = None
 
 
 def _load_model() -> None:
@@ -256,50 +256,161 @@ def _run_startup_spool_drain(
         return None
 
 
-def _maybe_start_startup_spool_drain() -> None:
-    """在后台异步调度一次启动期 prompt spool drain，不阻塞 HTTP 启动就绪（#594）。"""
-    global _startup_spool_drain_task, _startup_spool_drain_stop_event
+def _run_startup_index_repair(
+    stop_event: Optional[threading.Event] = None,
+) -> Optional[dict]:
+    """执行一次启动期双索引巡检与增量修复（与 #594 共用调度，#625 方案 1）。
+
+    复用常驻检索引擎持有的 vector_store / bm25_index（若已就绪），遵守备份静默
+    与 stop_event；无缺口时零写盘，任何异常均自吸收不影响 daemon 服务。
+    """
     try:
-        from ..global_config import get_global_config_manager
+        from ..backup.manager import BackupCoordinator
+        from ..bm25_index import get_bm25_index
+        from ..config import config
+        from ..embedding_backend import is_embedding_service_available
+        from ..index_state import (
+            build_repair_state,
+            load_index_state,
+            merge_repair_state,
+            save_index_state,
+        )
+        from ..indexer import Indexer, execute_repair, plan_repair
+        from ..vector_store import get_vector_store
+        from . import search_holder
 
-        cfg = get_global_config_manager().get_prompt_capture_config()
-        if not cfg.enabled:
-            logger.info("Daemon: prompt_capture 未启用，跳过启动期 spool drain")
-            return
+        if stop_event is not None and stop_event.is_set():
+            return None
+        if BackupCoordinator.is_running():
+            logger.info("Daemon: 备份运行中，跳过启动期索引巡检修复（遵守静默约定）")
+            return None
+        if not config.notes_dir.is_dir():
+            return None
 
+        engine = search_holder.get_daemon_search()
+        vs = getattr(engine, "vector_store", None) or get_vector_store()
+        bm25 = getattr(engine, "bm25_index", None) or get_bm25_index()
+
+        indexer = Indexer(config, vs, bm25_index=bm25)
+        verification = indexer.verify_index()
+        if verification.get("error"):
+            logger.warning("Daemon: 启动期索引巡检失败（已忽略）: %s", verification["error"])
+            return None
+
+        embedding_available = _backend is not None or is_embedding_service_available()
+        plan = plan_repair(verification, embedding_available=embedding_available)
+        if plan.noop:
+            logger.debug("Daemon: 启动期索引巡检健康（vector + BM25 零漂移）")
+            return {
+                "noop": True,
+                "repaired": 0,
+                "removed": 0,
+                "bm25_added": 0,
+                "bm25_removed": 0,
+                "skipped_no_embedding": 0,
+                "failed": 0,
+            }
+
+        report = execute_repair(
+            plan,
+            vs,
+            bm25,
+            config,
+            stop_event=stop_event,
+            should_pause=BackupCoordinator.is_running,
+        )
+        summary = report.to_dict()
+        changed = bool(
+            report.repaired or report.removed or report.bm25_added or report.bm25_removed
+        )
+        if (
+            summary["success"]
+            and changed
+            and not BackupCoordinator.is_running()
+            and not (stop_event is not None and stop_event.is_set())
+        ):
+            save_index_state(
+                merge_repair_state(
+                    load_index_state(config),
+                    build_repair_state(repaired=len(report.repaired), removed=len(report.removed)),
+                ),
+                config,
+            )
+
+        logger.info(
+            "Daemon: 启动期索引巡检修复完成 "
+            "(repaired=%d, removed=%d, bm25_added=%d, bm25_removed=%d, "
+            "skipped_no_embedding=%d, failed=%d)",
+            len(report.repaired),
+            len(report.removed),
+            report.bm25_added,
+            report.bm25_removed,
+            len(report.skipped_no_embedding),
+            len(report.failed),
+        )
+        return {
+            "noop": False,
+            "success": summary["success"],
+            "repaired": len(report.repaired),
+            "removed": len(report.removed),
+            "bm25_added": report.bm25_added,
+            "bm25_removed": report.bm25_removed,
+            "skipped_no_embedding": len(report.skipped_no_embedding),
+            "failed": len(report.failed),
+        }
+    except Exception as e:  # noqa: BLE001 — 启动巡检失败绝不能影响 daemon 服务
+        logger.warning("Daemon: 启动期索引巡检修复异常（已忽略）: %s", e)
+        return None
+
+
+def _run_startup_recovery(
+    stop_event: Optional[threading.Event] = None,
+) -> dict[str, Optional[dict]]:
+    """统一启动期后台恢复：依次执行 prompt spool 补送（#594）与索引巡检修复（#625）。"""
+    spool_result = _run_startup_spool_drain(stop_event)
+    if stop_event is not None and stop_event.is_set():
+        return {"spool": spool_result, "index_repair": None}
+    index_result = _run_startup_index_repair(stop_event)
+    return {"spool": spool_result, "index_repair": index_result}
+
+
+def _maybe_start_startup_recovery() -> None:
+    """在后台异步调度一次性启动期恢复（#594 spool drain + #625 索引巡检），不阻塞 HTTP 就绪。"""
+    global _startup_recovery_task, _startup_recovery_stop_event
+    try:
         stop_event = threading.Event()
-        _startup_spool_drain_stop_event = stop_event
+        _startup_recovery_stop_event = stop_event
 
         async def _runner() -> None:
             try:
-                await asyncio.to_thread(_run_startup_spool_drain, stop_event)
+                await asyncio.to_thread(_run_startup_recovery, stop_event)
             except asyncio.CancelledError:
                 return
 
-        _startup_spool_drain_task = asyncio.create_task(_runner())
+        _startup_recovery_task = asyncio.create_task(_runner())
     except Exception as e:  # noqa: BLE001
-        logger.warning("Daemon: 调度启动期 spool drain 失败（已忽略）: %s", e)
+        logger.warning("Daemon: 调度启动期恢复任务失败（已忽略）: %s", e)
 
 
-async def _maybe_stop_startup_spool_drain() -> None:
-    """shutdown 时发停止信号并有界等待启动期 spool drain 退出。"""
-    global _startup_spool_drain_task, _startup_spool_drain_stop_event
-    if _startup_spool_drain_stop_event is not None:
-        _startup_spool_drain_stop_event.set()
-    if _startup_spool_drain_task is not None:
-        if not _startup_spool_drain_task.done():
+async def _maybe_stop_startup_recovery() -> None:
+    """shutdown 时发停止信号并有界等待启动期恢复任务退出。"""
+    global _startup_recovery_task, _startup_recovery_stop_event
+    if _startup_recovery_stop_event is not None:
+        _startup_recovery_stop_event.set()
+    if _startup_recovery_task is not None:
+        if not _startup_recovery_task.done():
             try:
-                await asyncio.wait_for(_startup_spool_drain_task, timeout=10)
+                await asyncio.wait_for(_startup_recovery_task, timeout=10)
             except asyncio.TimeoutError:
-                logger.warning("Daemon: 启动期 spool drain 10s 内未退出，取消任务")
-                _startup_spool_drain_task.cancel()
-                await asyncio.gather(_startup_spool_drain_task, return_exceptions=True)
+                logger.warning("Daemon: 启动期恢复任务 10s 内未退出，取消任务")
+                _startup_recovery_task.cancel()
+                await asyncio.gather(_startup_recovery_task, return_exceptions=True)
             except Exception as e:  # noqa: BLE001
-                logger.warning("Daemon: 等待启动期 spool drain 退出异常: %s", e)
-                _startup_spool_drain_task.cancel()
-                await asyncio.gather(_startup_spool_drain_task, return_exceptions=True)
-    _startup_spool_drain_task = None
-    _startup_spool_drain_stop_event = None
+                logger.warning("Daemon: 等待启动期恢复任务退出异常: %s", e)
+                _startup_recovery_task.cancel()
+                await asyncio.gather(_startup_recovery_task, return_exceptions=True)
+    _startup_recovery_task = None
+    _startup_recovery_stop_event = None
 
 
 @asynccontextmanager
@@ -311,11 +422,11 @@ async def lifespan(app):
     _maybe_init_search()
     _maybe_start_auto_summary()
     _maybe_start_backup()
-    _maybe_start_startup_spool_drain()
+    _maybe_start_startup_recovery()
     try:
         yield
     finally:
-        await _maybe_stop_startup_spool_drain()
+        await _maybe_stop_startup_recovery()
         await _maybe_stop_backup()
         await _maybe_stop_auto_summary()
         from . import search_holder

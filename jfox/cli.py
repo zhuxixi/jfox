@@ -1493,6 +1493,62 @@ def config_cmd(
         raise typer.Exit(1)
 
 
+def _collect_status_index_health(cfg) -> Dict[str, Any]:
+    """为 `jfox status` 收集纯只读双索引健康摘要（绝不加载模型，无 chroma.sqlite3 时不建库，#625）。"""
+    unavailable = {
+        "checked": "unavailable",
+        "healthy": None,
+        "vector_missing": 0,
+        "vector_orphaned": 0,
+        "bm25_missing": 0,
+        "bm25_orphaned": 0,
+    }
+    try:
+        if not cfg.notes_dir.is_dir():
+            return {**unavailable, "error": "Notes directory not found"}
+
+        from .bm25_index import get_bm25_index
+        from .indexer import Indexer, _reconcile_bm25_ids, _scan_note_file_ids
+        from .vector_store import get_vector_store
+
+        bm25_index = get_bm25_index()
+        chroma_db_file = cfg.chroma_dir / "chroma.sqlite3"
+        if chroma_db_file.is_file():
+            verification = Indexer(cfg, get_vector_store(), bm25_index=bm25_index).verify_index()
+            if verification.get("error"):
+                return {**unavailable, "error": str(verification["error"])}
+            return {
+                "checked": verification.get("checked", "vector_store+bm25"),
+                "healthy": bool(verification.get("healthy")),
+                "vector_missing": len(verification.get("missing_from_index") or []),
+                "vector_orphaned": len(verification.get("orphaned_in_index") or []),
+                "bm25_missing": len(verification.get("bm25_missing_from_index") or []),
+                "bm25_orphaned": len(verification.get("bm25_orphaned_in_index") or []),
+            }
+
+        # 向量库尚未初始化：不触发 VectorStore.init() 副作用创建目录，按空向量集合计算差集
+        scanned = _scan_note_file_ids(Path(cfg.notes_dir))
+        if scanned.get("error"):
+            return {**unavailable, "error": str(scanned["error"])}
+        file_ids = scanned["file_ids"]
+        bm25_diff = _reconcile_bm25_ids(file_ids, bm25_index)
+        if bm25_diff.get("error"):
+            return {**unavailable, "error": str(bm25_diff["error"])}
+        vec_missing = len(file_ids)
+        bm25_missing = len(bm25_diff["bm25_missing_from_index"])
+        bm25_orphaned = len(bm25_diff["bm25_orphaned_in_index"])
+        return {
+            "checked": "vector_store+bm25",
+            "healthy": vec_missing == 0 and bm25_missing == 0 and bm25_orphaned == 0,
+            "vector_missing": vec_missing,
+            "vector_orphaned": 0,
+            "bm25_missing": bm25_missing,
+            "bm25_orphaned": bm25_orphaned,
+        }
+    except Exception as exc:  # noqa: BLE001 — 状态摘要降级不可弄崩 status 主命令
+        return {**unavailable, "error": str(exc)}
+
+
 def _status_impl(output_format: str, json_output: bool):
     """查看知识库状态的内部实现"""
     from .formatters import OutputFormatter
@@ -1532,6 +1588,9 @@ def _status_impl(output_format: str, json_output: bool):
         "daemon_running": daemon_info is not None,
         "service_available": is_embedding_service_available(),
     }
+
+    # #625 聚合双索引健康摘要（纯只读，不触发模型加载）
+    result["index_health"] = _collect_status_index_health(config)
 
     # 处理 --json 快捷方式
     if json_output:
@@ -1574,7 +1633,22 @@ def _status_impl(output_format: str, json_output: bool):
             ),
         )
 
+        ih = result["index_health"]
+        if ih["healthy"] is True:
+            ih_display = "[green]healthy[/green]"
+        elif ih["healthy"] is False:
+            ih_display = (
+                f"[yellow]unhealthy "
+                f"(vector -{ih['vector_missing']}/+{ih['vector_orphaned']}, "
+                f"bm25 -{ih['bm25_missing']}/+{ih['bm25_orphaned']})[/yellow]"
+            )
+        else:
+            ih_display = "[dim]unavailable[/dim]"
+        table.add_row("Index Health", ih_display)
+
         console.print(table)
+        if ih["healthy"] is False:
+            console.print("[yellow]检测到索引缺口，请运行 jfox index repair 修复[/yellow]")
     else:
         console.print(f"[red]Error:[/red] Unsupported format: {output_format}")
         raise typer.Exit(1)
