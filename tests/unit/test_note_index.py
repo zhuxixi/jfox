@@ -842,3 +842,250 @@ class TestDuplicateTitleResolution:
         idx.update_note_meta(perm)
         assert idx.find_by_title("演化标题").id == cand.id
         assert idx.find_by_title("已迁走标题").id == perm.id
+
+
+class TestReverseWikiLinkCache:
+    """#287：反向 wiki-link 惰性缓存与增量增改删一致性测试"""
+
+    def _write_note(self, cfg: ZKConfig, note: Note) -> Note:
+        note_dir = cfg.notes_dir / note.type.value
+        note_dir.mkdir(parents=True, exist_ok=True)
+        filepath = note_dir / f"{note.id}.md"
+        filepath.write_text(note.to_markdown(), encoding="utf-8")
+        note.set_filepath(filepath)
+        return note
+
+    def test_reverse_cache_lazy_build_and_zero_disk_reads_on_repeat(self, temp_kb, monkeypatch):
+        """rebuild 只读 frontmatter；首次反查建缓存，后续反查零磁盘读取（O(1)）"""
+        import jfox.note_index as ni
+
+        cfg = ZKConfig(base_dir=temp_kb)
+        cfg.ensure_dirs()
+        now = datetime(2026, 6, 26, 10, 0)
+
+        self._write_note(
+            cfg,
+            Note(
+                id="20260626000001",
+                title="源笔记",
+                content="引用 [[目标Alpha]] 和 [[目标Beta|别名]]。",
+                type=NoteType.PERMANENT,
+                created=now,
+                updated=now,
+            ),
+        )
+        self._write_note(
+            cfg,
+            Note(
+                id="20260626000002",
+                title="目标Alpha",
+                content="目标正文。",
+                type=NoteType.PERMANENT,
+                created=now,
+                updated=now,
+            ),
+        )
+
+        read_calls = []
+        orig_read = ni._read_body_after_frontmatter
+
+        def _counting_read(filepath):
+            read_calls.append(filepath)
+            return orig_read(filepath)
+
+        monkeypatch.setattr(ni, "_read_body_after_frontmatter", _counting_read)
+
+        idx = NoteIndex(cfg)
+        idx.rebuild()
+        assert read_calls == []  # rebuild 不读正文
+
+        first = idx.find_notes_referencing_title("目标Alpha")
+        assert [m.id for m in first] == ["20260626000001"]
+        assert len(read_calls) == 2
+
+        read_calls.clear()
+        second = idx.find_notes_referencing_title("目标Beta")
+        third = idx.find_notes_referencing_title("不存在的标题")
+        assert [m.id for m in second] == ["20260626000001"]
+        assert third == []
+        assert read_calls == []  # 命中缓存，零磁盘读取
+
+    def test_update_note_meta_inserts_new_note_without_full_rebuild(self, temp_kb, monkeypatch):
+        """新增笔记走 O(1) 增量插入，不再回退全量 rebuild()"""
+        cfg = ZKConfig(base_dir=temp_kb)
+        cfg.ensure_dirs()
+        now = datetime(2026, 6, 26, 10, 0)
+
+        self._write_note(
+            cfg,
+            Note(
+                id="20260626000001",
+                title="已有笔记",
+                content="无链接。",
+                type=NoteType.PERMANENT,
+                created=now,
+                updated=now,
+            ),
+        )
+
+        idx = NoteIndex(cfg)
+        idx.rebuild()
+        # 先预热反向缓存
+        assert idx.find_notes_referencing_title("新目标") == []
+
+        rebuild_called = []
+        monkeypatch.setattr(idx, "rebuild", lambda: rebuild_called.append(True))
+
+        added = self._write_note(
+            cfg,
+            Note(
+                id="20260626000002",
+                title="新增引用方",
+                content="引用 [[新目标|显示名]] 与 [[新目标#章节]]。",
+                type=NoteType.PERMANENT,
+                created=now,
+                updated=now,
+            ),
+        )
+        idx.update_note_meta(added)
+
+        assert rebuild_called == []
+        assert idx.find_by_id("20260626000002") is not None
+        assert idx.find_by_title("新增引用方").id == "20260626000002"
+        assert [m.id for m in idx.find_notes_referencing_title("新目标")] == ["20260626000002"]
+
+    def test_incremental_updates_match_rebuild_across_edit_rename_type_and_remove(self, temp_kb):
+        """编辑正文、改名、切换类型与删除后，增量缓存与全量 rebuild 结果完全一致"""
+        cfg = ZKConfig(base_dir=temp_kb)
+        cfg.ensure_dirs()
+        now = datetime(2026, 6, 26, 10, 0)
+
+        n1 = self._write_note(
+            cfg,
+            Note(
+                id="20260626000010",
+                title="初版标题",
+                content="指向 [[旧目标]] 与 ```[[代码块不计]]```。",
+                type=NoteType.FLEETING,
+                created=now,
+                updated=now,
+            ),
+        )
+        n2 = self._write_note(
+            cfg,
+            Note(
+                id="20260626000011",
+                title="同题笔记",
+                content="指向 [[旧目标#小节]]。",
+                type=NoteType.CANDIDATE,
+                created=now,
+                updated=now,
+            ),
+        )
+
+        idx = NoteIndex(cfg)
+        idx.rebuild()
+        assert {m.id for m in idx.find_notes_referencing_title("旧目标")} == {n1.id, n2.id}
+
+        # 编辑 n1：去掉旧目标，新增别名/锚点/含 # 标题引用，同时改名并切换类型
+        n1.filepath.unlink()
+        n1.title = "同题笔记"
+        n1.type = NoteType.PERMANENT
+        n1.content = (
+            "改指 [[新目标|别称]]、[[带锚点目标#细节]]、"
+            "[[缓存设计（#287）：增量更新]] 与 `[[行内不计]]`。"
+        )
+        self._write_note(cfg, n1)
+        idx.update_note_meta(n1)
+
+        assert [m.id for m in idx.find_notes_referencing_title("旧目标")] == [n2.id]
+        assert [m.id for m in idx.find_notes_referencing_title("新目标")] == [n1.id]
+        assert [m.id for m in idx.find_notes_referencing_title("带锚点目标")] == [n1.id]
+        assert [m.id for m in idx.find_notes_referencing_title("缓存设计（#287）：增量更新")] == [
+            n1.id
+        ]
+        assert idx.find_notes_referencing_title("行内不计") == []
+        # permanent 胜过同名 candidate
+        assert idx.find_by_title("同题笔记").id == n1.id
+
+        # 与全量 rebuild 结果核对一致
+        fresh_idx = NoteIndex(cfg)
+        fresh_idx.rebuild()
+        for probe in ("旧目标", "新目标", "带锚点目标", "缓存设计（#287）：增量更新"):
+            assert [m.id for m in idx.find_notes_referencing_title(probe)] == [
+                m.id for m in fresh_idx.find_notes_referencing_title(probe)
+            ]
+
+        # remove_note 删除 n1：反向桶清空，同名赢家回退到 n2
+        n1.filepath.unlink()
+        assert idx.remove_note(n1.id) is True
+        assert idx.remove_note(n1.id) is False
+        assert idx.find_by_id(n1.id) is None
+        assert idx.find_notes_referencing_title("新目标") == []
+        assert "新目标".casefold() not in idx._title_to_referrers
+        assert idx.find_by_title("同题笔记").id == n2.id
+
+    def test_prebuild_update_note_meta_reflected_on_first_lookup(self, temp_kb):
+        """反向缓存构建前发生的 update_note_meta 在首次查询时不得丢失"""
+        cfg = ZKConfig(base_dir=temp_kb)
+        cfg.ensure_dirs()
+        now = datetime(2026, 6, 26, 10, 0)
+
+        idx = NoteIndex(cfg)
+        idx.rebuild()
+        assert idx._title_to_referrers is None
+
+        added = self._write_note(
+            cfg,
+            Note(
+                id="20260626000020",
+                title="先插后查",
+                content="引用 [[预建前目标]]。",
+                type=NoteType.PERMANENT,
+                created=now,
+                updated=now,
+            ),
+        )
+        idx.update_note_meta(added)
+        assert [m.id for m in idx.find_notes_referencing_title("预建前目标")] == [added.id]
+
+    def test_save_note_and_delete_note_sync_warm_note_index_cache(self, temp_kb, monkeypatch):
+        """save_note 与 delete_note 自动保持同进程热 NoteIndex 缓存一致"""
+        from unittest.mock import MagicMock, patch
+
+        from jfox import config as cfg_mod
+        from jfox.note import delete_note, save_note
+        from jfox.note_index import get_note_index, reset_note_index
+
+        monkeypatch.setattr(cfg_mod.config, "base_dir", temp_kb)
+        cfg_mod.config.__post_init__()
+        cfg_mod.config.ensure_dirs()
+        reset_note_index()
+
+        try:
+            idx = get_note_index()
+            # 预热反向引用缓存
+            assert idx.find_notes_referencing_title("联动目标") == []
+
+            now = datetime(2026, 6, 26, 11, 0)
+            note = Note(
+                id="20260626000030",
+                title="联动笔记",
+                content="引用 [[联动目标]]。",
+                type=NoteType.PERMANENT,
+                created=now,
+                updated=now,
+            )
+            assert save_note(note, add_to_index=False) is True
+            assert [m.id for m in idx.find_notes_referencing_title("联动目标")] == [note.id]
+
+            with (
+                patch("jfox.vector_store.get_vector_store", return_value=MagicMock()),
+                patch("jfox.bm25_index.get_bm25_index", return_value=MagicMock()),
+            ):
+                assert delete_note(note.id) is True
+
+            assert idx.find_by_id(note.id) is None
+            assert idx.find_notes_referencing_title("联动目标") == []
+        finally:
+            reset_note_index()
