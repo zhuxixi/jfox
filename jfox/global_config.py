@@ -347,6 +347,7 @@ class FragmentCaptureConfig:
 
 
 # prompt judge 允许读取的默认 transcript 根目录白名单（CC + Antigravity 三端，#399/#651）
+_LEGACY_DEFAULT_TRANSCRIPT_ROOTS: Tuple[str, ...] = ("~/.claude/projects",)
 DEFAULT_TRANSCRIPT_ROOTS: Tuple[str, ...] = (
     "~/.claude/projects",
     "~/.gemini/antigravity/brain",
@@ -392,6 +393,17 @@ class PromptCaptureConfig:
             except (TypeError, ValueError):
                 return default
 
+        raw_roots = data.get("transcript_roots")
+        if isinstance(raw_roots, list):
+            # 兼容 #399 旧版持久化配置：若仅为旧默认 ["~/.claude/projects"]，自动升级为新默认集合（#651）；
+            # 用户自定义列表（如 ["/custom"] 或显式清空 []）保持原样不覆盖。
+            if raw_roots == list(_LEGACY_DEFAULT_TRANSCRIPT_ROOTS):
+                transcript_roots = list(DEFAULT_TRANSCRIPT_ROOTS)
+            else:
+                transcript_roots = list(raw_roots)
+        else:
+            transcript_roots = list(DEFAULT_TRANSCRIPT_ROOTS)
+
         return cls(
             enabled=enabled,
             spool_dir=data.get("spool_dir"),
@@ -400,11 +412,7 @@ class PromptCaptureConfig:
             max_payload_bytes=_safe_int("max_payload_bytes", 16777216),
             max_spool_bytes=_safe_int("max_spool_bytes", 1073741824),
             retain_raw_event=bool(data.get("retain_raw_event", True)),
-            transcript_roots=(
-                list(data["transcript_roots"])
-                if isinstance(data.get("transcript_roots"), list)
-                else cls().transcript_roots
-            ),
+            transcript_roots=transcript_roots,
         )
 
 

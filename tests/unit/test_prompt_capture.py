@@ -129,7 +129,7 @@ def test_prompt_capture_config_defaults():
 
 
 def test_prompt_capture_config_from_dict():
-    from jfox.global_config import PromptCaptureConfig
+    from jfox.global_config import DEFAULT_TRANSCRIPT_ROOTS, PromptCaptureConfig
 
     cfg = PromptCaptureConfig.from_dict(
         {"enabled": False, "max_payload_bytes": 1024, "transcript_roots": ["/custom"]}
@@ -137,6 +137,14 @@ def test_prompt_capture_config_from_dict():
     assert cfg.enabled is False
     assert cfg.max_payload_bytes == 1024
     assert cfg.transcript_roots == ["/custom"]
+
+    # #651 CR issue-3: 旧版持久化默认 ["~/.claude/projects"] 自动升级纳入 Antigravity 目录
+    legacy = PromptCaptureConfig.from_dict({"transcript_roots": ["~/.claude/projects"]})
+    assert legacy.transcript_roots == list(DEFAULT_TRANSCRIPT_ROOTS)
+
+    # 显式清空 [] 不被覆盖（尊重主动 opt-out）
+    opted_out = PromptCaptureConfig.from_dict({"transcript_roots": []})
+    assert opted_out.transcript_roots == []
 
 
 def test_prompt_capture_config_from_empty():

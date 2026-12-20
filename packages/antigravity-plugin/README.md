@@ -8,7 +8,7 @@ Google Antigravity（App 2.0 与 `agy` CLI 共用 `~/.gemini/config/plugins/`）
 - **每轮只采一次**：`PreInvocation` 在单轮多步工具调用的每次模型请求前都会触发，脚本仅在 `invocationNum === 0`（或 proto3 省略默认 0 的 `PreInvocation`）时采集，避免重复入库。
 - **不阻塞关键路径**：主进程毫秒级原子写本地 spool（`~/.zettelkasten/prompt-spool/<uuid>.json`），随后分离后台子进程（fire-and-forget）向 daemon 发起 `POST /api/prompt`，主进程立即向 `stdout` 输出 `{}` 并以 `0` 退出。
 - **停机兜底**：仅当 daemon 明确返回 `stored` / `duplicate` / `skipped` 时删除 spool；daemon 停机或超时时保留 spool 文件，待 daemon 启动自动补送（#594）或 `jfox prompts drain` 恢复，并保留原始 UTC `captured_at` 时间戳。
-- **防反馈循环**：检测到 `JFOX_INTERNAL_SESSION` 为 `auto-summary` / `gem-synth` / `prompt-judge` 时静默跳过。
+- **防反馈循环与子代理过滤**：检测到 `JFOX_INTERNAL_SESSION` 为 `auto-summary` / `gem-synth` / `prompt-judge`，或 `rootConversationId` 存在且不同于当前 `conversationId`（subagent 调用）时静默跳过。
 
 ## 安装
 
@@ -41,7 +41,7 @@ cp -r packages/antigravity-plugin/. ~/.gemini/config/plugins/jfox/
 - `~/.gemini/antigravity-cli/brain`
 - `~/.gemini/antigravity-ide/brain`
 
-若你的 `~/.zk_config.json` 已由旧版本持久化了仅含 `~/.claude/projects` 的 `prompt_capture.transcript_roots`，请手动补入上述 Antigravity brain 目录（或删除该字段以继承默认值），`jfox prompts judge` 即可完整读取 Antigravity `transcript.jsonl` 上下文。
+旧版本 `~/.zk_config.json` 若持久化了旧默认 `["~/.claude/projects"]`，升级后加载配置时会自动补入上述三个 Antigravity brain 目录；若曾自定义过 `prompt_capture.transcript_roots`，请按需手动追加对应路径。
 
 ## 运行测试
 

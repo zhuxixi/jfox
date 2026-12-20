@@ -164,6 +164,37 @@ await test("shouldCapture blocks internal JFOX_INTERNAL_SESSION sentinels and em
   );
 });
 
+await test("shouldCapture skips subagent invocations when rootConversationId differs from conversationId", () => {
+  // Subagent invocation: rootConversationId points to parent conversation -> skip
+  assert.equal(
+    hook.shouldCapture(
+      {
+        hookEventName: "PreInvocation",
+        invocationNum: 0,
+        conversationId: "subagent-conv-2",
+        rootConversationId: "root-conv-1",
+        lastUserInput: "delegated subagent task",
+      },
+      {},
+    ),
+    false,
+  );
+  // Top-level conversation where rootConversationId equals conversationId -> capture
+  assert.equal(
+    hook.shouldCapture(
+      {
+        hookEventName: "PreInvocation",
+        invocationNum: 0,
+        conversationId: "root-conv-1",
+        rootConversationId: "root-conv-1",
+        lastUserInput: "real user prompt",
+      },
+      {},
+    ),
+    true,
+  );
+});
+
 // ---- buildCaptureEvent ----
 await test("buildCaptureEvent maps camelCase Antigravity fields to UserPromptSubmit event", () => {
   const ev = hook.buildCaptureEvent(
@@ -201,6 +232,25 @@ await test("buildCaptureEvent falls back cwd to workspacePaths[0] and default ca
   assert.equal(ev.cwd, "/ws/first");
   assert.equal(ev.transcript_path, null);
   assert.match(ev.captured_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+});
+
+await test("buildCaptureEvent expands leading tilde in transcriptPath", () => {
+  const ev = hook.buildCaptureEvent(
+    {
+      conversationId: "conv-tilde",
+      lastUserInput: "tilde path test",
+      transcriptPath: "~/.gemini/antigravity/brain/conv-tilde/.system_generated/logs/transcript.jsonl",
+      cwd: "/repo",
+    },
+    "cap-tilde",
+    "2026-12-20T03:00:00Z",
+  );
+  assert.ok(!ev.transcript_path.startsWith("~"), "leading ~ must be expanded");
+  assert.ok(
+    ev.transcript_path.endsWith(
+      join(".gemini", "antigravity", "brain", "conv-tilde", ".system_generated", "logs", "transcript.jsonl"),
+    ),
+  );
 });
 
 // ---- deliverSpoolFile ----

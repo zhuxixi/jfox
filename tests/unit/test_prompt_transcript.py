@@ -1,6 +1,7 @@
 """transcript context 测试：full/targeted/prompt_only 三种模式与 occurrence 定位。"""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -327,3 +328,19 @@ def test_select_context_antigravity_occurrence_and_modes(tmp_path):
     targeted = select_context(doc, targets, max_transcript_chars=40, turns_before=0, turns_after=1)
     assert targeted.mode == "targeted"
     assert "分析 Antigravity transcript 解析" in targeted.text
+
+
+def test_read_transcript_safe_expands_tilde_in_path(tmp_path, monkeypatch):
+    """#651 CR issue-2: transcript_path 含 ~ 前缀时应先 expanduser 再校验白名单。"""
+    from jfox.prompts.transcript import read_transcript_safe
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    brain_dir = tmp_path / ".gemini" / "antigravity" / "brain" / "conv-1"
+    brain_dir.mkdir(parents=True)
+    _write_transcript(brain_dir, _antigravity_session(), name="transcript.jsonl")
+
+    tilde_path = Path("~/.gemini/antigravity/brain/conv-1/transcript.jsonl")
+    doc = read_transcript_safe(tilde_path, allowed_roots=["~/.gemini/antigravity/brain"])
+    assert doc.user_count == 2
+    assert doc.user_texts[0] == "分析 Antigravity transcript 解析"

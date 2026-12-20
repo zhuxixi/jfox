@@ -75,11 +75,31 @@ export function shouldCapture(payload, env = process.env) {
   if (typeof payload.conversationId !== "string" || payload.conversationId.trim() === "") {
     return false;
   }
+  const convId = payload.conversationId.trim();
+  // Exclude subagent invocations: rootConversationId points to the parent conversation (#651).
+  if (
+    typeof payload.rootConversationId === "string" &&
+    payload.rootConversationId.trim() !== "" &&
+    payload.rootConversationId.trim() !== convId
+  ) {
+    return false;
+  }
   if (typeof payload.lastUserInput !== "string" || payload.lastUserInput.trim() === "") {
     return false;
   }
 
   return true;
+}
+
+/**
+ * Expand a leading "~" path prefix using os.homedir() (supports POSIX "/" and Windows "\\").
+ */
+export function expandHomePath(rawPath, home = homedir()) {
+  if (rawPath === "~") return home;
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return join(home, rawPath.slice(2));
+  }
+  return rawPath;
 }
 
 /**
@@ -93,7 +113,7 @@ export function buildCaptureEvent(
 ) {
   const transcriptPath =
     typeof payload.transcriptPath === "string" && payload.transcriptPath.trim() !== ""
-      ? payload.transcriptPath
+      ? expandHomePath(payload.transcriptPath.trim())
       : null;
 
   let cwd = "";

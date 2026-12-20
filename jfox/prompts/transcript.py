@@ -177,9 +177,10 @@ def read_transcript(path: Path) -> TranscriptDocument:
 def read_transcript_safe(path: Path, allowed_roots: List[str]) -> TranscriptDocument:
     """带根目录校验的读取：path 不在允许的根目录内 → 返回空文档。
 
-    校验 resolve 后的路径必须位于某个 allowed root 之下（防 symlink 逃逸）。
+    校验 expanduser + resolve 后的路径必须位于某个 allowed root 之下（防 symlink 逃逸，
+    同时兼容带 ``~`` 前缀的路径）。
     """
-    path = Path(path)
+    path = Path(path).expanduser()
     if not allowed_roots:
         return TranscriptDocument(messages=[], user_texts=[], user_indices=[])
     try:
@@ -187,7 +188,7 @@ def read_transcript_safe(path: Path, allowed_roots: List[str]) -> TranscriptDocu
         for root in allowed_roots:
             root_path = Path(root).expanduser().resolve()
             if resolved == root_path or root_path in resolved.parents:
-                return read_transcript(path)
+                return read_transcript(resolved)
     except (OSError, RuntimeError):
         pass
     logger.warning("transcript path 不在允许根目录内，降级 prompt_only: %s", path)
