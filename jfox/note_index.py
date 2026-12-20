@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import yaml
 
@@ -125,6 +125,34 @@ def _strip_wiki_link_exclusions(text: str) -> str:
     return _EXCLUSION_RE.sub("", text)
 
 
+def _strip_matching_h1(body: str, title: str) -> str:
+    """剥离 Note.to_markdown() 生成的首行 `# <title>`，保证磁盘读取与 note.content 口径一致（#287）。"""
+    stripped = body.lstrip("\r\n")
+    expected_h1 = f"# {title}"
+    first_nl = stripped.find("\n")
+    first_line = stripped if first_nl == -1 else stripped[:first_nl]
+    if first_line.rstrip("\r") == expected_h1:
+        return "" if first_nl == -1 else stripped[first_nl + 1 :]
+    return body
+
+
+def _extract_body_ref_targets(body: str) -> Set[str]:
+    """从笔记正文提取去重、casefold 后的全部 wiki-link 候选目标集合（#287）。
+
+    口径与原 find_notes_referencing_title 一致：先剔除 fenced code block / HTML 注释 /
+    inline code，再展开别名（|）与锚点（#）候选，含 # 的标题同时保留完整原文与 # 前缀。
+    """
+    if not body:
+        return set()
+    cleaned = _strip_wiki_link_exclusions(body)
+    targets: Set[str] = set()
+    for candidates in extract_wiki_link_targets(cleaned):
+        for c in candidates:
+            if c:
+                targets.add(c.casefold())
+    return targets
+
+
 @dataclass
 class NoteMeta:
     """笔记元数据（不含正文）"""
@@ -227,15 +255,25 @@ class NoteIndex:
         self._by_title_all: Dict[str, List[NoteMeta]] = {}  # title.lower() -> all metas
         self._by_type: Dict[NoteType, List[NoteMeta]] = {t: [] for t in NoteType}
         self._invalid_files: List[str] = []
+        # 反向 wiki-link 缓存（#287）：
+        # _title_to_referrers: target_title_casefold -> Set[note_id]（None 表示未建，首次查询惰性构建）
+        # _note_ref_targets:   note_id -> Set[target_title_casefold]（用于 O(K) 增量更新与删除）
+        # _pending_ref_overrides: 缓存尚未构建前通过 update_note_meta 传入的正文目标集合
+        self._title_to_referrers: Optional[Dict[str, Set[str]]] = None
+        self._note_ref_targets: Dict[str, Set[str]] = {}
+        self._pending_ref_overrides: Dict[str, Set[str]] = {}
 
     def rebuild(self) -> None:
-        """重建索引：遍历所有笔记目录，只解析 frontmatter"""
+        """重建索引：遍历所有笔记目录，只解析 frontmatter；同时重置反向引用缓存"""
         self._by_id.clear()
         self._by_title.clear()
         self._by_title_all.clear()
         for t in NoteType:
             self._by_type[t] = []
         self._invalid_files.clear()
+        self._title_to_referrers = None
+        self._note_ref_targets.clear()
+        self._pending_ref_overrides.clear()
 
         start = time.monotonic()
 
@@ -338,12 +376,64 @@ class NoteIndex:
         prefix_lower = prefix.lower()
         return [m for m in self._by_id.values() if m.title.lower().startswith(prefix_lower)]
 
-    def find_notes_referencing_title(self, title: str) -> List[NoteMeta]:
-        """查找正文中引用了指定标题的笔记（[[标题]] 语法）。
+    def _ensure_referrer_index(self) -> Dict[str, Set[str]]:
+        """惰性构建反向 wiki-link 缓存（首次查询 O(N)，后续查询 O(1)，#287）。"""
+        if self._title_to_referrers is not None:
+            return self._title_to_referrers
 
-        基于索引中已缓存的文件路径直接读取正文，避免全量加载 Note 对象。
-        匹配规则为大小写不敏感的精确标题匹配；frontmatter、 fenced code block、
-        HTML 注释、inline code 中的 [[...]] 不参与匹配。支持 [[标题|别名]] / [[标题#锚点]] 变体。
+        referrers: Dict[str, Set[str]] = {}
+        self._note_ref_targets.clear()
+
+        for note_id, meta in self._by_id.items():
+            if note_id in self._pending_ref_overrides:
+                targets = set(self._pending_ref_overrides[note_id])
+            else:
+                filepath = Path(meta.filepath)
+                if not filepath.exists():
+                    continue
+                body = _read_body_after_frontmatter(filepath)
+                body = _strip_matching_h1(body, meta.title)
+                targets = _extract_body_ref_targets(body)
+
+            if targets:
+                self._note_ref_targets[note_id] = targets
+                for target in targets:
+                    referrers.setdefault(target, set()).add(note_id)
+
+        self._pending_ref_overrides.clear()
+        self._title_to_referrers = referrers
+        return referrers
+
+    def _update_referrer_index_for_note(self, note_id: str, content: str) -> None:
+        """按单篇笔记正文增量维护反向 wiki-link 缓存（O(K)，K 为该笔记内链接数，#287）。"""
+        new_targets = _extract_body_ref_targets(content)
+        if self._title_to_referrers is None:
+            self._pending_ref_overrides[note_id] = new_targets
+            return
+
+        old_targets = self._note_ref_targets.get(note_id, set())
+        for removed in old_targets - new_targets:
+            bucket = self._title_to_referrers.get(removed)
+            if bucket is not None:
+                bucket.discard(note_id)
+                if not bucket:
+                    self._title_to_referrers.pop(removed, None)
+
+        for added in new_targets - old_targets:
+            self._title_to_referrers.setdefault(added, set()).add(note_id)
+
+        if new_targets:
+            self._note_ref_targets[note_id] = new_targets
+        else:
+            self._note_ref_targets.pop(note_id, None)
+
+    def find_notes_referencing_title(self, title: str) -> List[NoteMeta]:
+        """查找正文中引用了指定标题的笔记（[[标题]] 语法，O(1) 走反向缓存，#287）。
+
+        首次调用时惰性扫描构建 ``_title_to_referrers``，后续查询直接 O(1) 查表，
+        不再遍历磁盘文件。匹配规则为大小写不敏感的精确标题匹配；frontmatter、
+        fenced code block、HTML 注释、inline code 中的 [[...]] 不参与匹配。
+        支持 [[标题|别名]] / [[标题#锚点]] 与含 ``#`` 完整标题（#458）变体。
 
         注意：与正向解析 find_note_id_by_title_or_id 的“标题包含”子串 fallback 不同，
         反向回填只回填精确标题引用，避免把 [[Foo]] 错误回填到标题为 "Foo Bar" 的笔记。
@@ -352,26 +442,21 @@ class NoteIndex:
             title: 被引用的笔记标题
 
         Returns:
-            引用了该标题的 NoteMeta 列表
+            引用了该标题的 NoteMeta 列表（按 note_id 排序保证确定性）
         """
-        title_lower = title.casefold()
+        referrers = self._ensure_referrer_index()
+        ref_ids = referrers.get(title.casefold())
+        if not ref_ids:
+            return []
+
         results: List[NoteMeta] = []
-
-        for meta in self._by_id.values():
-            filepath = Path(meta.filepath)
-            if not filepath.exists():
+        for nid in sorted(ref_ids):
+            meta = self._by_id.get(nid)
+            if meta is None:
                 continue
-
-            body = _read_body_after_frontmatter(filepath)
-            body = _strip_wiki_link_exclusions(body)
-            for candidates in extract_wiki_link_targets(body):
-                # 成员判断：任一候选 casefold 后等于目标标题即算引用。
-                # 「任一」而非「首个命中」是对的——这里问的是「正文是否引用了该标题」，
-                # 完整原文与 # 前缀都可能是引用形态（[[标题]] 与 [[标题#锚点]] 都算）。
-                if any(c.casefold() == title_lower for c in candidates if c):
-                    results.append(meta)
-                    break
-
+            if not Path(meta.filepath).exists():
+                continue
+            results.append(meta)
         return results
 
     def list_meta(
@@ -411,14 +496,34 @@ class NoteIndex:
         return list(self._invalid_files)
 
     def update_note_meta(self, note: Note) -> None:
-        """增量更新单个笔记的元数据，保持同进程内索引缓存一致。
+        """增量更新或插入单个笔记的元数据与反向 wiki-link 缓存（O(1)/O(K)，#287/#470）。
 
-        当笔记标题或类型变化时，同步更新 title 与 type 索引。
-        如果该笔记尚未在索引中，则触发全量重建。
+        当笔记尚未在索引中时直接增量插入，不再回退全量 ``rebuild()``；
+        当标题、类型、归档状态或正文引用变化时，同步维护 title/type 与反向引用缓存。
         """
         meta = self._by_id.get(note.id)
         if meta is None:
-            self.rebuild()
+            meta = NoteMeta(
+                id=note.id,
+                title=note.title,
+                type=note.type,
+                tags=list(note.tags) if note.tags else [],
+                created=note.created.isoformat() if note.created else "",
+                updated=note.updated.isoformat() if note.updated else "",
+                filepath=str(note.filepath),
+                links=list(note.links) if note.links else [],
+                backlinks=list(note.backlinks) if note.backlinks else [],
+                archived=bool(note.archived),
+            )
+            self._by_id[meta.id] = meta
+            self._by_type.setdefault(meta.type, []).insert(0, meta)
+            new_lower_title = meta.title.lower()
+            new_bucket = self._by_title_all.setdefault(new_lower_title, [])
+            new_bucket.append(meta)
+            winner = select_preferred_title_meta(new_bucket)
+            assert winner is not None
+            self._by_title[new_lower_title] = winner
+            self._update_referrer_index_for_note(note.id, note.content or "")
             return
 
         old_lower_title = meta.title.lower()
@@ -459,6 +564,39 @@ class NoteIndex:
         winner = select_preferred_title_meta(new_bucket)
         assert winner is not None
         self._by_title[new_lower_title] = winner
+        self._update_referrer_index_for_note(note.id, note.content or "")
+
+    def remove_note(self, note_id: str) -> bool:
+        """从元数据索引与反向 wiki-link 缓存中增量移除已删除的笔记（#287）。"""
+        meta = self._by_id.pop(note_id, None)
+        self._pending_ref_overrides.pop(note_id, None)
+
+        if self._title_to_referrers is not None:
+            for target in self._note_ref_targets.pop(note_id, ()):
+                bucket = self._title_to_referrers.get(target)
+                if bucket is not None:
+                    bucket.discard(note_id)
+                    if not bucket:
+                        self._title_to_referrers.pop(target, None)
+        else:
+            self._note_ref_targets.pop(note_id, None)
+
+        if meta is None:
+            return False
+
+        self._by_type[meta.type] = [m for m in self._by_type.get(meta.type, []) if m.id != note_id]
+
+        lower_title = meta.title.lower()
+        remaining = [m for m in self._by_title_all.get(lower_title, []) if m.id != note_id]
+        if remaining:
+            self._by_title_all[lower_title] = remaining
+            winner = select_preferred_title_meta(remaining)
+            assert winner is not None
+            self._by_title[lower_title] = winner
+        else:
+            self._by_title_all.pop(lower_title, None)
+            self._by_title.pop(lower_title, None)
+        return True
 
 
 # 模块级缓存：同一命令进程内只构建一次
@@ -482,6 +620,29 @@ def get_note_index(cfg: Optional[ZKConfig] = None) -> NoteIndex:
     _index_cache = idx
     _index_cfg_path = cfg_path
     return idx
+
+
+def sync_cached_note_meta(note: Note) -> None:
+    """若当前 KB 的 NoteIndex 已热加载，则增量同步该笔记（不触发冷构建，#287）。"""
+    if _index_cache is None:
+        return
+    try:
+        notes_root = Path(_index_cache._cfg.notes_dir).resolve()
+        note_path = Path(note.filepath).resolve()
+        if notes_root not in note_path.parents:
+            return
+    except (OSError, RuntimeError):
+        return
+    _index_cache.update_note_meta(note)
+
+
+def remove_cached_note_meta(note_id: str, cfg: Optional[ZKConfig] = None) -> None:
+    """若当前 KB 的 NoteIndex 已热加载，则增量移除已删笔记（不触发冷构建，#287）。"""
+    if _index_cache is None:
+        return
+    if cfg is not None and _index_cfg_path != str(cfg.base_dir):
+        return
+    _index_cache.remove_note(note_id)
 
 
 def reset_note_index():
