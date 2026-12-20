@@ -12,7 +12,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -346,9 +346,19 @@ class FragmentCaptureConfig:
         )
 
 
+# prompt judge 允许读取的默认 transcript 根目录白名单（CC + Antigravity 三端，#399/#651）
+_LEGACY_DEFAULT_TRANSCRIPT_ROOTS: Tuple[str, ...] = ("~/.claude/projects",)
+DEFAULT_TRANSCRIPT_ROOTS: Tuple[str, ...] = (
+    "~/.claude/projects",
+    "~/.gemini/antigravity/brain",
+    "~/.gemini/antigravity-cli/brain",
+    "~/.gemini/antigravity-ide/brain",
+)
+
+
 @dataclass
 class PromptCaptureConfig:
-    """Claude Code UserPromptSubmit 全量记录配置（默认启用）。
+    """UserPromptSubmit 全量记录配置（默认启用，覆盖 CC / pi / Antigravity）。
 
     与旧 FragmentCaptureConfig 的区别：不截断、不分类，prompt 原文全量落盘。
     """
@@ -360,7 +370,7 @@ class PromptCaptureConfig:
     max_payload_bytes: int = 16777216  # 16 MiB：单请求上限
     max_spool_bytes: int = 1073741824  # 1 GiB：spool 总量上限
     retain_raw_event: bool = True  # metadata_json 保存完整原始 event
-    transcript_roots: List[str] = field(default_factory=lambda: ["~/.claude/projects"])
+    transcript_roots: List[str] = field(default_factory=lambda: list(DEFAULT_TRANSCRIPT_ROOTS))
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -383,6 +393,17 @@ class PromptCaptureConfig:
             except (TypeError, ValueError):
                 return default
 
+        raw_roots = data.get("transcript_roots")
+        if isinstance(raw_roots, list):
+            # 兼容 #399 旧版持久化配置：若仅为旧默认 ["~/.claude/projects"]，自动升级为新默认集合（#651）；
+            # 用户自定义列表（如 ["/custom"] 或显式清空 []）保持原样不覆盖。
+            if raw_roots == list(_LEGACY_DEFAULT_TRANSCRIPT_ROOTS):
+                transcript_roots = list(DEFAULT_TRANSCRIPT_ROOTS)
+            else:
+                transcript_roots = list(raw_roots)
+        else:
+            transcript_roots = list(DEFAULT_TRANSCRIPT_ROOTS)
+
         return cls(
             enabled=enabled,
             spool_dir=data.get("spool_dir"),
@@ -391,11 +412,7 @@ class PromptCaptureConfig:
             max_payload_bytes=_safe_int("max_payload_bytes", 16777216),
             max_spool_bytes=_safe_int("max_spool_bytes", 1073741824),
             retain_raw_event=bool(data.get("retain_raw_event", True)),
-            transcript_roots=(
-                list(data["transcript_roots"])
-                if isinstance(data.get("transcript_roots"), list)
-                else cls().transcript_roots
-            ),
+            transcript_roots=transcript_roots,
         )
 
 

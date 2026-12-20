@@ -150,6 +150,9 @@ jobs:
     - name: Run pi-plugin node tests
       run: node --experimental-strip-types packages/pi-plugin/test/run-tests.ts
 
+    - name: Run antigravity-plugin node tests
+      run: node packages/antigravity-plugin/test/run-tests.mjs
+
     - name: Upload test results
       if: always()
       uses: actions/upload-artifact@v4

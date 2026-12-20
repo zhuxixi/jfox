@@ -348,3 +348,84 @@ def test_retry_needs_review_is_live_path(tmp_path):
     assert report.succeeded == 1
     j = store.get_judgment("default", 1)
     assert j["classification"] == "recorded"
+
+
+def test_judge_reads_antigravity_transcript_via_configured_roots(tmp_path):
+    """#651: judge_prompts 从 prompt_capture.transcript_roots 取白名单并完整读取 Antigravity transcript。"""
+    import json
+
+    from jfox.global_config import PromptCaptureConfig, PromptJudgeConfig
+
+    brain_root = tmp_path / "antigravity" / "brain"
+    conv_dir = brain_root / "conv-1" / ".system_generated" / "logs"
+    conv_dir.mkdir(parents=True)
+    transcript_file = conv_dir / "transcript.jsonl"
+    transcript_file.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "USER_INPUT",
+                        "content": (
+                            "<USER_REQUEST>\n实现 Antigravity 采集\n</USER_REQUEST>\n"
+                            "<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>"
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "thinking": "hidden thoughts",
+                        "content": "好的，开始实现。",
+                        "tool_calls": [{"name": "write_file", "args": {}}],
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    store = PromptStore(db_path=tmp_path / "fragments.db")
+    store.insert_prompt(
+        {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "conv-1",
+            "prompt": "实现 Antigravity 采集",
+            "transcript_path": str(transcript_file),
+        },
+        source_key="capture:agy-1",
+        source="antigravity",
+    )
+
+    captured_tasks = []
+
+    def _capture_runner(task, cfg, allow_remote):
+        captured_tasks.append(task)
+        return _mock_runner_output([1], classification="recorded")
+
+    fake_gm = MagicMock()
+    fake_gm.get_prompt_judge_config.return_value = PromptJudgeConfig()
+    fake_gm.get_prompt_capture_config.return_value = PromptCaptureConfig(
+        transcript_roots=[str(brain_root)]
+    )
+
+    with (
+        patch("jfox.prompts.judge.get_global_config_manager", return_value=fake_gm),
+        patch("jfox.prompts.judge.run_runner", side_effect=_capture_runner),
+        patch("jfox.prompts.judge.fetch_judgment_grounding") as mock_ground,
+    ):
+        mock_ground.return_value = MagicMock(evidence=[], unavailable=False)
+        report = judge_prompts("default", store=store, allow_remote=True)
+
+    assert report.succeeded == 1
+    assert len(captured_tasks) == 1
+    item = captured_tasks[0]["items"][0]
+    assert item["context_mode"] == "full"
+    assert "[用户] 实现 Antigravity 采集" in item["transcript"]
+    assert "好的，开始实现。" in item["transcript"]
+    assert "[工具调用:write_file]" in item["transcript"]
+    assert "hidden thoughts" not in item["transcript"]
+    assert "ADDITIONAL_METADATA" not in item["transcript"]
