@@ -62,7 +62,7 @@ Notes are Markdown files with YAML frontmatter stored under `~/.zettelkasten/<kb
 |--------|------|
 | `cli.py` | All CLI commands (~4200 lines). Commands follow pattern: `@app.command()` → `_xxx_impl()` helper for reuse |
 | `config.py` | `ZKConfig` + `use_kb()` context manager for multi-KB switching；`current_kb_name()` 当前库名统一解析（#584：注册表按 active base_dir 反查 > `JFOX_KB` > 目录名，prompts 等处复用，勿再自写私有版本） |
-| `global_config.py` | `GlobalConfigManager` managing `~/.zk_config.json`；损坏恢复契约（#481/#526）：`from_dict` 各级非 dict 守卫回默认，文件级加载失败先字节级备份 `.corrupt-*` 快照再恢复默认，备份失败则不落盘覆盖原文件 |
+| `global_config.py` | `GlobalConfigManager` managing `~/.zk_config.json`；前向兼容与覆盖保护（#294）：`GlobalConfig` 在 `from_dict`/`to_dict` 往返保留未知顶层键及各子节未知键（已知键优先），`_save()` 覆盖合法配置前原子写 `<name>.bak` 快照（绝不用损坏字节覆盖 `.bak`）；损坏恢复契约（#481/#526）：`from_dict` 各级非 dict 守卫回默认，文件级加载失败先字节级备份 `.corrupt-*` 快照再恢复默认，备份失败则不落盘覆盖原文件 |
 | `kb_manager.py` | Knowledge base lifecycle (create, rename, remove) |
 | `formatters.py` | Output formats: JSON, CSV, YAML, Table, Paths |
 | `git_extractor.py` | Git 仓库数据提取器（ingest 功能） |
