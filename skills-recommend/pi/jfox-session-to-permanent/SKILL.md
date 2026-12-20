@@ -315,9 +315,10 @@ jfox search "<标题或核心关键词>" --type permanent --json
 jfox list --type permanent --limit 10 --json
 ```
 
-- 与 Step 2 基线做 ID diff 发现新出现的 permanent，或 `jfox search` 命中 Step 2 之后新增/改写的同主题/部分重叠 permanent → **暂停写入该条**，向用户报告新出现的笔记 ID、标题与重叠点，由用户决定跳过、`jfox edit` 合并，还是收窄范围并用 `[[精确标题]]` 互联；**不得静默重复落库**。
+- **排除本会话自身写入**：记下本会话在 Step 5 每次 `jfox add` 返回的新 ID 与 `jfox edit` 过的目标 ID（及最近一次自身修改该笔记的时刻）；做 ID diff 或核对 `updated` 时排除本会话自身写入，避免同批第 2 条起误拦自己刚落库的笔记（单批最多 5 条，切下一批会回 Step 2 重拍基线）。
+- 排除本会话自身写入后，若 ID diff 发现**非本会话新建**且与本条草稿**同主题/部分重叠**的 permanent，或 `jfox search` 命中 Step 2 之后非本会话新增/改写的同主题/部分重叠 permanent → **暂停写入该条**，向用户报告新出现的笔记 ID、标题与重叠点，由用户决定跳过、`jfox edit` 合并，还是收窄范围并用 `[[精确标题]]` 互联；**不得静默重复落库**。
 - 新笔记 `jfox add` **默认不传 `--force`**（保留 #383 服务端防重闸门）；若返回 `skipped: duplicate`，停止该条并向用户报告命中的既有笔记 ID。
-- 补充已有笔记（`jfox edit`）前，用 `jfox show <已有笔记_id> --json` 核对 `updated` 是否晚于 Step 2 基线本地时间（`jfox list` 按 ID 倒序，不会把并发 edit 的旧笔记顶到前 10，因此并发追加由第 1 步 `search` 与本步 `show` 兜底）——若已有其他会话写入了相同增量，先向用户说明再决定是否继续追加。
+- 补充已有笔记（`jfox edit`）前，用 `jfox show <已有笔记_id> --json` 核对 `updated` 是否晚于 Step 2 基线本地时间（或本会话最近一次修改该笔记的时刻；`jfox list` 按 ID 倒序，不会把并发 edit 的旧笔记顶到前 10，因此并发追加由第 1 步 `search` 与本步 `show` 兜底）——排除本会话自身写入后若仍有其他会话写入的变更，先向用户说明再决定是否继续追加。
 
 用户确认并复核通过后再执行写入。**新笔记**用 `jfox add`，**补充已有笔记**用 `jfox edit` 追加。
 
@@ -386,14 +387,14 @@ jfox moc add-member <MOC_ID> <NEW_NOTE_ID> --json
 
 | 步骤 | 能否封装 | 收益 |
 |------|----------|------|
-| Step 2 去重查询 | 能 | 每批 10 次串行搜索压成一次并行，且只回传结论字段 |
+| Step 2 去重查询 | 能 | 每批 10 次串行搜索压成一次并行，且只回传结论字段（基线快照仍按 Step 2 正文先行执行） |
 | Step 3.5 S2（去重余量） | 能 | 一次跑完；模板一额外回传 `all_keyword` 供 S5 抽查 |
 | Step 5 自动档落库 | 能 | 「重查 → 写入」进入同一脚本，收窄并发窗口 |
 | Step 1 提取 / Step 3 起草 / Step 4 审阅 | 不能 | 需要模型理解与用户交互 |
 
 ### 模板一：批量去重查询（Step 2）
 
-把候选列表内联进脚本，一次拿到每条候选的 permanent 命中、`similarity check` 判定、pending candidate 与 MOC 信号（`metadata.type == "structure"` 的命中）；不输出 `document`、`baseline`、`matches` 全量，分档仍由模型按 Step 2 判定表完成。
+把候选列表内联进脚本，一次拿到每条候选的 permanent 命中、`similarity check` 判定、pending candidate 与 MOC 信号（`metadata.type == "structure"` 的命中）；不输出 `document`、`baseline`、`matches` 全量，分档仍由模型按 Step 2 判定表完成。Step 2 的基线快照（本地时间戳与最近创建 permanent ID 列表）仍按 Step 2 正文先行执行，供 Step 5 人工确认路径二次轻复核做 ID diff。
 
 ```js
 // @options: {"max_output_tokens": 6000, "timeout_ms": 180000}

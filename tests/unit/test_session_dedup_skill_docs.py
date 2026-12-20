@@ -60,12 +60,18 @@ def test_step5_prewrite_dedup_recheck_synced_across_platforms():
             "按 ID 倒序" in text
         ), f"{path}: missing accurate ID-descending ordering note for jfox list"
         assert "ID diff" in text, f"{path}: missing ID diff comparison guidance"
+        assert "排除本会话自身写入" in text, f"{path}: missing self-write exclusion rule"
+        assert "非本会话新建" in text, f"{path}: missing external-new-note overlap scope"
         assert "jfox list --type permanent --limit 10" in text, f"{path}: missing recent list check"
         assert "暂停写入该条" in text, f"{path}: missing pause-and-report guidance"
         assert "默认不传 `--force`" in text, f"{path}: missing no --force dedup gate rule"
         assert (
             "无需重复执行人工路径的二次轻复核" in text
         ), f"{path}: missing unified auto-tier scope"
+
+    pi_text = SESSION_SKILLS[0].read_text(encoding="utf-8")
+    assert "基线快照仍按 Step 2 正文先行执行" in pi_text
+    assert "Step 2 的基线快照" in pi_text
 
 
 def test_list_meta_returns_newest_created_id_first(tmp_path):
