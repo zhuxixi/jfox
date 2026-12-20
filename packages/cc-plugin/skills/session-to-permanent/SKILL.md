@@ -91,6 +91,8 @@ jfox suggest-links "<知识点一句话摘要>" --json   # 阈值默认 ≥ 0.6
 | 已有 permanent 讲了相关主题，但这条是新增量 | **可补充** | 标记，起草时准备用 `jfox edit` 追加到那条已有笔记 |
 | 没找到对应 permanent | **未记录** | 进入 Step 3 起草新笔记 |
 
+**记录本步基线快照（#528）**：在本步开始时顺手记录本地时间戳（`date +%Y-%m-%dT%H:%M:%S`，与 frontmatter 中 `created`/`updated` 的本地时间口径一致）并快照一份最近创建的 permanent 列表 ID（`jfox list --type permanent --limit 10 --kb <kb-name> --json`），供 Step 5 落库前与同命令结果做 ID diff——Step 2 到 Step 5 之间隔着起草与等用户回复（分钟级窗口），并发运行的其他会话可能在此期间新建同类或主题相邻的 permanent 笔记。
+
 **MOC 候选信号（顺带采集）**：查看 suggest-links 结果里的 `type` 字段——`type: structure` 的条目是 MOC（主题地图）候选信号。按 MOC ID 去重，保留标题和 score，记到对应候选名下；归档 structure 不会出现在默认结果里，无法确认状态的不当作信号。本步只采集信号，不自动挂载，也不改变上面的去重判定。
 
 > **别只信 `suggest-links`**：它既会按关键词误命中，也会漏掉语义相近的笔记（语义分支 #583 已修，关键词误命中仍需人工复核；参见 `promote` §6 的已知坑）。关键词搜（`jfox search`）和语义搜（`suggest-links`）要一起看，拿不准时手动按概念补查一次。
@@ -266,7 +268,23 @@ AskUserQuestion(questions=[{
 
 **落库前核对当前知识库**：执行任何 `jfox add` / `jfox edit` 前，先跑 `jfox kb current --json` 确认 `name` 是预期库（默认 `default`）。不符则停止写入并报告，不得继续写（并发测试或其他会话可能劫持 current 指针，见 jfox #584）；确认后再继续。
 
-用户确认后再执行写入。**新笔记**用 `jfox add`，**补充已有笔记**用 `jfox edit` 追加。
+**落库前二次轻复核（人工确认路径，防并发去重过期，#528）**：用户确认后、执行每条 `jfox add` / `jfox edit` 之前，把 Step 2→5 的竞态窗口压缩到单次查询耗时：
+
+```bash
+# 1. 对本条待写入笔记重跑一次关键词+混合搜索（覆盖并发新建与并发 edit 改写）
+jfox search "<标题或核心关键词>" --type permanent --kb <kb-name> --json
+
+# 2. 复查最近创建的 permanent（按 ID 倒序取最新 10 条），与 Step 2 同命令快照做 ID diff
+#    补抓主题相邻但相似度 < 0.6 的并发新建笔记（created/updated 仅作辅助核对）
+jfox list --type permanent --limit 10 --kb <kb-name> --json
+```
+
+- **排除本会话自身写入**：记下本会话在 Step 5 每次 `jfox add` 返回的新 ID 与 `jfox edit` 过的目标 ID（及最近一次自身修改该笔记的时刻）；做 ID diff 或核对 `updated` 时排除本会话自身写入，避免同批第 2 条起误拦自己刚落库的笔记（单批最多 5 条，切下一批会回 Step 2 重拍基线）。
+- 排除本会话自身写入后，若 ID diff 发现**非本会话新建**且与本条草稿**同主题/部分重叠**的 permanent，或 `jfox search` 命中 Step 2 之后非本会话新增/改写的同主题/部分重叠 permanent → **暂停写入该条**，向用户报告新出现的笔记 ID、标题与重叠点，由用户决定跳过、`jfox edit` 合并，还是收窄范围并用 `[[精确标题]]` 互联；**不得静默重复落库**。
+- 新笔记 `jfox add` **默认不传 `--force`**（保留 #383 服务端防重闸门）；若返回 `skipped: duplicate`，停止该条并向用户报告命中的既有笔记 ID。
+- 补充已有笔记（`jfox edit`）前，用 `jfox show <已有笔记_id> --kb <kb-name> --json` 核对 `updated` 是否晚于 Step 2 基线本地时间（或本会话最近一次修改该笔记的时刻；`jfox list` 按 ID 倒序，不会把并发 edit 的旧笔记顶到前 10，因此并发追加由第 1 步 `search` 与本步 `show` 兜底）——排除本会话自身写入后若仍有其他会话写入的变更，先向用户说明再决定是否继续追加。
+
+用户确认并复核通过后再执行写入。**新笔记**用 `jfox add`，**补充已有笔记**用 `jfox edit` 追加。
 
 ```bash
 # 新笔记：内容含 [[wiki links]]，类型 permanent
@@ -301,7 +319,7 @@ jfox add --content-file /tmp/note-draft.md --title "<标题>" --type permanent \
   --tag auto-distilled --tag <主题tag> --json
 ```
 
-- **不传 `--force`**：若返回 `skipped: duplicate`（#383 防重闸门命中），该条降级人工确认，其余候选不受影响。
+- **不传 `--force`**：若返回 `skipped: duplicate`（#383 防重闸门命中），该条降级人工确认，其余候选不受影响。自动档的并发窗口由上方落库前重跑的 `jfox similarity check`（S2④）与 `#383` 服务端防重闸门共同覆盖，无需重复执行人工路径的二次轻复核。
 - 自动档正文必须含「## 依据」锚点段（记录核心事实的出处，与 S1 对应）。
 - 自动档跳过 MOC 归属问询；落库后在审计清单里提示用户可用 `jfox moc update` 批量兜底归属。
 - 判断不了档位时按中/低档处理（fail-closed）。
@@ -342,7 +360,7 @@ jfox graph --stats --json                        # 落库后看图谱健康度
 
 ## 关键约束
 
-- **去重是硬约束**：起草前必须先 `jfox search --type permanent` 查已有，已覆盖的跳过、可补充的标记。不查就写等于重复造笔记。
+- **去重是硬约束**：起草前必须先 `jfox search --type permanent` 查已有，已覆盖的跳过、可补充的标记；人工确认路径落库前必须执行二次轻复核（`jfox search --type permanent` + `jfox list --type permanent --limit 10 --json` 与 Step 2 基线做 ID diff，补充已有笔记另以 `jfox show --json` 核对 `updated`），命中新增重叠时暂停并报告用户；自动档由落库前重跑 `jfox similarity check`（S2④）覆盖并发窗口；两条路径均默认不传 `--force` 绕过 #383 防重闸门。不查就写等于重复造笔记。
 - **审阅默认是硬约束**：仅 Step 3.5 高确信度（S1–S5 全过）且用户会话内明确授权的笔记可免确认自动落库（必须带 `auto-distilled` 并输出审计清单）；其余一律完整展示并等用户确认，严禁直接 `jfox add`。
 - **一事实一笔记**：一条 permanent 只讲一个知识点，多个知识点分多条写。
 - **wiki link 精确标题**：`[[xxx]]` 必须精确匹配目标笔记标题，短链会悬空。
