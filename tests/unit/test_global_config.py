@@ -1187,3 +1187,132 @@ class TestTestKbPrefixes:
 
     def test_private_alias_same_object(self):
         assert gc._TEST_KB_PREFIXES is TEST_KB_PREFIXES
+
+
+class TestForwardCompatUnknownKeysAndBak:
+    """#294: 未知键前向兼容往返保留 + _save() 覆盖前原子 .bak 备份。"""
+
+    def test_unknown_top_level_and_section_keys_preserved_on_roundtrip(self, tmp_path):
+        cfg_path = tmp_path / "zk_config.json"
+        original = {
+            "default": "work",
+            "knowledge_bases": {
+                "work": {"path": str(tmp_path / "work"), "created": "2026-01-01T00:00:00"}
+            },
+            "gem_synthesis": {"enabled": True, "interval_minutes": 15},
+            "future_experimental": {"nested": [1, {"flag": "on"}]},
+            "backup": {"enabled": False, "future_retention_policy": "weekly"},
+            "prompt_capture": {"enabled": True, "future_spool_compression": "gzip"},
+        }
+        cfg_path.write_text(json.dumps(original, indent=2), encoding="utf-8")
+
+        mgr = GlobalConfigManager(config_path=cfg_path)
+        assert mgr.add_knowledge_base("extra", tmp_path / "extra", "Extra KB") is True
+
+        saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert saved["gem_synthesis"] == {"enabled": True, "interval_minutes": 15}
+        assert saved["future_experimental"] == {"nested": [1, {"flag": "on"}]}
+        assert saved["backup"]["future_retention_policy"] == "weekly"
+        assert saved["prompt_capture"]["future_spool_compression"] == "gzip"
+        assert "extra" in saved["knowledge_bases"]
+
+        # 二次加载再保存仍完整保留
+        mgr2 = GlobalConfigManager(config_path=cfg_path)
+        assert mgr2.set_default("extra") is True
+        saved2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert saved2["default"] == "extra"
+        assert saved2["gem_synthesis"] == {"enabled": True, "interval_minutes": 15}
+        assert saved2["backup"]["future_retention_policy"] == "weekly"
+
+    def test_known_keys_override_extra_fields_and_deepcopy_isolated(self):
+        src = {
+            "default": "work",
+            "future_blob": {"items": [1, 2]},
+            "backup": {"enabled": True, "future_opt": {"k": "v"}},
+        }
+        cfg = GlobalConfig.from_dict(src)
+        # 修改原输入 dict 不影响已加载对象
+        src["future_blob"]["items"].append(99)
+        src["backup"]["future_opt"]["k"] = "mutated"
+        # 即使有人手工向 _extra_fields 塞入已知键，已知键也永远优先
+        cfg._extra_fields["default"] = "hijacked"
+        cfg._extra_section_fields.setdefault("backup", {})["enabled"] = False
+
+        out = cfg.to_dict()
+        assert out["default"] == "work"
+        assert out["future_blob"] == {"items": [1, 2]}
+        assert out["backup"]["enabled"] is True
+        assert out["backup"]["future_opt"] == {"k": "v"}
+
+        # 修改 to_dict() 返回值也不污染内部状态
+        out["future_blob"]["items"].append(100)
+        assert cfg.to_dict()["future_blob"] == {"items": [1, 2]}
+
+    def test_save_creates_bak_on_overwrite_and_skips_initial_create(self, tmp_path):
+        cfg_path = tmp_path / "zk_config.json"
+        bak_path = tmp_path / "zk_config.json.bak"
+
+        mgr = GlobalConfigManager(config_path=cfg_path)
+        mgr._config = GlobalConfig(default="first")
+        assert mgr._save() is True
+        assert cfg_path.exists()
+        assert not bak_path.exists()  # 首次落盘无前序文件，不生成 .bak
+
+        first_bytes = cfg_path.read_bytes()
+        mgr._config.default = "second"
+        assert mgr._save() is True
+        assert bak_path.exists()
+        assert bak_path.read_bytes() == first_bytes
+        assert json.loads(cfg_path.read_text(encoding="utf-8"))["default"] == "second"
+
+        second_bytes = cfg_path.read_bytes()
+        mgr._config.default = "third"
+        assert mgr._save() is True
+        assert bak_path.read_bytes() == second_bytes
+        assert json.loads(cfg_path.read_text(encoding="utf-8"))["default"] == "third"
+
+    def test_corrupt_recovery_does_not_clobber_existing_good_bak(self, tmp_path, monkeypatch):
+        cfg_path = tmp_path / "zk_config.json"
+        bak_path = tmp_path / "zk_config.json.bak"
+        good_bak_bytes = json.dumps(
+            {"default": "precious", "gem_synthesis": {"enabled": True}}
+        ).encode("utf-8")
+        bak_path.write_bytes(good_bak_bytes)
+        corrupt_bytes = b'{"default": "broken"'
+        cfg_path.write_bytes(corrupt_bytes)
+
+        kb_root = tmp_path / "kbroot"
+        kb_root.mkdir()
+        monkeypatch.setattr(gc, "DEFAULT_KB_PATH", kb_root)
+
+        GlobalConfigManager(config_path=cfg_path).get_config()
+
+        # 损坏字节进入 .corrupt-*，已有健康 .bak 绝不被坏字节覆盖
+        corrupt_snaps = list(tmp_path.glob("zk_config.json.corrupt-*"))
+        assert len(corrupt_snaps) == 1
+        assert corrupt_snaps[0].read_bytes() == corrupt_bytes
+        assert bak_path.read_bytes() == good_bak_bytes
+
+    def test_bak_write_failure_logs_warning_and_still_saves_config(self, tmp_path, caplog):
+        import tempfile as _tf
+
+        cfg_path = tmp_path / "zk_config.json"
+        cfg_path.write_text(json.dumps({"default": "before"}), encoding="utf-8")
+
+        real_mkstemp = _tf.mkstemp
+
+        def _fail_only_bak(*args, **kwargs):
+            if str(kwargs.get("prefix", "")).startswith("zk_config.json.bak"):
+                raise OSError("disk full on bak")
+            return real_mkstemp(*args, **kwargs)
+
+        mgr = GlobalConfigManager(config_path=cfg_path)
+        mgr._config = GlobalConfig(default="after")
+        with (
+            caplog.at_level(logging.WARNING, logger="jfox.global_config"),
+            patch("jfox.global_config.tempfile.mkstemp", side_effect=_fail_only_bak),
+        ):
+            assert mgr._save() is True
+
+        assert json.loads(cfg_path.read_text(encoding="utf-8"))["default"] == "after"
+        assert any("pre-save config backup" in r.message for r in caplog.records)

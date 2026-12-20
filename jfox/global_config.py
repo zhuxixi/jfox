@@ -4,15 +4,17 @@
 管理 ~/.zk_config.json，存储所有知识库的注册信息和默认设置
 """
 
+import copy
 import json
 import logging
 import math
 import os
+import tempfile
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -346,9 +348,19 @@ class FragmentCaptureConfig:
         )
 
 
+# prompt judge 允许读取的默认 transcript 根目录白名单（CC + Antigravity 三端，#399/#651）
+_LEGACY_DEFAULT_TRANSCRIPT_ROOTS: Tuple[str, ...] = ("~/.claude/projects",)
+DEFAULT_TRANSCRIPT_ROOTS: Tuple[str, ...] = (
+    "~/.claude/projects",
+    "~/.gemini/antigravity/brain",
+    "~/.gemini/antigravity-cli/brain",
+    "~/.gemini/antigravity-ide/brain",
+)
+
+
 @dataclass
 class PromptCaptureConfig:
-    """Claude Code UserPromptSubmit 全量记录配置（默认启用）。
+    """UserPromptSubmit 全量记录配置（默认启用，覆盖 CC / pi / Antigravity）。
 
     与旧 FragmentCaptureConfig 的区别：不截断、不分类，prompt 原文全量落盘。
     """
@@ -360,7 +372,7 @@ class PromptCaptureConfig:
     max_payload_bytes: int = 16777216  # 16 MiB：单请求上限
     max_spool_bytes: int = 1073741824  # 1 GiB：spool 总量上限
     retain_raw_event: bool = True  # metadata_json 保存完整原始 event
-    transcript_roots: List[str] = field(default_factory=lambda: ["~/.claude/projects"])
+    transcript_roots: List[str] = field(default_factory=lambda: list(DEFAULT_TRANSCRIPT_ROOTS))
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -383,6 +395,17 @@ class PromptCaptureConfig:
             except (TypeError, ValueError):
                 return default
 
+        raw_roots = data.get("transcript_roots")
+        if isinstance(raw_roots, list):
+            # 兼容 #399 旧版持久化配置：若仅为旧默认 ["~/.claude/projects"]，自动升级为新默认集合（#651）；
+            # 用户自定义列表（如 ["/custom"] 或显式清空 []）保持原样不覆盖。
+            if raw_roots == list(_LEGACY_DEFAULT_TRANSCRIPT_ROOTS):
+                transcript_roots = list(DEFAULT_TRANSCRIPT_ROOTS)
+            else:
+                transcript_roots = list(raw_roots)
+        else:
+            transcript_roots = list(DEFAULT_TRANSCRIPT_ROOTS)
+
         return cls(
             enabled=enabled,
             spool_dir=data.get("spool_dir"),
@@ -391,11 +414,7 @@ class PromptCaptureConfig:
             max_payload_bytes=_safe_int("max_payload_bytes", 16777216),
             max_spool_bytes=_safe_int("max_spool_bytes", 1073741824),
             retain_raw_event=bool(data.get("retain_raw_event", True)),
-            transcript_roots=(
-                list(data["transcript_roots"])
-                if isinstance(data.get("transcript_roots"), list)
-                else cls().transcript_roots
-            ),
+            transcript_roots=transcript_roots,
         )
 
 
@@ -544,6 +563,18 @@ class NoteAddConfig:
         )
 
 
+# GlobalConfig 已知顶层键集合与已知子节键集合（#294：未知键前向兼容保留）
+_SECTION_CONFIG_KEYS: Tuple[str, ...] = (
+    "auto_summary",
+    "fragment_capture",
+    "backup",
+    "note_add",
+    "prompt_capture",
+    "prompt_judge",
+)
+_KNOWN_GLOBAL_CONFIG_KEYS = frozenset(("default", "knowledge_bases", *_SECTION_CONFIG_KEYS))
+
+
 @dataclass
 class GlobalConfig:
     """全局配置"""
@@ -556,18 +587,39 @@ class GlobalConfig:
     note_add: NoteAddConfig = field(default_factory=NoteAddConfig)
     prompt_capture: PromptCaptureConfig = field(default_factory=PromptCaptureConfig)
     prompt_judge: PromptJudgeConfig = field(default_factory=PromptJudgeConfig)
+    # 保留加载时遇到的未知顶层键与各已知子节内的未知键，to_dict() 回写以实现前向兼容（#294）
+    _extra_fields: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    _extra_section_fields: Dict[str, Dict[str, Any]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
-            "default": self.default,
-            "knowledge_bases": {name: kb.to_dict() for name, kb in self.knowledge_bases.items()},
-            "auto_summary": self.auto_summary.to_dict(),
-            "fragment_capture": self.fragment_capture.to_dict(),
-            "backup": self.backup.to_dict(),
-            "note_add": self.note_add.to_dict(),
-            "prompt_capture": self.prompt_capture.to_dict(),
-            "prompt_judge": self.prompt_judge.to_dict(),
+        result: Dict[str, Any] = {
+            k: copy.deepcopy(v)
+            for k, v in self._extra_fields.items()
+            if k not in _KNOWN_GLOBAL_CONFIG_KEYS
         }
+        sections: Dict[str, Dict[str, Any]] = {}
+        for sec in _SECTION_CONFIG_KEYS:
+            known_dict = getattr(self, sec).to_dict()
+            raw_extra = self._extra_section_fields.get(sec)
+            if isinstance(raw_extra, dict) and raw_extra:
+                merged = {k: copy.deepcopy(v) for k, v in raw_extra.items() if k not in known_dict}
+                merged.update(known_dict)
+                sections[sec] = merged
+            else:
+                sections[sec] = known_dict
+
+        result.update(
+            {
+                "default": self.default,
+                "knowledge_bases": {
+                    name: kb.to_dict() for name, kb in self.knowledge_bases.items()
+                },
+                **sections,
+            }
+        )
+        return result
 
     @classmethod
     def from_dict(cls, data: Any) -> "GlobalConfig":
@@ -587,21 +639,51 @@ class GlobalConfig:
         else:
             logger.warning(f"Ignoring malformed knowledge_bases: {type(raw_kbs).__name__}")
 
+        auto_summary = AutoSummaryConfig.from_dict(data.get("auto_summary"))
         fragment_capture = FragmentCaptureConfig.from_dict(data.get("fragment_capture"))
+        backup = BackupConfig.from_dict(data.get("backup"))
+        note_add = NoteAddConfig.from_dict(data.get("note_add"))
+        prompt_capture = PromptCaptureConfig.from_dict(
+            data.get("prompt_capture")
+            if data.get("prompt_capture") is not None
+            # 兼容：无新 section 时从旧 fragment_capture.enabled 继承
+            else {"enabled": fragment_capture.enabled}
+        )
+        prompt_judge = PromptJudgeConfig.from_dict(data.get("prompt_judge"))
+
+        section_objs = {
+            "auto_summary": auto_summary,
+            "fragment_capture": fragment_capture,
+            "backup": backup,
+            "note_add": note_add,
+            "prompt_capture": prompt_capture,
+            "prompt_judge": prompt_judge,
+        }
+        extra_fields = {
+            k: copy.deepcopy(v) for k, v in data.items() if k not in _KNOWN_GLOBAL_CONFIG_KEYS
+        }
+        extra_section_fields: Dict[str, Dict[str, Any]] = {}
+        for sec, obj in section_objs.items():
+            raw_sec = data.get(sec)
+            if isinstance(raw_sec, dict):
+                known_sec_keys = set(obj.to_dict().keys())
+                sec_extras = {
+                    k: copy.deepcopy(v) for k, v in raw_sec.items() if k not in known_sec_keys
+                }
+                if sec_extras:
+                    extra_section_fields[sec] = sec_extras
+
         return cls(
             default=data.get("default", DEFAULT_KB_NAME),
             knowledge_bases=kbs,
-            auto_summary=AutoSummaryConfig.from_dict(data.get("auto_summary")),
+            auto_summary=auto_summary,
             fragment_capture=fragment_capture,
-            backup=BackupConfig.from_dict(data.get("backup")),
-            note_add=NoteAddConfig.from_dict(data.get("note_add")),
-            prompt_capture=PromptCaptureConfig.from_dict(
-                data.get("prompt_capture")
-                if data.get("prompt_capture") is not None
-                # 兼容：无新 section 时从旧 fragment_capture.enabled 继承
-                else {"enabled": fragment_capture.enabled}
-            ),
-            prompt_judge=PromptJudgeConfig.from_dict(data.get("prompt_judge")),
+            backup=backup,
+            note_add=note_add,
+            prompt_capture=prompt_capture,
+            prompt_judge=prompt_judge,
+            _extra_fields=extra_fields,
+            _extra_section_fields=extra_section_fields,
         )
 
 
@@ -715,11 +797,51 @@ class GlobalConfigManager:
                 exc_info=True,
             )
 
+    def _backup_before_save(self) -> None:
+        """覆盖保存前将原合法配置文件原子备份为 <name>.bak（#294）。
+
+        仅当原文件存在且内容可解析为合法 JSON dict 时才写备份，避免损坏恢复路径（#481）
+        用坏字节覆盖上一份健康的 .bak 快照；备份失败仅记 WARNING，不阻断正常保存。
+        """
+        if not self.config_path.exists():
+            return
+        bak_path = self.config_path.with_name(f"{self.config_path.name}.bak")
+        tmp_path: Optional[str] = None
+        try:
+            original = self.config_path.read_bytes()
+            parsed = json.loads(original.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                return
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=bak_path.name + ".",
+                suffix=".tmp",
+                dir=str(bak_path.parent),
+            )
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(original)
+                os.replace(tmp_path, bak_path)
+                tmp_path = None
+            finally:
+                if tmp_path is not None:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+        except (ValueError, UnicodeDecodeError):
+            # 原文件非合法 JSON：由 #481 .corrupt-* 负责留存，绝不覆盖既有 .bak
+            return
+        except Exception as e:
+            logger.warning(f"Failed to write pre-save config backup {bak_path}: {e}")
+
     def _save(self) -> bool:
-        """原子保存配置到文件（tempfile + os.replace）"""
+        """原子保存配置到文件（先原子留存 .bak 备份，再 tempfile + os.replace，#294）"""
         try:
             from jfox.utils import atomic_write_json
 
+            if self._config is None:
+                return False
+            self._backup_before_save()
             atomic_write_json(self.config_path, self._config.to_dict())
             logger.debug(f"Saved global config to {self.config_path}")
             return True

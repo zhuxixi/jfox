@@ -1,0 +1,12 @@
+{
+  "name": "jfox",
+  "displayName": "JFox Prompt Capture",
+  "version": "0.1.0",
+  "description": "Capture Google Antigravity user prompts into the JFox prompt recording layer (#399/#651).",
+  "author": {
+    "name": "zhuxixi",
+    "url": "https://github.com/zhuxixi"
+  },
+  "homepage": "https://github.com/zhuxixi/jfox",
+  "repository": "https://github.com/zhuxixi/jfox"
+}

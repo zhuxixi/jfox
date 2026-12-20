@@ -191,6 +191,14 @@ def save_note(note: Note, add_to_index: bool = True) -> bool:
             except Exception as e:
                 logger.warning(f"Failed to add note to BM25 index: {e}")
 
+        # 若进程内 NoteIndex 已热加载，增量同步元数据与反向 wiki-link 缓存（不触发冷重建，#287）
+        try:
+            from .note_index import sync_cached_note_meta
+
+            sync_cached_note_meta(note)
+        except Exception as e:
+            logger.warning(f"Failed to sync note index cache on save: {e}")
+
         return True
 
     except Exception as e:
@@ -509,6 +517,14 @@ def delete_note(note_id: str) -> bool:
             bm25_index.remove_document(note_id)
         except Exception as e:
             logger.warning(f"Failed to remove note from BM25 index: {e}")
+
+        # 同步清理进程内 NoteIndex 元数据与反向 wiki-link 缓存（#287）
+        try:
+            from .note_index import remove_cached_note_meta
+
+            remove_cached_note_meta(note_id, cfg=config)
+        except Exception as e:
+            logger.warning(f"Failed to remove note {note_id} from note index cache: {e}")
 
         # 广播 post_delete：订阅者做各自的清理（类型守卫在订阅器）。
         _dispatch("post_delete", note_id=note_id, note_type=note.type)

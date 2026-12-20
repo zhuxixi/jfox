@@ -2,6 +2,37 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
+## [1.21.0] - 2026-12-20
+
+### Features
+
+- **prompts**: add Antigravity prompt capture plugin and transcript adaptation (#651) (#670)
+- **index**: add BM25 id-level reconciliation and incremental repair (#616) (#667)
+- **links**: add read-only dangling wiki-link report and classifier via check --links (#573) (#666)
+
+### Fixes
+
+- **config**: preserve unknown GlobalConfig keys and write pre-save .bak backup (#294) (#671)
+- **index**: add daemon startup index repair patrol and status index_health summary (#625) (#669)
+- **prompts**: auto-drain spool on daemon startup, report spool_pending, and preserve captured_at (#594) (#665)
+- **cli**: decode TimeoutExpired bytes and use idle timeout for jfox update (#663) (#664)
+- **daemon**: preserve shared backend, heal stale Chroma handle, and wrap bad UTF-8 (#611) (#662)
+- **pi-plugin**: ignore non-interactive print/json mode prompts via ExtensionContext mode and hasUI (#557) (#661)
+- **cli**: unify search and suggest-links --json results/title/type schema with backward-compatible aliases (#560) (#660)
+- **links**: preserve frontmatter-only links on edit and resolve duplicate titles deterministically (#470) (#659)
+- **cli**: isolate jfox update version probe from cwd and PYTHONPATH (#555) (#658)
+
+### Performance
+
+- **note_index**: cache reverse wiki-link referrers and maintain incrementally (#287) (#672)
+
+### Changes
+
+- **skill**: add Step 5 pre-write lightweight dedup recheck across session-to-permanent mirrors (#528) (#673)
+- **claude.md**: record #637/#638 update streaming dual-path contract (#654)
+
+[1.21.0]: https://github.com/zhuxixi/jfox/compare/v1.20.0...v1.21.0
+
 ## [1.20.0] - 2026-12-19
 
 ### Features
