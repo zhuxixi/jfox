@@ -97,6 +97,8 @@ jfox suggest-links "<知识点一句话摘要>" --json   # 阈值默认 ≥ 0.6
 | 已有 permanent 讲了相关主题，但这条是新增量 | **可补充** | 标记，起草时准备用 `jfox edit` 追加到那条已有笔记 |
 | 没找到对应 permanent | **未记录** | 进入 Step 3 起草新笔记 |
 
+**记录本步查询时刻基线（#528）**：记下 Step 2 开始时的时间戳或本次已见到的 permanent 笔记 ID，供 Step 5 落库前二次轻复核比对——Step 2 到 Step 5 之间隔着起草与等用户回复（分钟级窗口），并发运行的其他会话可能在此期间写入同类或主题相邻的 permanent 笔记。
+
 **MOC 候选信号（顺带采集）**：查看 suggest-links 结果里的 `type` 字段——`type: structure` 的条目是 MOC（主题地图）候选信号。按 MOC ID 去重，保留标题和 score，记到对应候选名下；归档 structure 不会出现在默认结果里，无法确认状态的不当作信号。本步只采集信号，不自动挂载，也不改变上面的去重判定。
 
 > **别只信 `suggest-links`**：它既会按关键词误命中，也会漏掉语义相近的笔记（语义分支 #583 已修，关键词误命中仍需人工复核；参见 `jfox-promote` §6 的已知坑）。关键词搜（`jfox search`）和语义搜（`suggest-links`）要一起看，拿不准时手动按概念补查一次。
@@ -302,7 +304,21 @@ question(
 
 **落库前核对当前知识库**：执行任何 `jfox add` / `jfox edit` 前，先跑 `jfox kb current --json` 确认 `name` 是预期库（默认 `default`）。不符则停止写入并报告，不得继续写（并发测试或其他会话可能劫持 current 指针，见 jfox #584）；确认后再继续。
 
-用户确认后再执行写入。**新笔记**用 `jfox add`，**补充已有笔记**用 `jfox edit` 追加。
+**落库前二次轻复核（防并发去重过期，#528）**：用户确认后、执行每条 `jfox add` / `jfox edit` 之前，把 Step 2→5 的竞态窗口压缩到单次查询耗时：
+
+```bash
+# 1. 对本条待写入笔记重跑一次关键词+混合搜索
+jfox search "<标题或核心关键词>" --type permanent --json
+
+# 2. 查看最近写入的 permanent，比对 updated 是否晚于 Step 2 查询时刻（补抓主题相邻但相似度 < 0.6 的并发新笔记）
+jfox list --type permanent --limit 10 --json
+```
+
+- 命中 Step 2 之后新增或更新的同主题/部分重叠 permanent → **暂停写入该条**，向用户报告新出现的笔记 ID、标题与重叠点，由用户决定跳过、`jfox edit` 合并，还是收窄范围并用 `[[精确标题]]` 互联；**不得静默重复落库**。
+- 新笔记 `jfox add` **默认不传 `--force`**（保留 #383 服务端防重闸门）；若返回 `skipped: duplicate`，停止该条并向用户报告命中的既有笔记 ID。
+- 补充已有笔记（`jfox edit`）前，用 `jfox show <已有笔记_id> --json` 核对 `updated` 是否晚于 Step 2——若已有其他会话写入了相同增量，先向用户说明再决定是否继续追加。
+
+用户确认并复核通过后再执行写入。**新笔记**用 `jfox add`，**补充已有笔记**用 `jfox edit` 追加。
 
 ```bash
 # 新笔记：内容含 [[wiki links]]，类型 permanent
@@ -547,7 +563,7 @@ jfox graph --stats --json                        # 落库后看图谱健康度
 
 ## 关键约束
 
-- **去重是硬约束**：起草前必须先 `jfox search --type permanent` 查已有，已覆盖的跳过、可补充的标记。不查就写等于重复造笔记。
+- **去重是硬约束**：起草前必须先 `jfox search --type permanent` 查已有，已覆盖的跳过、可补充的标记；落库前必须执行二次轻复核（`jfox search --type permanent` + `jfox list --type permanent --limit 10 --json` 比对并发新增），命中新增重叠时暂停并报告用户，且默认不传 `--force` 绕过 #383 防重闸门。不查就写等于重复造笔记。
 - **审阅默认是硬约束**：仅 Step 3.5 高确信度（S1–S5 全过）且用户会话内明确授权的笔记可免确认自动落库（必须带 `auto-distilled` 并输出审计清单）；其余一律完整展示并等用户确认，严禁直接 `jfox add`。
 - **一事实一笔记**：一条 permanent 只讲一个知识点，多个知识点分多条写。
 - **wiki link 精确标题**：`[[xxx]]` 必须精确匹配目标笔记标题，短链会悬空。

@@ -45,3 +45,13 @@ def test_command_references_list_similarity():
         text = path.read_text(encoding="utf-8")
         assert "jfox similarity stats" in text
         assert "jfox similarity check" in text
+
+
+def test_step5_prewrite_dedup_recheck_synced_across_platforms():
+    """#528: 三平台 session-to-permanent 均须在 Step 5 写入前执行二次轻复核防并发去重过期。"""
+    for path in SESSION_SKILLS:
+        text = path.read_text(encoding="utf-8")
+        assert "落库前二次轻复核" in text, f"{path}: missing Step 5 pre-write recheck"
+        assert "jfox list --type permanent --limit 10" in text, f"{path}: missing recent list check"
+        assert "暂停写入该条" in text, f"{path}: missing pause-and-report guidance"
+        assert "默认不传 `--force`" in text, f"{path}: missing no --force dedup gate rule"
