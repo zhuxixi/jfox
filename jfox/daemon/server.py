@@ -256,18 +256,41 @@ def _run_startup_spool_drain(
         return None
 
 
+def _snapshot_kb_config():
+    """固化当前全局 ZKConfig 的独立快照，避免后台线程与 use_kb() 并发竞态（#625）。"""
+    from pathlib import Path
+
+    from ..config import ZKConfig, config
+
+    return ZKConfig(
+        base_dir=Path(config.base_dir),
+        embedding_model=config.embedding_model,
+        embedding_dimension=config.embedding_dimension,
+        device=config.device,
+        batch_size=config.batch_size,
+        default_semantic_top=config.default_semantic_top,
+        default_graph_hops=config.default_graph_hops,
+        similarity_threshold=config.similarity_threshold,
+        auto_sync=config.auto_sync,
+        sync_interval=config.sync_interval,
+    )
+
+
 def _run_startup_index_repair(
     stop_event: Optional[threading.Event] = None,
+    kb_config=None,
 ) -> Optional[dict]:
     """执行一次启动期双索引巡检与增量修复（与 #594 共用调度，#625 方案 1）。
 
-    复用常驻检索引擎持有的 vector_store / bm25_index（若已就绪），遵守备份静默
-    与 stop_event；无缺口时零写盘，任何异常均自吸收不影响 daemon 服务。
+    全程使用不可变 ``kb_config`` 快照（不读取可被 auto-summary ``use_kb()`` 原地改写的
+    全局 ``config``）；复用与该 KB 匹配的常驻检索引擎句柄（否则按快照路径独立打开
+    VectorStore / BM25Index），遵守备份静默与 stop_event；无缺口时零写盘，任何异常均自吸收。
     """
     try:
+        from pathlib import Path
+
         from ..backup.manager import BackupCoordinator
-        from ..bm25_index import get_bm25_index
-        from ..config import config
+        from ..bm25_index import BM25Index
         from ..embedding_backend import is_embedding_service_available
         from ..index_state import (
             build_repair_state,
@@ -276,7 +299,7 @@ def _run_startup_index_repair(
             save_index_state,
         )
         from ..indexer import Indexer, execute_repair, plan_repair
-        from ..vector_store import get_vector_store
+        from ..vector_store import VectorStore
         from . import search_holder
 
         if stop_event is not None and stop_event.is_set():
@@ -284,14 +307,42 @@ def _run_startup_index_repair(
         if BackupCoordinator.is_running():
             logger.info("Daemon: 备份运行中，跳过启动期索引巡检修复（遵守静默约定）")
             return None
-        if not config.notes_dir.is_dir():
+
+        target_cfg = kb_config if kb_config is not None else _snapshot_kb_config()
+        if not target_cfg.notes_dir.is_dir():
             return None
 
         engine = search_holder.get_daemon_search()
-        vs = getattr(engine, "vector_store", None) or get_vector_store()
-        bm25 = getattr(engine, "bm25_index", None) or get_bm25_index()
+        daemon_kb = search_holder.get_daemon_search_kb()
+        vs = None
+        bm25 = None
+        if engine is not None:
+            if daemon_kb is not None and daemon_kb != target_cfg.base_dir.name:
+                logger.warning(
+                    "Daemon: 启动期索引巡检跳过（目标 KB=%s 与常驻检索引擎 KB=%s 不一致）",
+                    target_cfg.base_dir.name,
+                    daemon_kb,
+                )
+                return None
+            cand_vs = getattr(engine, "vector_store", None)
+            cand_bm25 = getattr(engine, "bm25_index", None)
+            vs_dir = getattr(cand_vs, "persist_directory", None)
+            if vs_dir is not None and Path(vs_dir).resolve() != target_cfg.chroma_dir.resolve():
+                logger.warning(
+                    "Daemon: 启动期索引巡检跳过（常驻向量目录 %s 与目标快照 %s 不一致）",
+                    vs_dir,
+                    target_cfg.chroma_dir,
+                )
+                return None
+            vs = cand_vs
+            bm25 = cand_bm25
 
-        indexer = Indexer(config, vs, bm25_index=bm25)
+        if vs is None:
+            vs = VectorStore(persist_directory=target_cfg.chroma_dir)
+        if bm25 is None:
+            bm25 = BM25Index(index_dir=target_cfg.zk_dir)
+
+        indexer = Indexer(target_cfg, vs, bm25_index=bm25)
         verification = indexer.verify_index()
         if verification.get("error"):
             logger.warning("Daemon: 启动期索引巡检失败（已忽略）: %s", verification["error"])
@@ -303,6 +354,7 @@ def _run_startup_index_repair(
             logger.debug("Daemon: 启动期索引巡检健康（vector + BM25 零漂移）")
             return {
                 "noop": True,
+                "aborted": False,
                 "repaired": 0,
                 "removed": 0,
                 "bm25_added": 0,
@@ -315,7 +367,7 @@ def _run_startup_index_repair(
             plan,
             vs,
             bm25,
-            config,
+            target_cfg,
             stop_event=stop_event,
             should_pause=BackupCoordinator.is_running,
         )
@@ -325,32 +377,60 @@ def _run_startup_index_repair(
         )
         if (
             summary["success"]
+            and not report.aborted
             and changed
             and not BackupCoordinator.is_running()
             and not (stop_event is not None and stop_event.is_set())
         ):
             save_index_state(
                 merge_repair_state(
-                    load_index_state(config),
+                    load_index_state(target_cfg),
                     build_repair_state(repaired=len(report.repaired), removed=len(report.removed)),
                 ),
-                config,
+                target_cfg,
             )
 
-        logger.info(
-            "Daemon: 启动期索引巡检修复完成 "
-            "(repaired=%d, removed=%d, bm25_added=%d, bm25_removed=%d, "
-            "skipped_no_embedding=%d, failed=%d)",
-            len(report.repaired),
-            len(report.removed),
-            report.bm25_added,
-            report.bm25_removed,
-            len(report.skipped_no_embedding),
-            len(report.failed),
-        )
+        if report.failed:
+            preview = "; ".join(
+                f"{item.get('stage')}({item.get('id')}): {item.get('error')}"
+                for item in report.failed[:5]
+            )
+            extra = f" (+{len(report.failed) - 5} more)" if len(report.failed) > 5 else ""
+            logger.warning(
+                "Daemon: 启动期索引巡检修复存在 %d 条失败: %s%s",
+                len(report.failed),
+                preview,
+                extra,
+            )
+
+        if report.aborted:
+            logger.info(
+                "Daemon: 启动期索引巡检修复已中止（shutdown 或备份静默，余量留待下次启动） "
+                "(repaired=%d, removed=%d, bm25_added=%d, bm25_removed=%d, "
+                "skipped_no_embedding=%d, failed=%d)",
+                len(report.repaired),
+                len(report.removed),
+                report.bm25_added,
+                report.bm25_removed,
+                len(report.skipped_no_embedding),
+                len(report.failed),
+            )
+        else:
+            logger.info(
+                "Daemon: 启动期索引巡检修复完成 "
+                "(repaired=%d, removed=%d, bm25_added=%d, bm25_removed=%d, "
+                "skipped_no_embedding=%d, failed=%d)",
+                len(report.repaired),
+                len(report.removed),
+                report.bm25_added,
+                report.bm25_removed,
+                len(report.skipped_no_embedding),
+                len(report.failed),
+            )
         return {
             "noop": False,
-            "success": summary["success"],
+            "aborted": report.aborted,
+            "success": summary["success"] and not report.aborted,
             "repaired": len(report.repaired),
             "removed": len(report.removed),
             "bm25_added": report.bm25_added,
@@ -365,12 +445,13 @@ def _run_startup_index_repair(
 
 def _run_startup_recovery(
     stop_event: Optional[threading.Event] = None,
+    kb_config=None,
 ) -> dict[str, Optional[dict]]:
     """统一启动期后台恢复：依次执行 prompt spool 补送（#594）与索引巡检修复（#625）。"""
     spool_result = _run_startup_spool_drain(stop_event)
     if stop_event is not None and stop_event.is_set():
         return {"spool": spool_result, "index_repair": None}
-    index_result = _run_startup_index_repair(stop_event)
+    index_result = _run_startup_index_repair(stop_event, kb_config=kb_config)
     return {"spool": spool_result, "index_repair": index_result}
 
 
@@ -380,10 +461,12 @@ def _maybe_start_startup_recovery() -> None:
     try:
         stop_event = threading.Event()
         _startup_recovery_stop_event = stop_event
+        # 在 lifespan 同步段（尚未 yield，不可能处于 auto-summary 的 use_kb 窗口）固化 KB 快照
+        kb_config = _snapshot_kb_config()
 
         async def _runner() -> None:
             try:
-                await asyncio.to_thread(_run_startup_recovery, stop_event)
+                await asyncio.to_thread(_run_startup_recovery, stop_event, kb_config)
             except asyncio.CancelledError:
                 return
 

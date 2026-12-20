@@ -4,8 +4,10 @@ Naming avoids tests/conftest.py auto-mark substrings so CI Fast runs every test.
 """
 
 import json
+import logging
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -80,11 +82,13 @@ class TestStartupIndexRepairPatrol:
         stop = threading.Event()
         stop.set()
         r_stop = execute_repair(plan, store, bm25, cfg, stop_event=stop)
+        assert r_stop.aborted is True
         assert r_stop.repaired == []
         assert r_stop.bm25_added == 0
         assert store.upserted == []
 
         r_pause = execute_repair(plan, store, bm25, cfg, should_pause=lambda: True)
+        assert r_pause.aborted is True
         assert r_pause.repaired == []
         assert r_pause.bm25_added == 0
         assert store.upserted == []
@@ -106,13 +110,14 @@ class TestStartupIndexRepairPatrol:
         search_holder.reset_for_tests()
         monkeypatch.setattr(server, "_backend", object())
         with (
-            patch("jfox.vector_store.get_vector_store", return_value=store),
-            patch("jfox.bm25_index.get_bm25_index", return_value=bm25),
+            patch("jfox.vector_store.VectorStore", return_value=store),
+            patch("jfox.bm25_index.BM25Index", return_value=bm25),
         ):
             res = server._run_startup_index_repair()
 
         assert res is not None
         assert res["noop"] is False
+        assert res["aborted"] is False
         assert res["success"] is True
         assert res["repaired"] == 1
         assert store.upserted == ["20261201000010"]
@@ -135,13 +140,14 @@ class TestStartupIndexRepairPatrol:
         search_holder.reset_for_tests()
         monkeypatch.setattr(server, "_backend", object())
         with (
-            patch("jfox.vector_store.get_vector_store", return_value=store),
-            patch("jfox.bm25_index.get_bm25_index", return_value=bm25),
+            patch("jfox.vector_store.VectorStore", return_value=store),
+            patch("jfox.bm25_index.BM25Index", return_value=bm25),
         ):
             res = server._run_startup_index_repair()
 
         assert res is not None
         assert res["noop"] is True
+        assert res["aborted"] is False
         assert load_index_state(config) is None
 
     def test_startup_repair_yields_during_backup_quiesce(self, tmp_path, monkeypatch):
@@ -155,10 +161,168 @@ class TestStartupIndexRepairPatrol:
         store = _FakeStore(ids=[])
         with (
             BackupCoordinator.quiesce(),
-            patch("jfox.vector_store.get_vector_store", return_value=store),
+            patch("jfox.vector_store.VectorStore", return_value=store),
         ):
             assert server._run_startup_index_repair() is None
         assert store.upserted == []
+
+    def test_startup_repair_snapshot_isolated_from_concurrent_use_kb_flip(
+        self, tmp_path, monkeypatch
+    ):
+        """CR #669 issue-1: flipping global config (simulating auto-summary use_kb) must not corrupt daemon KB."""
+        kb_a = tmp_path / "kb_a"
+        kb_b = tmp_path / "kb_b"
+        kb_a.mkdir()
+        kb_b.mkdir()
+        cfg_a = ZKConfig(base_dir=kb_a)
+        cfg_a.ensure_dirs()
+        cfg_b = ZKConfig(base_dir=kb_b)
+        cfg_b.ensure_dirs()
+
+        _write_note(cfg_a.notes_dir, "20261201000101", "A1", "alpha")
+        _write_note(cfg_a.notes_dir, "20261201000102", "A2", "beta")
+        _write_note(cfg_b.notes_dir, "20261201000201", "B1", "gamma")
+        _write_note(cfg_b.notes_dir, "20261201000202", "B2", "delta")
+
+        store_a = _FakeStore(ids=["20261201000101", "20261201000102"])
+        store_a.persist_directory = cfg_a.chroma_dir
+        bm25_a = BM25Index(index_dir=cfg_a.zk_dir)
+        bm25_a.add_documents_batch(
+            [
+                ("20261201000101", "A1 alpha", "session"),
+                ("20261201000102", "A2 beta", "session"),
+            ]
+        )
+
+        # Capture snapshot while global config points to kb_a (same timing as lifespan before yield)
+        monkeypatch.setattr(config, "base_dir", kb_a)
+        config.__post_init__()
+        snapshot_a = server._snapshot_kb_config()
+        search_holder.reset_for_tests()
+        search_holder.init_daemon_search(
+            kb=kb_a.name,
+            engine_factory=lambda: SimpleNamespace(vector_store=store_a, bm25_index=bm25_a),
+        )
+        try:
+            # Now flip global config to kb_b (simulating concurrent auto-summary use_kb("kb_b"))
+            monkeypatch.setattr(config, "base_dir", kb_b)
+            config.__post_init__()
+            monkeypatch.setattr(server, "_backend", object())
+
+            res = server._run_startup_index_repair(kb_config=snapshot_a)
+        finally:
+            search_holder.reset_for_tests()
+
+        assert res is not None
+        assert res["noop"] is True
+        assert store_a._ids == ["20261201000101", "20261201000102"]
+        assert store_a.deleted == []
+        assert store_a.upserted == []
+        assert load_index_state(cfg_b) is None
+
+    def test_startup_repair_skips_when_daemon_kb_mismatches_target_config(
+        self, tmp_path, monkeypatch
+    ):
+        """Even without an explicit snapshot, a mismatch against resident engine KB aborts with zero writes."""
+        kb_a = tmp_path / "kb_a"
+        kb_b = tmp_path / "kb_b"
+        kb_a.mkdir()
+        kb_b.mkdir()
+        cfg_a = ZKConfig(base_dir=kb_a)
+        cfg_a.ensure_dirs()
+        cfg_b = ZKConfig(base_dir=kb_b)
+        cfg_b.ensure_dirs()
+        _write_note(cfg_b.notes_dir, "20261201000201", "B1", "gamma")
+
+        store_a = _FakeStore(ids=["20261201000101"])
+        bm25_a = BM25Index(index_dir=cfg_a.zk_dir)
+        search_holder.reset_for_tests()
+        search_holder.init_daemon_search(
+            kb=kb_a.name,
+            engine_factory=lambda: SimpleNamespace(vector_store=store_a, bm25_index=bm25_a),
+        )
+        try:
+            monkeypatch.setattr(config, "base_dir", kb_b)
+            config.__post_init__()
+            monkeypatch.setattr(server, "_backend", object())
+            res = server._run_startup_index_repair()
+        finally:
+            search_holder.reset_for_tests()
+
+        assert res is None
+        assert store_a._ids == ["20261201000101"]
+        assert store_a.deleted == []
+        assert store_a.upserted == []
+
+    def test_startup_repair_reports_aborted_when_paused_mid_run(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """CR #669 issue-2(1): abort at execute_repair entry must report aborted=True, not completed."""
+        kb_dir = tmp_path / "kb_abort"
+        kb_dir.mkdir()
+        cfg = ZKConfig(base_dir=kb_dir)
+        cfg.ensure_dirs()
+        _write_note(cfg.notes_dir, "20261201000301", "NeedFix", "text")
+
+        store = _FakeStore(ids=[])
+        bm25 = BM25Index(index_dir=cfg.zk_dir)
+        search_holder.reset_for_tests()
+        monkeypatch.setattr(server, "_backend", object())
+
+        calls = {"n": 0}
+
+        def _pause_on_second_call():
+            calls["n"] += 1
+            return calls["n"] >= 2  # False at entry check, True inside execute_repair
+
+        with (
+            caplog.at_level(logging.INFO, logger=server.logger.name),
+            patch("jfox.vector_store.VectorStore", return_value=store),
+            patch("jfox.bm25_index.BM25Index", return_value=bm25),
+            patch.object(BackupCoordinator, "is_running", side_effect=_pause_on_second_call),
+        ):
+            res = server._run_startup_index_repair(kb_config=cfg)
+
+        assert res is not None
+        assert res["noop"] is False
+        assert res["aborted"] is True
+        assert res["success"] is False
+        assert store.upserted == []
+        assert load_index_state(cfg) is None
+        assert any("已中止" in rec.message for rec in caplog.records)
+
+    def test_startup_repair_logs_warning_details_on_entry_failures(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """CR #669 issue-2(2): per-entry repair failures must emit WARNING with id/stage/error details."""
+        kb_dir = tmp_path / "kb_fail"
+        kb_dir.mkdir()
+        cfg = ZKConfig(base_dir=kb_dir)
+        cfg.ensure_dirs()
+        _write_note(cfg.notes_dir, "20261201000401", "Broken", "body")
+
+        class _RejectingStore(_FakeStore):
+            def add_or_update_note(self, note):
+                return False
+
+        store = _RejectingStore(ids=[])
+        bm25 = BM25Index(index_dir=cfg.zk_dir)
+        search_holder.reset_for_tests()
+        monkeypatch.setattr(server, "_backend", object())
+
+        with (
+            caplog.at_level(logging.WARNING, logger=server.logger.name),
+            patch("jfox.vector_store.VectorStore", return_value=store),
+            patch("jfox.bm25_index.BM25Index", return_value=bm25),
+        ):
+            res = server._run_startup_index_repair(kb_config=cfg)
+
+        assert res is not None
+        assert res["success"] is False
+        assert res["aborted"] is False
+        assert res["failed"] == 1
+        warnings = [rec.message for rec in caplog.records if rec.levelno == logging.WARNING]
+        assert any("20261201000401" in msg and "index" in msg for msg in warnings)
 
     def test_startup_recovery_chains_spool_then_index_and_stops_on_event(self, monkeypatch):
         order = []
@@ -168,7 +332,7 @@ class TestStartupIndexRepairPatrol:
             order.append("spool")
             return {"imported": 1}
 
-        def fake_repair(ev=None):
+        def fake_repair(ev=None, kb_config=None):
             order.append("repair")
             return {"noop": True}
 

@@ -68,6 +68,7 @@ class RepairReport:
     bm25_saved: bool = True
     checked: str = "vector_store"
     noop: bool = True  # bare report = nothing done; execute_repair sets from plan.noop
+    aborted: bool = False  # stop_event / should_pause 提前中止时置 True（不进入 CLI JSON schema）
 
     def to_dict(self) -> Dict[str, Any]:
         """JSON 契约：success:false 必带非空顶层 error（docs/json-schemas.md 分流规则）。"""
@@ -582,8 +583,11 @@ def execute_repair(
         checked=plan.checked,
         noop=plan.noop,
     )
-    if plan.noop or _should_abort():
+    if plan.noop:
         return report  # 零写入、零模型加载；保留透传字段
+    if _should_abort():
+        report.aborted = True
+        return report
 
     # ---- orphan：纯 ID 删除，不加载模型 ----
     if plan.to_remove:
@@ -599,7 +603,10 @@ def execute_repair(
             )
 
     bm25_remove_ids = list(dict.fromkeys([*plan.to_remove, *plan.bm25_to_remove]))
-    if bm25_remove_ids and not (should_pause is not None and should_pause()):
+    if bm25_remove_ids:
+        if should_pause is not None and should_pause():
+            report.aborted = True
+            return report
         removed_count = bm25_index.remove_documents_batch(bm25_remove_ids)
         if removed_count is None:
             report.bm25_saved = False
@@ -610,15 +617,15 @@ def execute_repair(
             report.bm25_removed = removed_count
 
     if _should_abort():
+        report.aborted = True
         return report
 
     # ---- missing：向量逐条重嵌 + 纯 BM25 缺失加载，汇总后一次批量写 BM25 ----
     bm25_docs_by_id: Dict[str, tuple] = {}
     bm25_wanted = set(plan.bm25_to_add)
-    aborted = False
     for note_id in plan.to_index:
         if _should_abort():
-            aborted = True
+            report.aborted = True
             break
         loaded_note = None
         try:
@@ -647,9 +654,10 @@ def execute_repair(
                     loaded_note.type.value if loaded_note.type else None,
                 )
 
-    if not aborted:
+    if not report.aborted:
         for note_id in plan.bm25_to_add:
             if _should_abort():
+                report.aborted = True
                 break
             if note_id in bm25_docs_by_id:
                 continue
@@ -669,13 +677,16 @@ def execute_repair(
                 report.failed.append({"id": note_id, "stage": "bm25_load", "error": str(e)})
 
     # 备份运行中（should_pause）时不写 BM25，防止 tar 快照期间落盘；仅 shutdown 中断时冲刷已收集批次
-    if bm25_docs_by_id and not (should_pause is not None and should_pause()):
-        added_count = bm25_index.add_documents_batch(list(bm25_docs_by_id.values()))
-        if added_count is None:
-            report.bm25_saved = False
-            report.failed.append({"id": None, "stage": "bm25_add", "error": "BM25 add failed"})
+    if bm25_docs_by_id:
+        if should_pause is not None and should_pause():
+            report.aborted = True
         else:
-            report.bm25_added = added_count
+            added_count = bm25_index.add_documents_batch(list(bm25_docs_by_id.values()))
+            if added_count is None:
+                report.bm25_saved = False
+                report.failed.append({"id": None, "stage": "bm25_add", "error": "BM25 add failed"})
+            else:
+                report.bm25_added = added_count
 
     return report
 
