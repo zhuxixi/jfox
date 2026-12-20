@@ -68,6 +68,7 @@ class RepairReport:
     bm25_saved: bool = True
     checked: str = "vector_store"
     noop: bool = True  # bare report = nothing done; execute_repair sets from plan.noop
+    aborted: bool = False  # stop_event / should_pause 提前中止时置 True（不进入 CLI JSON schema）
 
     def to_dict(self) -> Dict[str, Any]:
         """JSON 契约：success:false 必带非空顶层 error（docs/json-schemas.md 分流规则）。"""
@@ -554,14 +555,26 @@ def execute_repair(
     vector_store: "VectorStore",
     bm25_index: Any,
     config: ZKConfig,
+    *,
+    stop_event: Optional[threading.Event] = None,
+    should_pause: Optional[Callable[[], bool]] = None,
 ) -> RepairReport:
-    """按 RepairPlan 执行修复（#387/#616）。依赖经参数注入，便于 fake 替换；不取全局单例。
+    """按 RepairPlan 执行修复（#387/#616/#625）。依赖经参数注入，便于 fake 替换；不取全局单例。
 
     顺序：先清 orphan（向量批量删 → BM25 一次批量删），再补 missing（向量逐条重嵌 +
     纯 BM25 缺失加载 → BM25 一次批量写，仅触发 1 次 _rebuild_index + 1 次 _save）。
     逐条失败不中断；BM25 批量失败不回滚向量侧已成功的修复。
+    可选 stop_event / should_pause 允许后台调用方（daemon shutdown / 备份静默）
+    在安全边界提前中止，未处理条目留待下次巡检。
     """
     from .note import NoteManager
+
+    def _should_abort() -> bool:
+        if stop_event is not None and stop_event.is_set():
+            return True
+        if should_pause is not None and should_pause():
+            return True
+        return False
 
     report = RepairReport(
         skipped_no_embedding=list(plan.skipped_no_embedding),
@@ -572,6 +585,9 @@ def execute_repair(
     )
     if plan.noop:
         return report  # 零写入、零模型加载；保留透传字段
+    if _should_abort():
+        report.aborted = True
+        return report
 
     # ---- orphan：纯 ID 删除，不加载模型 ----
     if plan.to_remove:
@@ -588,6 +604,9 @@ def execute_repair(
 
     bm25_remove_ids = list(dict.fromkeys([*plan.to_remove, *plan.bm25_to_remove]))
     if bm25_remove_ids:
+        if should_pause is not None and should_pause():
+            report.aborted = True
+            return report
         removed_count = bm25_index.remove_documents_batch(bm25_remove_ids)
         if removed_count is None:
             report.bm25_saved = False
@@ -597,10 +616,17 @@ def execute_repair(
         else:
             report.bm25_removed = removed_count
 
+    if _should_abort():
+        report.aborted = True
+        return report
+
     # ---- missing：向量逐条重嵌 + 纯 BM25 缺失加载，汇总后一次批量写 BM25 ----
     bm25_docs_by_id: Dict[str, tuple] = {}
     bm25_wanted = set(plan.bm25_to_add)
     for note_id in plan.to_index:
+        if _should_abort():
+            report.aborted = True
+            break
         loaded_note = None
         try:
             note_file = NoteManager.find_note_file(config, note_id)
@@ -628,31 +654,39 @@ def execute_repair(
                     loaded_note.type.value if loaded_note.type else None,
                 )
 
-    for note_id in plan.bm25_to_add:
-        if note_id in bm25_docs_by_id:
-            continue
-        try:
-            note_file = NoteManager.find_note_file(config, note_id)
-            if not note_file:
-                raise FileNotFoundError("file not found")
-            loaded_note = NoteManager.load_note(note_file)
-            if loaded_note is None:
-                raise ValueError("note parsed as None")
-            bm25_docs_by_id[loaded_note.id] = (
-                loaded_note.id,
-                f"{loaded_note.title} {loaded_note.content}",
-                loaded_note.type.value if loaded_note.type else None,
-            )
-        except Exception as e:
-            report.failed.append({"id": note_id, "stage": "bm25_load", "error": str(e)})
+    if not report.aborted:
+        for note_id in plan.bm25_to_add:
+            if _should_abort():
+                report.aborted = True
+                break
+            if note_id in bm25_docs_by_id:
+                continue
+            try:
+                note_file = NoteManager.find_note_file(config, note_id)
+                if not note_file:
+                    raise FileNotFoundError("file not found")
+                loaded_note = NoteManager.load_note(note_file)
+                if loaded_note is None:
+                    raise ValueError("note parsed as None")
+                bm25_docs_by_id[loaded_note.id] = (
+                    loaded_note.id,
+                    f"{loaded_note.title} {loaded_note.content}",
+                    loaded_note.type.value if loaded_note.type else None,
+                )
+            except Exception as e:
+                report.failed.append({"id": note_id, "stage": "bm25_load", "error": str(e)})
 
+    # 备份运行中（should_pause）时不写 BM25，防止 tar 快照期间落盘；仅 shutdown 中断时冲刷已收集批次
     if bm25_docs_by_id:
-        added_count = bm25_index.add_documents_batch(list(bm25_docs_by_id.values()))
-        if added_count is None:
-            report.bm25_saved = False
-            report.failed.append({"id": None, "stage": "bm25_add", "error": "BM25 add failed"})
+        if should_pause is not None and should_pause():
+            report.aborted = True
         else:
-            report.bm25_added = added_count
+            added_count = bm25_index.add_documents_batch(list(bm25_docs_by_id.values()))
+            if added_count is None:
+                report.bm25_saved = False
+                report.failed.append({"id": None, "stage": "bm25_add", "error": "BM25 add failed"})
+            else:
+                report.bm25_added = added_count
 
     return report
 
