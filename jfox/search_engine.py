@@ -4,15 +4,28 @@
 结合 BM25 关键词搜索和语义搜索，使用 RRF (Reciprocal Rank Fusion) 融合结果。
 """
 
-import logging
-from enum import Enum
-from typing import Any, Dict, List, Optional
+from __future__ import annotations
 
-from .bm25_index import BM25Index, get_bm25_index
-from .embedding_backend import EmbedDependencyMissingError, format_embed_hint
-from .vector_store import VectorStore, VectorStoreUnavailableError, get_vector_store
+import logging
+import sys
+from enum import Enum
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+if TYPE_CHECKING:
+    from .bm25_index import BM25Index
+    from .vector_store import VectorStore
 
 logger = logging.getLogger(__name__)
+
+
+def _is_vector_store_unavailable(exc: BaseException) -> bool:
+    """判定异常是否为 VectorStoreUnavailableError，且不触发 vector_store/chromadb 导入（#678）。"""
+    mod_name = f"{__package__}.vector_store" if __package__ else "jfox.vector_store"
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        return False
+    err_cls = getattr(mod, "VectorStoreUnavailableError", None)
+    return isinstance(err_cls, type) and isinstance(exc, err_cls)
 
 
 class SearchMode(Enum):
@@ -48,8 +61,15 @@ class HybridSearchEngine:
                 stale 检查只在构造时执行一次，长驻进程需自行周期重建引擎或调用检查
             rrf_k: RRF 融合常数
         """
-        self.vector_store = vector_store or get_vector_store()
+        if vector_store is None:
+            from .vector_store import get_vector_store
+
+            self.vector_store = get_vector_store()
+        else:
+            self.vector_store = vector_store
         if bm25_index is None:
+            from .bm25_index import get_bm25_index
+
             # 长驻进程（daemon）的查询路径：磁盘被别的进程写过时自动刷新单例，
             # 避免 hybrid 搜索长期基于过期快照（#391）。
             # 仅对自取单例做刷新：显式传入的实例归调用方所有，不产生隐式 reload 副作用（#396）
@@ -170,13 +190,15 @@ class HybridSearchEngine:
                 filtered = self._filter_archived_results(results, include_archived)
 
             return filtered[:top_k]
-        except EmbedDependencyMissingError:
-            self.last_embed_warning = format_embed_hint("语义检索")
-            return []
-        except VectorStoreUnavailableError:
-            # 索引句柄失效必须上抛，由 daemon 映射为 500 让客户端回退本地（#609 C4）
-            raise
         except Exception as e:
+            from .embedding_backend import EmbedDependencyMissingError, format_embed_hint
+
+            if isinstance(e, EmbedDependencyMissingError):
+                self.last_embed_warning = format_embed_hint("语义检索")
+                return []
+            if _is_vector_store_unavailable(e):
+                # 索引句柄失效必须上抛，由 daemon 映射为 500 让客户端回退本地（#609 C4）
+                raise
             logger.error(f"Semantic search failed: {e}")
             return []
 
@@ -206,10 +228,10 @@ class HybridSearchEngine:
                 results = self._build_keyword_results(bm25_results, tags, include_archived)
 
             return results[:top_k]
-        except VectorStoreUnavailableError:
-            # 索引句柄失效必须上抛，由 daemon 映射为 500 让客户端回退本地（#609 C4）
-            raise
         except Exception as e:
+            if _is_vector_store_unavailable(e):
+                # 索引句柄失效必须上抛，由 daemon 映射为 500 让客户端回退本地（#609 C4）
+                raise
             logger.error(f"Keyword search failed: {e}")
             return []
 
@@ -266,15 +288,18 @@ class HybridSearchEngine:
             semantic_results = self.vector_store.search(
                 query, top_k=search_k, note_type=note_type, tags=tags
             )
-        except EmbedDependencyMissingError:
-            # #519：组件缺失 → BM25-only 融合（RRF 自然退化），写告警供 CLI 展示
-            self.last_embed_warning = format_embed_hint("语义检索")
-            semantic_results = []
-        except VectorStoreUnavailableError:
-            # 索引句柄失效必须上抛，由 daemon 映射为 500 让客户端回退本地（#609 C4）
-            raise
         except Exception as e:
-            logger.warning(f"Semantic search failed in hybrid mode: {e}")
+            from .embedding_backend import EmbedDependencyMissingError, format_embed_hint
+
+            if isinstance(e, EmbedDependencyMissingError):
+                # #519：组件缺失 → BM25-only 融合（RRF 自然退化），写告警供 CLI 展示
+                self.last_embed_warning = format_embed_hint("语义检索")
+                semantic_results = []
+            elif _is_vector_store_unavailable(e):
+                # 索引句柄失效必须上抛，由 daemon 映射为 500 让客户端回退本地（#609 C4）
+                raise
+            else:
+                logger.warning(f"Semantic search failed in hybrid mode: {e}")
 
         try:
             bm25_results = self.bm25_index.search(query, top_k=search_k, note_type=note_type)

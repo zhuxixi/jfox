@@ -4,11 +4,14 @@
 通过 HTTP 调用 daemon 获取 embedding，接口与 EmbeddingBackend 一致。
 """
 
+from __future__ import annotations
+
 import json
 import time
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 # 健康检查结果缓存时间（秒）
 _HEALTH_CACHE_TTL = 30.0
@@ -56,6 +59,8 @@ class DaemonClient:
         """批量文本编码"""
         import urllib.request
 
+        import numpy as np
+
         payload = json.dumps({"texts": texts, "batch_size": batch_size}).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}/encode",
@@ -72,6 +77,8 @@ class DaemonClient:
     def encode_single(self, text: str) -> np.ndarray:
         """单文本编码"""
         import urllib.request
+
+        import numpy as np
 
         payload = json.dumps({"text": text}).encode("utf-8")
         req = urllib.request.Request(

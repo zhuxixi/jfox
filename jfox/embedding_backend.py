@@ -1,12 +1,15 @@
 """Embedding Backend - 支持 daemon 加速 + GPU (CUDA)"""
 
+from __future__ import annotations
+
 import importlib.util
 import logging
 import os
 from pathlib import Path
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 logger = logging.getLogger(__name__)
 
