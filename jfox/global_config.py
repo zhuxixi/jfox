@@ -14,7 +14,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -57,18 +57,22 @@ class KnowledgeBaseEntry:
     created: str
     description: Optional[str] = None
     last_used: Optional[str] = None
+    searchable: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, name: str, data: Dict[str, Any]) -> "KnowledgeBaseEntry":
+        raw_searchable = data.get("searchable", True)
+        searchable = raw_searchable if isinstance(raw_searchable, bool) else True
         return cls(
             name=name,
             path=data.get("path", ""),
             created=data.get("created", datetime.now().isoformat()),
             description=data.get("description"),
             last_used=data.get("last_used"),
+            searchable=searchable,
         )
 
 
@@ -563,6 +567,51 @@ class NoteAddConfig:
         )
 
 
+@dataclass
+class SearchConfig:
+    """全局搜索默认范围配置（#534：跨库检索）。
+
+    default_scope 允许：
+    - "default"：仅检索当前默认知识库（默认，保证向后兼容）
+    - "all"：检索所有 searchable=True 的已注册知识库
+    - List[str]：显式默认检索的知识库名称列表（去空、去重保序）
+    """
+
+    default_scope: Union[str, List[str]] = "default"
+
+    def __post_init__(self) -> None:
+        self.default_scope = self._sanitize_scope(self.default_scope)
+
+    @staticmethod
+    def _sanitize_scope(value: Any) -> Union[str, List[str]]:
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in ("default", "all"):
+                return normalized
+            return "default"
+        if isinstance(value, list):
+            cleaned: List[str] = []
+            seen: set[str] = set()
+            for item in value:
+                if not isinstance(item, str):
+                    return "default"
+                name = item.strip()
+                if name and name not in seen:
+                    seen.add(name)
+                    cleaned.append(name)
+            return cleaned if cleaned else "default"
+        return "default"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"default_scope": copy.deepcopy(self.default_scope)}
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "SearchConfig":
+        if not isinstance(data, dict):
+            return cls()
+        return cls(default_scope=data.get("default_scope", "default"))
+
+
 # GlobalConfig 已知顶层键集合与已知子节键集合（#294：未知键前向兼容保留）
 _SECTION_CONFIG_KEYS: Tuple[str, ...] = (
     "auto_summary",
@@ -571,6 +620,7 @@ _SECTION_CONFIG_KEYS: Tuple[str, ...] = (
     "note_add",
     "prompt_capture",
     "prompt_judge",
+    "search",
 )
 _KNOWN_GLOBAL_CONFIG_KEYS = frozenset(("default", "knowledge_bases", *_SECTION_CONFIG_KEYS))
 
@@ -587,6 +637,7 @@ class GlobalConfig:
     note_add: NoteAddConfig = field(default_factory=NoteAddConfig)
     prompt_capture: PromptCaptureConfig = field(default_factory=PromptCaptureConfig)
     prompt_judge: PromptJudgeConfig = field(default_factory=PromptJudgeConfig)
+    search: SearchConfig = field(default_factory=SearchConfig)
     # 保留加载时遇到的未知顶层键与各已知子节内的未知键，to_dict() 回写以实现前向兼容（#294）
     _extra_fields: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     _extra_section_fields: Dict[str, Dict[str, Any]] = field(
@@ -650,6 +701,7 @@ class GlobalConfig:
             else {"enabled": fragment_capture.enabled}
         )
         prompt_judge = PromptJudgeConfig.from_dict(data.get("prompt_judge"))
+        search = SearchConfig.from_dict(data.get("search"))
 
         section_objs = {
             "auto_summary": auto_summary,
@@ -658,6 +710,7 @@ class GlobalConfig:
             "note_add": note_add,
             "prompt_capture": prompt_capture,
             "prompt_judge": prompt_judge,
+            "search": search,
         }
         extra_fields = {
             k: copy.deepcopy(v) for k, v in data.items() if k not in _KNOWN_GLOBAL_CONFIG_KEYS
@@ -682,6 +735,7 @@ class GlobalConfig:
             note_add=note_add,
             prompt_capture=prompt_capture,
             prompt_judge=prompt_judge,
+            search=search,
             _extra_fields=extra_fields,
             _extra_section_fields=extra_section_fields,
         )
@@ -1121,6 +1175,29 @@ class GlobalConfigManager:
         current = asdict(config.note_add)
         current.update({k: v for k, v in changes.items() if k in current})
         config.note_add = NoteAddConfig.from_dict(current)
+        self._config = config
+        return self._save()
+
+    def get_search_config(self) -> SearchConfig:
+        """获取全局搜索配置（#534）"""
+        return self._load().search
+
+    def update_search_config(self, **changes: Any) -> bool:
+        """更新全局搜索配置（#534）"""
+        config = self._load()
+        current = config.search.to_dict()
+        current.update({k: v for k, v in changes.items() if k in current})
+        config.search = SearchConfig.from_dict(current)
+        self._config = config
+        return self._save()
+
+    def set_kb_searchable(self, name: str, searchable: bool) -> bool:
+        """设置指定知识库是否参与默认全库 / --all-kb 检索（#534）"""
+        config = self._load()
+        if name not in config.knowledge_bases:
+            logger.warning(f"Knowledge base '{name}' not found")
+            return False
+        config.knowledge_bases[name].searchable = bool(searchable)
         self._config = config
         return self._save()
 

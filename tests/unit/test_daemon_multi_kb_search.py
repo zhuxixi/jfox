@@ -1,0 +1,114 @@
+"""Issue #534 单元测试：daemon 多库常驻池与 /search 多库懒加载 (A6)。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+
+from jfox.daemon import search_holder, server
+
+
+class _BoundStubEngine:
+    """模拟显式绑定了 _cfg 的独立常驻引擎。"""
+
+    def __init__(self, kb_name: str):
+        self._cfg = object()
+        self.kb_name = kb_name
+        self.last_embed_warning = None
+        self.last_dimension_warning = None
+        self.bm25_index = type(
+            "B", (), {"check_stale_and_reload": lambda self: None, "doc_ids": ["1"]}
+        )()
+        self.vector_store = type(
+            "V",
+            (),
+            {"collection": type("C", (), {"count": lambda self: 1})()},
+        )()
+
+    def search(self, query, **kwargs):
+        return [{"id": f"{self.kb_name}-1", "score": 0.9, "metadata": {"title": self.kb_name}}]
+
+
+@pytest.fixture(autouse=True)
+def _clean_holder():
+    search_holder.reset_for_tests()
+    yield
+    search_holder.reset_for_tests()
+
+
+def test_search_holder_lru_eviction_keeps_primary_kb():
+    search_holder.init_daemon_search(
+        kb="default", engine_factory=lambda: _BoundStubEngine("default")
+    )
+    search_holder.get_or_init_daemon_search(
+        kb="kb1", engine_factory=lambda: _BoundStubEngine("kb1"), max_kbs=3
+    )
+    search_holder.get_or_init_daemon_search(
+        kb="kb2", engine_factory=lambda: _BoundStubEngine("kb2"), max_kbs=3
+    )
+    # 触碰 kb1 使其比 kb2 更新
+    assert search_holder.get_daemon_search_for_kb("kb1") is not None
+    # 插入 kb3 超出上限 3，淘汰最旧的非主库 kb2，保留主库 default
+    search_holder.get_or_init_daemon_search(
+        kb="kb3", engine_factory=lambda: _BoundStubEngine("kb3"), max_kbs=3
+    )
+    cached = search_holder.list_cached_kbs()
+    assert "default" in cached
+    assert "kb1" in cached
+    assert "kb3" in cached
+    assert "kb2" not in cached
+
+
+def test_daemon_search_lazy_loads_registered_kb_and_ignores_live_kb_flip(tmp_path, monkeypatch):
+    """已注册非默认库按需懒加载返回 200，且绑定 _cfg 的引擎不受全局 config 翻转影响。"""
+    private_dir = tmp_path / "private"
+    private_dir.mkdir()
+    created = []
+
+    search_holder.init_daemon_search(
+        kb="default", engine_factory=lambda: _BoundStubEngine("default")
+    )
+
+    def fake_resolve(kb_name: str):
+        return private_dir if kb_name == "private" else None
+
+    def fake_factory(path: Path):
+        created.append(path)
+        return _BoundStubEngine(path.name)
+
+    from jfox.config import config
+
+    monkeypatch.setattr(config, "base_dir", tmp_path / "some_other_live_kb")
+    monkeypatch.setattr(server, "_resolve_registered_kb_path", fake_resolve)
+    monkeypatch.setattr("jfox.search_engine.create_search_engine_for_kb", fake_factory)
+
+    res_default = server.search(server.SearchRequest(query="hi", kb="default"))
+    res_private_1 = server.search(server.SearchRequest(query="hi", kb="private"))
+    res_private_2 = server.search(server.SearchRequest(query="hi", kb="private"))
+
+    assert res_default["kb"] == "default"
+    assert res_default["results"][0]["id"] == "default-1"
+    assert res_private_1["kb"] == "private"
+    assert res_private_1["results"][0]["id"] == "private-1"
+    assert res_private_2["results"][0]["id"] == "private-1"
+    # 懒加载只构造一次，第二次直接命中缓存
+    assert created == [private_dir]
+
+    status = server.search_status()
+    assert status["ready"] is True
+    assert status["kb"] == "default"
+    assert set(status["cached_kbs"]) == {"default", "private"}
+
+
+def test_daemon_search_unregistered_kb_returns_409(monkeypatch):
+    search_holder.init_daemon_search(
+        kb="default", engine_factory=lambda: _BoundStubEngine("default")
+    )
+    monkeypatch.setattr(server, "_resolve_registered_kb_path", lambda kb: None)
+
+    with pytest.raises(HTTPException) as exc_info:
+        server.search(server.SearchRequest(query="hi", kb="unknown_kb"))
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "kb_mismatch"

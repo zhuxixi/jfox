@@ -9,10 +9,13 @@ from __future__ import annotations
 import logging
 import sys
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 if TYPE_CHECKING:
     from .bm25_index import BM25Index
+    from .config import ZKConfig
+    from .note_index import NoteIndex
     from .vector_store import VectorStore
 
 logger = logging.getLogger(__name__)
@@ -49,32 +52,55 @@ class HybridSearchEngine:
         vector_store: Optional[VectorStore] = None,
         bm25_index: Optional[BM25Index] = None,
         rrf_k: int = 60,
+        *,
+        cfg: Optional[ZKConfig] = None,
+        note_index: Optional[NoteIndex] = None,
     ):
         """
         初始化混合搜索引擎
 
         Args:
-            vector_store: 向量存储实例，None 时取全局单例
-            bm25_index: BM25 索引实例。仅当为 None（自取全局单例）时，构造器会做一次
+            vector_store: 向量存储实例，None 时在传入 cfg 时按 cfg.chroma_dir 独立构造，
+                否则取全局单例
+            bm25_index: BM25 索引实例。仅当为 None 时自建或自取全局单例并做一次
                 stale 检查（磁盘较新则 reload，见 BM25Index.check_stale_and_reload）——
                 显式传入的实例归调用方所有，不产生隐式 reload 副作用；
                 stale 检查只在构造时执行一次，长驻进程需自行周期重建引擎或调用检查
             rrf_k: RRF 融合常数
+            cfg: 可选的显式知识库配置（#534）。传入时引擎所有读写与笔记加载均绑定该库，
+                不读取模块级全局 config 单例
+            note_index: 可选的显式元数据索引（用于隔离或测试注入）
         """
-        if vector_store is None:
-            from .vector_store import get_vector_store
+        self._cfg = cfg
+        self._note_index = note_index
+        self._owned_note_index: Optional[NoteIndex] = None
+        self._owned_note_index_bm25_ver: Optional[int] = None
 
-            self.vector_store = get_vector_store()
+        if vector_store is None:
+            if cfg is not None:
+                from .vector_store import VectorStore as VectorStoreCls
+
+                self.vector_store = VectorStoreCls(persist_directory=cfg.chroma_dir)
+            else:
+                from .vector_store import get_vector_store
+
+                self.vector_store = get_vector_store()
         else:
             self.vector_store = vector_store
         if bm25_index is None:
-            from .bm25_index import get_bm25_index
+            if cfg is not None:
+                from .bm25_index import BM25Index as BM25IndexCls
 
-            # 长驻进程（daemon）的查询路径：磁盘被别的进程写过时自动刷新单例，
-            # 避免 hybrid 搜索长期基于过期快照（#391）。
-            # 仅对自取单例做刷新：显式传入的实例归调用方所有，不产生隐式 reload 副作用（#396）
-            self.bm25_index = get_bm25_index()
-            self.bm25_index.check_stale_and_reload()
+                self.bm25_index = BM25IndexCls(index_dir=cfg.zk_dir)
+                self.bm25_index.check_stale_and_reload()
+            else:
+                from .bm25_index import get_bm25_index
+
+                # 长驻进程（daemon）的查询路径：磁盘被别的进程写过时自动刷新单例，
+                # 避免 hybrid 搜索长期基于过期快照（#391）。
+                # 仅对自取单例做刷新：显式传入的实例归调用方所有，不产生隐式 reload 副作用（#396）
+                self.bm25_index = get_bm25_index()
+                self.bm25_index.check_stale_and_reload()
         else:
             self.bm25_index = bm25_index
         self.rrf_k = rrf_k
@@ -90,6 +116,29 @@ class HybridSearchEngine:
                     "Failed to auto-rebuild BM25 index (migration or corruption recovery), will retry next time"
                 )
 
+    def _get_note_index(self):
+        """获取当前引擎绑定的 NoteIndex。
+
+        优先使用显式注入的 note_index；其次若绑定了显式 cfg，则在实例内部持有独立
+        NoteIndex（随 BM25 磁盘写入版本刷新），避免与其他库的全局缓存互相覆盖；
+        未绑定 cfg 时沿用全局 get_note_index()。
+        """
+        if self._note_index is not None:
+            return self._note_index
+        if self._cfg is not None:
+            from .note_index import NoteIndex as NoteIndexCls
+
+            bm25_ver = getattr(self.bm25_index, "_loaded_write_version", None)
+            if self._owned_note_index is None or self._owned_note_index_bm25_ver != bm25_ver:
+                idx = NoteIndexCls(self._cfg)
+                idx.rebuild()
+                self._owned_note_index = idx
+                self._owned_note_index_bm25_ver = bm25_ver
+            return self._owned_note_index
+        from .note_index import get_note_index
+
+        return get_note_index()
+
     @property
     def last_dimension_warning(self) -> Optional[str]:
         """代理向量库的维度不匹配告警（#442）。
@@ -101,15 +150,20 @@ class HybridSearchEngine:
 
     @staticmethod
     def _filter_archived_results(
-        results: List[Dict[str, Any]], include_archived: bool
+        results: List[Dict[str, Any]],
+        include_archived: bool,
+        note_index: Any = None,
     ) -> List[Dict[str, Any]]:
         """根据归档状态过滤搜索结果"""
         if include_archived:
             return results
 
-        from .note_index import get_note_index
+        if note_index is None:
+            from .note_index import get_note_index
 
-        idx = get_note_index()
+            idx = get_note_index()
+        else:
+            idx = note_index
         filtered = []
         for r in results:
             note_id = r.get("id") or r.get("note_id")
@@ -177,7 +231,9 @@ class HybridSearchEngine:
             # 添加搜索模式标记
             for r in results:
                 r["search_mode"] = "semantic"
-            filtered = self._filter_archived_results(results, include_archived)
+            filtered = self._filter_archived_results(
+                results, include_archived, note_index=self._get_note_index()
+            )
 
             # 高密度归档场景下，初次过滤结果可能不足 top_k，二次扩大检索回填
             if not include_archived and len(filtered) < top_k:
@@ -187,7 +243,9 @@ class HybridSearchEngine:
                 )
                 for r in results:
                     r["search_mode"] = "semantic"
-                filtered = self._filter_archived_results(results, include_archived)
+                filtered = self._filter_archived_results(
+                    results, include_archived, note_index=self._get_note_index()
+                )
 
             return filtered[:top_k]
         except Exception as e:
@@ -235,6 +293,14 @@ class HybridSearchEngine:
             logger.error(f"Keyword search failed: {e}")
             return []
 
+    def _load_note(self, note_id: str):
+        """按引擎绑定配置加载笔记；未显式绑定 cfg 时保持单参调用兼容既有 mock 测试。"""
+        from . import note as note_module
+
+        if self._cfg is not None:
+            return note_module.load_note_by_id(note_id, cfg=self._cfg)
+        return note_module.load_note_by_id(note_id)
+
     def _build_keyword_results(
         self,
         bm25_results: List[Dict[str, Any]],
@@ -244,9 +310,7 @@ class HybridSearchEngine:
         """将 BM25 搜索结果转换为统一格式并过滤归档/标签"""
         results = []
         for r in bm25_results:
-            from . import note as note_module
-
-            note = note_module.load_note_by_id(r["note_id"])
+            note = self._load_note(r["note_id"])
             if note:
                 # 默认排除归档笔记
                 if not include_archived and note.archived:
@@ -309,11 +373,9 @@ class HybridSearchEngine:
         # 对 BM25 结果做 tags / 归档过滤
         bm25_notes_cache: Dict[str, Any] = {}
         if bm25_results and (tags or not include_archived):
-            from . import note as note_module
-
             filtered = []
             for r in bm25_results:
-                note = note_module.load_note_by_id(r["note_id"])
+                note = self._load_note(r["note_id"])
                 if note:
                     bm25_notes_cache[r["note_id"]] = note
                     if not include_archived and note.archived:
@@ -331,7 +393,9 @@ class HybridSearchEngine:
                 query, top_k, note_type, tags, include_archived=include_archived
             )
         elif not bm25_results:
-            filtered = self._filter_archived_results(semantic_results, include_archived)
+            filtered = self._filter_archived_results(
+                semantic_results, include_archived, note_index=self._get_note_index()
+            )
             for r in filtered[:top_k]:
                 r["search_mode"] = "semantic"
             return filtered[:top_k]
@@ -356,9 +420,7 @@ class HybridSearchEngine:
                 if note_id not in result_data:
                     note = bm25_notes_cache.get(note_id)
                     if note is None:
-                        from . import note as note_module
-
-                        note = note_module.load_note_by_id(note_id)
+                        note = self._load_note(note_id)
                     if note:
                         result_data[note_id] = {
                             "id": note_id,
@@ -377,9 +439,7 @@ class HybridSearchEngine:
         # 排序并过滤归档后返回 top_k
         sorted_ids = sorted(fused_scores.keys(), key=lambda x: fused_scores[x], reverse=True)
 
-        from .note_index import get_note_index
-
-        idx = get_note_index()
+        idx = self._get_note_index()
         results = []
         for note_id in sorted_ids:
             if not include_archived:
@@ -437,7 +497,10 @@ class HybridSearchEngine:
             from . import note as note_module
 
             # 重建时包含归档笔记且不设硬上限（#563），搜索时再通过归档状态过滤
-            notes = note_module.list_notes(limit=None, include_archived=True)
+            if self._cfg is not None:
+                notes = note_module.list_notes(limit=None, cfg=self._cfg, include_archived=True)
+            else:
+                notes = note_module.list_notes(limit=None, include_archived=True)
             return self.bm25_index.rebuild_from_notes(notes)
         except Exception as e:
             logger.error(f"Failed to rebuild BM25 index: {e}")
@@ -496,6 +559,14 @@ def get_search_engine():
     else:
         _search_engine = HybridSearchEngine()
     return _search_engine
+
+
+def create_search_engine_for_kb(kb_path: Path, rrf_k: int = 60) -> HybridSearchEngine:
+    """为指定知识库路径构造独立的 HybridSearchEngine，不依赖全局 config 单例（#534）。"""
+    from .config import ZKConfig
+
+    kb_cfg = ZKConfig.for_kb(kb_path)
+    return HybridSearchEngine(rrf_k=rrf_k, cfg=kb_cfg)
 
 
 def reset_search_engine():
