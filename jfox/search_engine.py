@@ -558,11 +558,36 @@ def get_search_engine():
     return _search_engine
 
 
-def create_search_engine_for_kb(kb_path: Path, rrf_k: int = 60) -> HybridSearchEngine:
-    """为指定知识库路径构造独立的 HybridSearchEngine，不依赖全局 config 单例（#534）。"""
+def create_search_engine_for_kb(
+    kb_path: Path,
+    rrf_k: int = 60,
+    *,
+    shared_singletons: bool = False,
+) -> HybridSearchEngine:
+    """为指定知识库路径构造独立的 HybridSearchEngine，不依赖全局 config 单例（#534）。
+
+    Args:
+        kb_path: 目标知识库根目录
+        rrf_k: RRF 融合常数
+        shared_singletons: True 时复用全局 VectorStore / BM25Index 单例（供 daemon 主库
+            避免对同一 Chroma persist 目录打开双 PersistentClient），同时仍绑定显式 cfg
+            以免疫 use_kb() 全局翻转。
+    """
     from .config import ZKConfig
 
     kb_cfg = ZKConfig.for_kb(kb_path)
+    if shared_singletons:
+        from .bm25_index import get_bm25_index
+        from .vector_store import get_vector_store
+
+        bm25 = get_bm25_index()
+        bm25.check_stale_and_reload()
+        return HybridSearchEngine(
+            vector_store=get_vector_store(),
+            bm25_index=bm25,
+            rrf_k=rrf_k,
+            cfg=kb_cfg,
+        )
     return HybridSearchEngine(rrf_k=rrf_k, cfg=kb_cfg)
 
 

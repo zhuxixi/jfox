@@ -177,9 +177,9 @@ class RemoteSearchEngine:
     def _resolve_kb(self) -> str:
         if self._kb_override is not None:
             return self._kb_override
-        from .config import config
+        from .config import current_kb_name
 
-        return config.base_dir.name
+        return current_kb_name()
 
     def _resolve_timeout(self) -> float:
         if self._timeout_override is not None:

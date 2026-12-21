@@ -369,39 +369,31 @@ class NoteIndex:
         return self._by_id.get(note_id)
 
     def refresh_note_if_stale(self, note_id: str) -> Optional[NoteMeta]:
-        """O(1) 校验单条笔记磁盘 mtime，跨进程修改/归档时仅局部重解析该单文件（#534 CR）。
+        """O(1) 校验已缓存笔记的磁盘 mtime，跨进程改盘时经 update_note_meta 完整同步单条（#534 CR）。
 
-        避免为单条写盘或外部归档而全量 rebuild() 整个 NoteIndex。
+        - 索引未命中（如索引孤儿条目）直接 O(1) 返回 None（与既有保守保留契约一致，避免反复扫盘）；
+        - mtime 未变直接 O(1) 返回缓存；
+        - mtime 变化仅重读该单文件并走 update_note_meta，同步维护 _by_id/_by_title/_by_type。
         """
         meta = self._by_id.get(note_id)
-        if meta is not None and meta.filepath:
-            path = Path(meta.filepath)
-            try:
-                current_mtime_ns = path.stat().st_mtime_ns
-            except OSError:
-                # 文件已移走或删除：尝试按 ID 重定位，找不到则从缓存移除
-                self.remove_note(note_id)
-                meta = None
-            else:
-                if meta.mtime_ns is not None and current_mtime_ns == meta.mtime_ns:
-                    return meta
-                fm = _parse_frontmatter_only(path)
-                if fm is None or str(fm.get("id", "")) != note_id:
-                    return meta
-                meta.archived = _to_bool(fm.get("archived", False))
-                meta.title = fm.get("title", meta.title)
-                meta.mtime_ns = current_mtime_ns
-                return meta
+        if meta is None or not meta.filepath:
+            return meta
 
-        # 缓存未命中（如外部进程新建笔记）：只按该单条 ID 在磁盘精确查找并入缓存
+        path = Path(meta.filepath)
+        try:
+            current_mtime_ns = path.stat().st_mtime_ns
+        except OSError:
+            self.remove_note(note_id)
+            return None
+
+        if meta.mtime_ns is not None and current_mtime_ns == meta.mtime_ns:
+            return meta
+
         from .note import NoteManager
 
-        found = NoteManager.find_note_file(self._cfg, note_id)
-        if found is None:
-            return None
-        loaded = NoteManager.load_note(found)
-        if loaded is None:
-            return None
+        loaded = NoteManager.load_note(path)
+        if loaded is None or loaded.id != note_id:
+            return meta
         self.update_note_meta(loaded)
         return self._by_id.get(note_id)
 

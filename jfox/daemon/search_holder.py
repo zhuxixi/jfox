@@ -38,17 +38,6 @@ def _get_kb_init_lock(kb: str) -> threading.Lock:
         return lock
 
 
-def _close_engine_quietly(engine: Any) -> None:
-    """尽力释放被淘汰引擎持有的句柄（如向量库只读快照），失败不外抛。"""
-    vs = getattr(engine, "vector_store", None)
-    close_fn = getattr(vs, "close", None)
-    if callable(close_fn):
-        try:
-            close_fn()
-        except Exception:  # noqa: BLE001
-            pass
-
-
 def _resolve_max_cached_kbs(max_kbs: Optional[int] = None) -> int:
     if max_kbs is not None:
         return max(1, int(max_kbs))
@@ -65,9 +54,11 @@ def _resolve_max_cached_kbs(max_kbs: Optional[int] = None) -> int:
     return DEFAULT_MAX_CACHED_KBS
 
 
-def _evict_if_needed(limit: int) -> List[Any]:
-    """LRU 淘汰超出上限的最旧库（尽量保留主默认库），返回待锁外释放的引擎列表。"""
-    evicted: List[Any] = []
+def _evict_if_needed(limit: int) -> None:
+    """LRU 淘汰超出上限的最旧库（尽量保留主默认库）。
+
+    仅移除池中引用，由在途请求结束后自然 GC 回收，避免在途并发检索被强行关句柄。
+    """
     while len(_engines) > limit:
         evict_key = None
         for key in _engines:
@@ -76,11 +67,8 @@ def _evict_if_needed(limit: int) -> List[Any]:
                 break
         if evict_key is None:
             break
-        eng = _engines.pop(evict_key, None)
-        if eng is not None:
-            evicted.append(eng)
+        _engines.pop(evict_key, None)
         logger.info("Daemon: LRU 淘汰常驻检索引擎 (kb=%s)", evict_key)
-    return evicted
 
 
 def init_daemon_search(*, kb: str, engine_factory: Callable[[], Any]) -> bool:
@@ -147,7 +135,6 @@ def get_or_init_daemon_search(
             return existing
 
     init_lock = _get_kb_init_lock(kb)
-    evicted: List[Any] = []
     with init_lock:
         with _lock:
             existing = _engines.get(kb)
@@ -165,11 +152,9 @@ def get_or_init_daemon_search(
         with _lock:
             _engines[kb] = engine
             _engines.move_to_end(kb)
-            evicted = _evict_if_needed(limit)
+            _evict_if_needed(limit)
         logger.info("Daemon: 懒加载检索引擎就绪 (kb=%s, cached=%d)", kb, len(_engines))
 
-    for old in evicted:
-        _close_engine_quietly(old)
     return engine
 
 

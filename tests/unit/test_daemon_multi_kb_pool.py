@@ -141,3 +141,45 @@ def test_pool_holder_concurrent_cold_miss_invokes_factory_once():
 
     assert len(calls) == 1
     assert len({id(r) for r in results}) == 1
+
+
+def test_remote_client_and_daemon_share_registered_kb_name_when_dir_differs(tmp_path, monkeypatch):
+    """注册名与目录名不一致时（如 zk_test_x/kb 注册为 custom_alias），默认路径检索直达 daemon（#534 CR）。"""
+    from jfox.config import config, current_kb_name
+    from jfox.global_config import GlobalConfigManager
+    from jfox.search_engine import SearchMode
+    from jfox.search_remote import RemoteSearchEngine
+
+    custom_dir = tmp_path / "zk_test_x" / "kb"
+    custom_dir.mkdir(parents=True)
+    cfg_file = tmp_path / "zk_config.json"
+    mgr = GlobalConfigManager(config_path=cfg_file)
+    mgr.add_knowledge_base("custom_alias", custom_dir, "Custom path KB")
+    mgr.set_default("custom_alias")
+
+    monkeypatch.setattr(
+        "jfox.kb_manager.get_kb_manager",
+        lambda: type("M", (), {"config_manager": mgr})(),
+    )
+    monkeypatch.setattr(config, "base_dir", custom_dir)
+    monkeypatch.delenv("JFOX_KB", raising=False)
+
+    assert current_kb_name() == "custom_alias"
+    search_holder.init_daemon_search(
+        kb=current_kb_name(),
+        engine_factory=lambda: _BoundStubEngine("custom_alias"),
+    )
+
+    remote = RemoteSearchEngine()
+    assert remote._resolve_kb() == "custom_alias"
+
+    def dispatch_to_server(payload, *, timeout=10.0, url=None):
+        req = server.SearchRequest(**payload)
+        return server.search(req)
+
+    monkeypatch.setattr("jfox.search_remote._post_search", dispatch_to_server)
+    served_before = search_holder.get_requests_served()
+    hits = remote.search("hi", top_k=5, mode=SearchMode.KEYWORD)
+
+    assert search_holder.get_requests_served() == served_before + 1
+    assert hits[0]["id"] == "custom_alias-1"
