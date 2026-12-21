@@ -7,7 +7,7 @@ import json
 from jfox.global_config import GlobalConfig, GlobalConfigManager, KnowledgeBaseEntry, SearchConfig
 
 
-def test_kb_entry_searchable_backward_compatible_and_sanitized():
+def test_kb_entry_flag_backward_compatible_and_sanitized():
     old_entry = KnowledgeBaseEntry.from_dict("default", {"path": "/tmp/default"})
     assert old_entry.searchable is True
 
@@ -21,7 +21,7 @@ def test_kb_entry_searchable_backward_compatible_and_sanitized():
     assert dirty.searchable is True
 
 
-def test_search_config_sanitization():
+def test_retrieval_scope_config_sanitization():
     assert SearchConfig().default_scope == "default"
     assert SearchConfig(default_scope=" ALL ").default_scope == "all"
     assert SearchConfig(default_scope=[" default ", "private", "default", ""]).default_scope == [

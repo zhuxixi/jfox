@@ -1,7 +1,9 @@
 """轻量级元数据索引，只解析 frontmatter 不读正文"""
 
 import logging
+import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -167,6 +169,7 @@ class NoteMeta:
     links: List[str] = field(default_factory=list)
     backlinks: List[str] = field(default_factory=list)
     archived: bool = False
+    mtime_ns: Optional[int] = None
 
 
 # 防御性 guard：frontmatter 无闭合 ``---`` 时避免把整文件读进内存。
@@ -306,6 +309,11 @@ class NoteIndex:
                             return []
                         return list(val) if isinstance(val, list) else []
 
+                    try:
+                        stat_mtime_ns: Optional[int] = filepath.stat().st_mtime_ns
+                    except OSError:
+                        stat_mtime_ns = None
+
                     meta = NoteMeta(
                         id=note_id,
                         title=fm.get("title", "Untitled"),
@@ -317,6 +325,7 @@ class NoteIndex:
                         links=_to_list(fm.get("links")),
                         backlinks=_to_list(fm.get("backlinks")),
                         archived=_to_bool(fm.get("archived", False)),
+                        mtime_ns=stat_mtime_ns,
                     )
 
                     self._by_id[meta.id] = meta
@@ -357,6 +366,43 @@ class NoteIndex:
 
     def find_by_id(self, note_id: str) -> Optional[NoteMeta]:
         """按 ID 精确查找"""
+        return self._by_id.get(note_id)
+
+    def refresh_note_if_stale(self, note_id: str) -> Optional[NoteMeta]:
+        """O(1) 校验单条笔记磁盘 mtime，跨进程修改/归档时仅局部重解析该单文件（#534 CR）。
+
+        避免为单条写盘或外部归档而全量 rebuild() 整个 NoteIndex。
+        """
+        meta = self._by_id.get(note_id)
+        if meta is not None and meta.filepath:
+            path = Path(meta.filepath)
+            try:
+                current_mtime_ns = path.stat().st_mtime_ns
+            except OSError:
+                # 文件已移走或删除：尝试按 ID 重定位，找不到则从缓存移除
+                self.remove_note(note_id)
+                meta = None
+            else:
+                if meta.mtime_ns is not None and current_mtime_ns == meta.mtime_ns:
+                    return meta
+                fm = _parse_frontmatter_only(path)
+                if fm is None or str(fm.get("id", "")) != note_id:
+                    return meta
+                meta.archived = _to_bool(fm.get("archived", False))
+                meta.title = fm.get("title", meta.title)
+                meta.mtime_ns = current_mtime_ns
+                return meta
+
+        # 缓存未命中（如外部进程新建笔记）：只按该单条 ID 在磁盘精确查找并入缓存
+        from .note import NoteManager
+
+        found = NoteManager.find_note_file(self._cfg, note_id)
+        if found is None:
+            return None
+        loaded = NoteManager.load_note(found)
+        if loaded is None:
+            return None
+        self.update_note_meta(loaded)
         return self._by_id.get(note_id)
 
     def find_by_title(self, title: str) -> Optional[NoteMeta]:
@@ -501,6 +547,11 @@ class NoteIndex:
         当笔记尚未在索引中时直接增量插入，不再回退全量 ``rebuild()``；
         当标题、类型、归档状态或正文引用变化时，同步维护 title/type 与反向引用缓存。
         """
+        try:
+            stat_mtime_ns: Optional[int] = Path(note.filepath).stat().st_mtime_ns
+        except (OSError, TypeError):
+            stat_mtime_ns = None
+
         meta = self._by_id.get(note.id)
         if meta is None:
             meta = NoteMeta(
@@ -514,6 +565,7 @@ class NoteIndex:
                 links=list(note.links) if note.links else [],
                 backlinks=list(note.backlinks) if note.backlinks else [],
                 archived=bool(note.archived),
+                mtime_ns=stat_mtime_ns,
             )
             self._by_id[meta.id] = meta
             self._by_type.setdefault(meta.type, []).insert(0, meta)
@@ -544,6 +596,7 @@ class NoteIndex:
         meta.links = list(note.links) if note.links else []
         meta.backlinks = list(note.backlinks) if note.backlinks else []
         meta.archived = note.archived
+        meta.mtime_ns = stat_mtime_ns
 
         # 同步 title 桶与赢家：改标题、改类型或改归档状态都可能影响同名选优（#470）
         new_lower_title = meta.title.lower()
@@ -599,54 +652,98 @@ class NoteIndex:
         return True
 
 
-# 模块级缓存：同一命令进程内只构建一次
+# 模块级缓存：按规范化 base_dir 支持多库热缓存（#534），同时保留单槽兼容指针
+_cache_lock = threading.RLock()
+_index_caches: Dict[str, NoteIndex] = {}
 _index_cache: Optional[NoteIndex] = None
 _index_cfg_path: Optional[str] = None
 
 
+def _normalize_kb_key(base_dir: Path) -> str:
+    try:
+        return str(base_dir.expanduser().resolve())
+    except OSError:
+        return str(base_dir)
+
+
 def get_note_index(cfg: Optional[ZKConfig] = None) -> NoteIndex:
-    """获取 NoteIndex 单例（按 cfg.base_dir 缓存）"""
+    """获取 NoteIndex（按 cfg.base_dir 隔离缓存，支持多库并存 #534）。"""
     from .config import config
 
     use_cfg = cfg or config
     global _index_cache, _index_cfg_path
 
-    cfg_path = str(use_cfg.base_dir)
-    if _index_cache is not None and _index_cfg_path == cfg_path:
-        return _index_cache
+    raw_path = str(use_cfg.base_dir)
+    norm_key = _normalize_kb_key(use_cfg.base_dir)
+    with _cache_lock:
+        if _index_cache is not None and _index_cfg_path == raw_path:
+            return _index_cache
+        cached = _index_caches.get(norm_key)
+        if cached is not None:
+            _index_cache = cached
+            _index_cfg_path = raw_path
+            return cached
 
     idx = NoteIndex(use_cfg)
     idx.rebuild()
-    _index_cache = idx
-    _index_cfg_path = cfg_path
-    return idx
+    with _cache_lock:
+        existing = _index_caches.get(norm_key)
+        if existing is not None:
+            _index_cache = existing
+            _index_cfg_path = raw_path
+            return existing
+        _index_caches[norm_key] = idx
+        _index_cache = idx
+        _index_cfg_path = raw_path
+        return idx
 
 
 def sync_cached_note_meta(note: Note) -> None:
-    """若当前 KB 的 NoteIndex 已热加载，则增量同步该笔记（不触发冷构建，#287）。"""
-    if _index_cache is None:
-        return
+    """若对应 KB 的 NoteIndex 已热加载，则 O(1) 增量同步该笔记（不触发冷构建，#287/#534）。"""
     try:
-        notes_root = Path(_index_cache._cfg.notes_dir).resolve()
         note_path = Path(note.filepath).resolve()
-        if notes_root not in note_path.parents:
-            return
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, TypeError):
         return
-    _index_cache.update_note_meta(note)
+
+    with _cache_lock:
+        candidates: List[NoteIndex] = list(_index_caches.values())
+        if _index_cache is not None and _index_cache not in candidates:
+            candidates.append(_index_cache)
+
+    for idx in candidates:
+        try:
+            notes_root = Path(idx._cfg.notes_dir).resolve()
+            if notes_root in note_path.parents:
+                idx.update_note_meta(note)
+        except (OSError, RuntimeError):
+            continue
 
 
 def remove_cached_note_meta(note_id: str, cfg: Optional[ZKConfig] = None) -> None:
-    """若当前 KB 的 NoteIndex 已热加载，则增量移除已删笔记（不触发冷构建，#287）。"""
-    if _index_cache is None:
-        return
-    if cfg is not None and _index_cfg_path != str(cfg.base_dir):
-        return
-    _index_cache.remove_note(note_id)
+    """若对应 KB 的 NoteIndex 已热加载，则增量移除已删笔记（不触发冷构建，#287/#534）。"""
+    with _cache_lock:
+        if cfg is not None:
+            norm_key = _normalize_kb_key(cfg.base_dir)
+            idx = _index_caches.get(norm_key)
+            if idx is not None:
+                idx.remove_note(note_id)
+            elif _index_cache is not None and _index_cfg_path == str(cfg.base_dir):
+                _index_cache.remove_note(note_id)
+            return
+        if _index_cache is not None:
+            _index_cache.remove_note(note_id)
 
 
 def reset_note_index():
-    """重置索引缓存（供 use_kb 切换知识库时调用）"""
+    """重置索引缓存（供 use_kb 切换知识库时调用）。
+
+    daemon 进程内多库缓存按规范化目录键天然隔离，仅清空单槽兼容指针，
+    避免 auto-summary 等后台 use_kb() 触发其他库全量重建（#534 CR）。
+    """
     global _index_cache, _index_cfg_path
-    _index_cache = None
-    _index_cfg_path = None
+    in_daemon = bool(os.environ.get("JFOX_DAEMON_PROCESS"))
+    with _cache_lock:
+        _index_cache = None
+        _index_cfg_path = None
+        if not in_daemon:
+            _index_caches.clear()

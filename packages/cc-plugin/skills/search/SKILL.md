@@ -106,10 +106,12 @@ jfox refs --note "<note-id>" --format json
 
 ## Multi-KB Search
 
-All search commands support `--kb <name>` to target a specific knowledge base:
+All search commands support `--kb <name>` to target a specific knowledge base. `jfox search` additionally supports cross-KB search (RRF fused, with top-level `kbs` and per-result `kb` in JSON output):
 
 ```bash
 jfox search "<query>" --kb work --format json
+jfox search "<query>" --kb default,private --format json
+jfox search "<query>" --all-kb --format json
 ```
 
 ## Error Handling

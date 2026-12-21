@@ -113,10 +113,12 @@ jfox refs --note "<note-id>" --json
 
 ## Multi-KB Search
 
-All search commands support `--kb <name>` to target a specific KB:
+All search commands support `--kb <name>` to target a specific KB. `jfox search` additionally supports cross-KB search (RRF fused, with top-level `kbs` and per-result `kb` in JSON output):
 
 ```bash
 jfox search "<query>" --kb work --json
+jfox search "<query>" --kb default,private --json
+jfox search "<query>" --all-kb --json
 ```
 
 ## Error Handling

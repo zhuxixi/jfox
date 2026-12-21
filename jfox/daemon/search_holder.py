@@ -22,9 +22,31 @@ DEFAULT_MAX_CACHED_KBS = 8
 ENV_MAX_CACHED_KBS = "JFOX_DAEMON_MAX_KBS"
 
 _lock = threading.RLock()
+_kb_init_locks: dict[str, threading.Lock] = {}
 _engines: "OrderedDict[str, Any]" = OrderedDict()
 _primary_kb: Optional[str] = None
 _requests_served = 0
+
+
+def _get_kb_init_lock(kb: str) -> threading.Lock:
+    """为每个 KB 返回独立初始化锁，避免并发冷未命中构造重复引擎（#534 CR）。"""
+    with _lock:
+        lock = _kb_init_locks.get(kb)
+        if lock is None:
+            lock = threading.Lock()
+            _kb_init_locks[kb] = lock
+        return lock
+
+
+def _close_engine_quietly(engine: Any) -> None:
+    """尽力释放被淘汰引擎持有的句柄（如向量库只读快照），失败不外抛。"""
+    vs = getattr(engine, "vector_store", None)
+    close_fn = getattr(vs, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _resolve_max_cached_kbs(max_kbs: Optional[int] = None) -> int:
@@ -43,8 +65,9 @@ def _resolve_max_cached_kbs(max_kbs: Optional[int] = None) -> int:
     return DEFAULT_MAX_CACHED_KBS
 
 
-def _evict_if_needed(limit: int) -> None:
-    """LRU 淘汰超出上限的最旧库（尽量保留主默认库）。"""
+def _evict_if_needed(limit: int) -> List[Any]:
+    """LRU 淘汰超出上限的最旧库（尽量保留主默认库），返回待锁外释放的引擎列表。"""
+    evicted: List[Any] = []
     while len(_engines) > limit:
         evict_key = None
         for key in _engines:
@@ -53,8 +76,11 @@ def _evict_if_needed(limit: int) -> None:
                 break
         if evict_key is None:
             break
-        _engines.pop(evict_key, None)
+        eng = _engines.pop(evict_key, None)
+        if eng is not None:
+            evicted.append(eng)
         logger.info("Daemon: LRU 淘汰常驻检索引擎 (kb=%s)", evict_key)
+    return evicted
 
 
 def init_daemon_search(*, kb: str, engine_factory: Callable[[], Any]) -> bool:
@@ -110,7 +136,7 @@ def get_or_init_daemon_search(
     engine_factory: Callable[[], Any],
     max_kbs: Optional[int] = None,
 ) -> Any:
-    """按库名获取常驻引擎；未缓存时懒加载并纳入 LRU 池。
+    """按库名获取常驻引擎；未缓存时按库加锁懒加载并纳入 LRU 池。
 
     工厂抛异常时返回 None（不污染已有缓存）。
     """
@@ -120,23 +146,30 @@ def get_or_init_daemon_search(
             _engines.move_to_end(kb)
             return existing
 
-    try:
-        engine = engine_factory()
-    except Exception as exc:
-        logger.error("Daemon: 懒加载检索引擎失败 (kb=%s): %s", kb, exc)
-        return None
+    init_lock = _get_kb_init_lock(kb)
+    evicted: List[Any] = []
+    with init_lock:
+        with _lock:
+            existing = _engines.get(kb)
+            if existing is not None:
+                _engines.move_to_end(kb)
+                return existing
 
-    limit = _resolve_max_cached_kbs(max_kbs)
-    with _lock:
-        # 双检避免并发重复构造覆盖
-        existing = _engines.get(kb)
-        if existing is not None:
+        try:
+            engine = engine_factory()
+        except Exception as exc:
+            logger.error("Daemon: 懒加载检索引擎失败 (kb=%s): %s", kb, exc)
+            return None
+
+        limit = _resolve_max_cached_kbs(max_kbs)
+        with _lock:
+            _engines[kb] = engine
             _engines.move_to_end(kb)
-            return existing
-        _engines[kb] = engine
-        _engines.move_to_end(kb)
-        _evict_if_needed(limit)
-    logger.info("Daemon: 懒加载检索引擎就绪 (kb=%s, cached=%d)", kb, len(_engines))
+            evicted = _evict_if_needed(limit)
+        logger.info("Daemon: 懒加载检索引擎就绪 (kb=%s, cached=%d)", kb, len(_engines))
+
+    for old in evicted:
+        _close_engine_quietly(old)
     return engine
 
 
@@ -171,5 +204,6 @@ def reset_for_tests() -> None:
     global _requests_served
     with _lock:
         _engines.clear()
+        _kb_init_locks.clear()
         _primary_kb = None
         _requests_served = 0

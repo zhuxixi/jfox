@@ -69,17 +69,33 @@ def _load_model() -> None:
 def _maybe_init_search() -> None:
     """安装主默认库的常驻检索引擎（#609 / #534）。
 
-    使用 create_search_engine_for_kb 显式绑定目录，脱离全局 config 单例；
-    失败不致命：/search 应答 503，客户端回退本地。
+    - 使用 current_kb_name() 统一解析主库注册名，避免注册名与目录名不一致时双载；
+    - 复用全局 VectorStore/BM25Index 单例并显式绑定 ZKConfig.for_kb(kb_path)，
+      既避免同进程对同一 Chroma persist 目录打开双 PersistentClient，
+      又让笔记解析与归档过滤免疫 use_kb() 全局翻转；
+    - 失败不致命：/search 应答 503，客户端回退本地。
     """
-    from ..config import config
-    from ..search_engine import create_search_engine_for_kb
+    from ..bm25_index import get_bm25_index
+    from ..config import ZKConfig, config, current_kb_name
+    from ..search_engine import HybridSearchEngine
+    from ..vector_store import get_vector_store
     from . import search_holder
 
     kb_path = config.base_dir
+    kb_name = current_kb_name()
+
+    def _build_primary() -> HybridSearchEngine:
+        bm25 = get_bm25_index()
+        bm25.check_stale_and_reload()
+        return HybridSearchEngine(
+            vector_store=get_vector_store(),
+            bm25_index=bm25,
+            cfg=ZKConfig.for_kb(kb_path),
+        )
+
     search_holder.init_daemon_search(
-        kb=kb_path.name,
-        engine_factory=lambda: create_search_engine_for_kb(kb_path),
+        kb=kb_name,
+        engine_factory=_build_primary,
     )
 
 

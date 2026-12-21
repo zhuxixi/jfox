@@ -73,8 +73,6 @@ class HybridSearchEngine:
         """
         self._cfg = cfg
         self._note_index = note_index
-        self._owned_note_index: Optional[NoteIndex] = None
-        self._owned_note_index_bm25_ver: Optional[int] = None
 
         if vector_store is None:
             if cfg is not None:
@@ -119,25 +117,24 @@ class HybridSearchEngine:
     def _get_note_index(self):
         """获取当前引擎绑定的 NoteIndex。
 
-        优先使用显式注入的 note_index；其次若绑定了显式 cfg，则在实例内部持有独立
-        NoteIndex（随 BM25 磁盘写入版本刷新），避免与其他库的全局缓存互相覆盖；
-        未绑定 cfg 时沿用全局 get_note_index()。
+        优先使用显式注入的 note_index；否则走 note_index.get_note_index(self._cfg)
+        的多库热缓存（同进程写走 O(1) 增量同步，跨进程写走单条 mtime 校验，绝不全量扫盘）。
         """
         if self._note_index is not None:
             return self._note_index
-        if self._cfg is not None:
-            from .note_index import NoteIndex as NoteIndexCls
-
-            bm25_ver = getattr(self.bm25_index, "_loaded_write_version", None)
-            if self._owned_note_index is None or self._owned_note_index_bm25_ver != bm25_ver:
-                idx = NoteIndexCls(self._cfg)
-                idx.rebuild()
-                self._owned_note_index = idx
-                self._owned_note_index_bm25_ver = bm25_ver
-            return self._owned_note_index
         from .note_index import get_note_index
 
+        if self._cfg is not None:
+            return get_note_index(self._cfg)
         return get_note_index()
+
+    @staticmethod
+    def _lookup_note_meta(idx: Any, note_id: str) -> Any:
+        """优先做 O(1) 单条 mtime 校验刷新（感知跨进程归档），兼容无该方法的 fake 对象。"""
+        refresh_fn = getattr(idx, "refresh_note_if_stale", None)
+        if callable(refresh_fn):
+            return refresh_fn(note_id)
+        return idx.find_by_id(note_id)
 
     @property
     def last_dimension_warning(self) -> Optional[str]:
@@ -169,7 +166,7 @@ class HybridSearchEngine:
             note_id = r.get("id") or r.get("note_id")
             if not note_id:
                 continue
-            meta = idx.find_by_id(note_id)
+            meta = HybridSearchEngine._lookup_note_meta(idx, note_id)
             # 如果索引中不存在，保守保留；如果存在且已归档，则排除
             if meta is not None and meta.archived:
                 continue
@@ -443,7 +440,7 @@ class HybridSearchEngine:
         results = []
         for note_id in sorted_ids:
             if not include_archived:
-                meta = idx.find_by_id(note_id)
+                meta = self._lookup_note_meta(idx, note_id)
                 if meta is not None and meta.archived:
                     continue
             data = result_data.get(note_id, {})

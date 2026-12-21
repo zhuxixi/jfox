@@ -38,7 +38,7 @@ def _clean_holder():
     search_holder.reset_for_tests()
 
 
-def test_search_holder_lru_eviction_keeps_primary_kb():
+def test_pool_holder_lru_eviction_keeps_primary_kb():
     search_holder.init_daemon_search(
         kb="default", engine_factory=lambda: _BoundStubEngine("default")
     )
@@ -61,7 +61,7 @@ def test_search_holder_lru_eviction_keeps_primary_kb():
     assert "kb2" not in cached
 
 
-def test_daemon_search_lazy_loads_registered_kb_and_ignores_live_kb_flip(tmp_path, monkeypatch):
+def test_daemon_pool_lazy_loads_registered_kb_and_ignores_live_kb_flip(tmp_path, monkeypatch):
     """已注册非默认库按需懒加载返回 200，且绑定 _cfg 的引擎不受全局 config 翻转影响。"""
     private_dir = tmp_path / "private"
     private_dir.mkdir()
@@ -102,7 +102,7 @@ def test_daemon_search_lazy_loads_registered_kb_and_ignores_live_kb_flip(tmp_pat
     assert set(status["cached_kbs"]) == {"default", "private"}
 
 
-def test_daemon_search_unregistered_kb_returns_409(monkeypatch):
+def test_daemon_pool_unregistered_kb_returns_409(monkeypatch):
     search_holder.init_daemon_search(
         kb="default", engine_factory=lambda: _BoundStubEngine("default")
     )
@@ -112,3 +112,32 @@ def test_daemon_search_unregistered_kb_returns_409(monkeypatch):
         server.search(server.SearchRequest(query="hi", kb="unknown_kb"))
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail["code"] == "kb_mismatch"
+
+
+def test_pool_holder_concurrent_cold_miss_invokes_factory_once():
+    """并发冷未命中同一库时，per-KB 锁确保 factory 只构造一次。"""
+    import threading
+    import time
+
+    calls = []
+
+    def slow_factory():
+        calls.append(1)
+        time.sleep(0.05)
+        return _BoundStubEngine("private")
+
+    results = []
+
+    def worker():
+        results.append(
+            search_holder.get_or_init_daemon_search(kb="private", engine_factory=slow_factory)
+        )
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(calls) == 1
+    assert len({id(r) for r in results}) == 1

@@ -70,7 +70,7 @@ class TestParseKbSpec:
                 entries=_entries(default=True),
             )
 
-    def test_all_kb_filters_non_searchable(self):
+    def test_all_kb_filters_non_included(self):
         entries = _entries(default=True, private=True, test_tmp=False)
         got = parse_kb_spec(
             kb_options=None,
@@ -82,7 +82,7 @@ class TestParseKbSpec:
         )
         assert got == ["default", "private"]
 
-    def test_all_kb_fails_when_none_searchable(self):
+    def test_all_kb_fails_when_none_eligible(self):
         with pytest.raises(ValueError, match="No searchable knowledge bases"):
             parse_kb_spec(
                 kb_options=None,
@@ -192,7 +192,7 @@ class TestFuseMultiKbResults:
         assert fuse_multi_kb_results([("default", [{"id": "1"}])], top_k=0) == []
 
 
-class TestExecuteMultiKbSearch:
+class TestExecuteMultiKb:
     """A3: 编排层过采样、部分库失败容错与全失败报错。"""
 
     def test_partial_failure_returns_healthy_kbs_with_kb_errors(self):

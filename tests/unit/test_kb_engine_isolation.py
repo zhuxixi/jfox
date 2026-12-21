@@ -51,7 +51,7 @@ def _write_note(kb_dir: Path, note_id: str, title: str, content: str, archived: 
     return cfg
 
 
-def test_hybrid_search_engine_explicit_cfg_isolated_from_global_config(tmp_path, monkeypatch):
+def test_hybrid_engine_explicit_cfg_isolated_from_global_config(tmp_path, monkeypatch):
     """两个显式绑定不同 cfg 的引擎交叉检索互不串库，且忽略全局 config 指向。"""
     kb_a = tmp_path / "kb_a"
     kb_b = tmp_path / "kb_b"
@@ -100,7 +100,7 @@ def test_hybrid_search_engine_explicit_cfg_isolated_from_global_config(tmp_path,
     ]
 
 
-def test_hybrid_search_engine_semantic_archived_filter_uses_own_note_index(tmp_path):
+def test_hybrid_engine_archived_filter_uses_own_note_index(tmp_path):
     """语义检索归档过滤应基于各引擎独立的 NoteIndex。"""
     kb_a = tmp_path / "kb_a"
     kb_b = tmp_path / "kb_b"
@@ -124,7 +124,7 @@ def test_hybrid_search_engine_semantic_archived_filter_uses_own_note_index(tmp_p
     assert [r["id"] for r in got_b] == ["20261201000009"]
 
 
-def test_remote_search_engine_fallback_uses_explicit_kb_path(tmp_path, monkeypatch):
+def test_remote_engine_fallback_uses_explicit_kb_path(tmp_path, monkeypatch):
     """daemon 不可用时，带 kb_path 的 RemoteSearchEngine 回退到该库本地引擎而非全局默认库。"""
     target_path = tmp_path / "private"
     created_paths = []
@@ -152,3 +152,47 @@ def test_remote_search_engine_fallback_uses_explicit_kb_path(tmp_path, monkeypat
     assert created_paths == [target_path]
     assert results == [{"id": "p-1", "score": 0.5}]
     assert SimpleNamespace(ok=True).ok
+
+
+def test_external_archive_refreshes_single_note_without_full_rebuild(tmp_path, monkeypatch):
+    """跨进程修改磁盘归档状态时仅单条刷新 frontmatter，绝不触发全量 NoteIndex.rebuild()（#534 CR）。"""
+    import os
+
+    from jfox.note_index import NoteIndex, reset_note_index
+
+    reset_note_index()
+    kb_dir = tmp_path / "kb_live"
+    cfg = _write_note(kb_dir, "20261201000010", "Live Note", "body text", archived=False)
+    hit = [{"id": "20261201000010", "score": 0.9, "metadata": {"title": "Live Note"}}]
+    engine = HybridSearchEngine(
+        vector_store=_FakeVectorStore(hit),
+        bm25_index=_FakeBM25([]),
+        cfg=cfg,
+    )
+
+    # 首次查询冷建一次 NoteIndex，命中未归档笔记
+    first = engine.search("body", mode=SearchMode.SEMANTIC, include_archived=False)
+    assert [r["id"] for r in first] == ["20261201000010"]
+
+    # 之后禁止任何全量 rebuild()，验证跨进程改盘归档仅靠单文件 mtime 刷新生效
+    rebuild_calls = []
+    orig_rebuild = NoteIndex.rebuild
+
+    def spy_rebuild(self):
+        rebuild_calls.append(True)
+        return orig_rebuild(self)
+
+    monkeypatch.setattr(NoteIndex, "rebuild", spy_rebuild)
+
+    # 模拟外部进程将磁盘上的该笔记改为 archived=True 并推进 mtime
+    _write_note(kb_dir, "20261201000010", "Live Note", "body text", archived=True)
+    note_file = next((kb_dir / "notes" / "permanent").glob("20261201000010-*.md"))
+    st = note_file.stat()
+    os.utime(note_file, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+
+    second = engine.search("body", mode=SearchMode.SEMANTIC, include_archived=False)
+    assert second == []
+    assert (
+        rebuild_calls == []
+    ), "single-note external update must not trigger full NoteIndex.rebuild"
+    reset_note_index()
