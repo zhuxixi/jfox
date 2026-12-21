@@ -2,6 +2,18 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
+## [1.21.1] - 2026-12-21
+
+### Performance
+
+- **cli**: lazy-import local search dependencies to eliminate CLI CPU spikes (#678) (#679)
+
+### Changes
+
+- **claude.md**: record #659/#660/#658/#664/#661/#594 conventions from f3a4a89..45c2d6f (#668)
+
+[1.21.1]: https://github.com/zhuxixi/jfox/compare/v1.21.0...v1.21.1
+
 ## [1.21.0] - 2026-12-20
 
 ### Features
