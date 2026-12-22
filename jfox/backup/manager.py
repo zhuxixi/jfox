@@ -261,9 +261,17 @@ class BackupManager:
 
     def _write_tar(self, out_path: str, ts: str) -> None:
         root = f"jfox-backup-{ts}"
+        mounts_prefix = f"{root}/zettelkasten/.mounts"
+
+        def _exclude_mounts(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+            # #536 只读挂载的本地缓存/远端克隆副本可重建，不打进自有 KB 每日备份包
+            if tarinfo.name == mounts_prefix or tarinfo.name.startswith(f"{mounts_prefix}/"):
+                return None
+            return tarinfo
+
         with tarfile.open(out_path, "w:gz") as tar:
             if self.kb_root.exists():
-                tar.add(self.kb_root, arcname=f"{root}/zettelkasten")
+                tar.add(self.kb_root, arcname=f"{root}/zettelkasten", filter=_exclude_mounts)
             if self.config_path.exists():
                 tar.add(self.config_path, arcname=f"{root}/zk_config.json")
 

@@ -230,6 +230,7 @@ def make_kb_searcher(
     note_type: Optional[str],
     tags: Optional[List[str]],
     include_archived: bool,
+    kb_configs: Optional[Mapping[str, Any]] = None,
 ) -> KBSearcherFn:
     """构造生产环境的单库检索回调：daemon 存活时优先走远程多库常驻引擎，失败回退按库本地引擎。"""
     from .search_engine import _probe_daemon_alive, create_search_engine_for_kb
@@ -246,13 +247,15 @@ def make_kb_searcher(
 
     def _search_one(kb_name: str, per_kb_top_k: int) -> KBSearchResult:
         kb_path = kb_paths.get(kb_name)
-        if kb_path is None:
+        kb_cfg = kb_configs.get(kb_name) if kb_configs is not None else None
+        if kb_path is None and kb_cfg is None:
             raise ValueError(f"Knowledge base path not found for '{kb_name}'")
+        effective_path = kb_cfg.base_dir if kb_cfg is not None else kb_path
 
         if use_daemon:
-            engine: Any = RemoteSearchEngine(kb=kb_name, kb_path=kb_path)
+            engine: Any = RemoteSearchEngine(kb=kb_name, kb_path=effective_path, kb_cfg=kb_cfg)
         else:
-            engine = create_search_engine_for_kb(kb_path)
+            engine = create_search_engine_for_kb(effective_path, kb_cfg=kb_cfg)
 
         items = engine.search(
             query,

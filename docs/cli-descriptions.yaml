@@ -105,6 +105,18 @@ commands:
     description: "Remove a single member note from an existing MOC, cleaning up its body, links, and backlinks."
   "jfox moc update":
     description: "Rescan topic clusters and update the members of an existing MOC."
+  "jfox mount":
+    description: "Manage read-only mounted external or Git knowledge bases with incremental local indexing."
+  "jfox mount add":
+    description: "Mount an external directory or Git repository read-only and build its isolated local index."
+  "jfox mount info":
+    description: "Show metadata, filter rules, and sync status for a mounted knowledge base."
+  "jfox mount list":
+    description: "List all registered read-only mounted knowledge bases."
+  "jfox mount remove":
+    description: "Unmount a read-only knowledge base and clean local cache without deleting the external source."
+  "jfox mount sync":
+    description: "Incrementally synchronize one or all mounted knowledge bases using git diff or content-hash fallback."
   "jfox prompts":
     description: "Record and judge user prompts captured from coding agents."
   "jfox prompts backfill":

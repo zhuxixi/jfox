@@ -402,6 +402,9 @@ def create_cmd(
 
     try:
         with use_kb(kb):
+            from ..mount.guard import assert_kb_writable
+
+            assert_kb_writable(operation="moc create")
             active_config = ZKConfig.for_kb(config.base_dir)
             payload, moc, draft, cluster = _create_impl(
                 active_config, threshold, cluster_index, max_size, title, include_orphans, yes
@@ -536,6 +539,9 @@ def update_cmd(
 
     try:
         with use_kb(kb):
+            from ..mount.guard import assert_kb_writable
+
+            assert_kb_writable(operation="moc update")
             active_config = ZKConfig.for_kb(config.base_dir)
             payloads, changed = _update_impl(active_config, moc_id, threshold, yes)
     except (MocDiagnoseError, ValueError, OSError) as exc:
@@ -821,6 +827,9 @@ def add_member_cmd(
 
     try:
         with use_kb(kb):
+            from ..mount.guard import assert_kb_writable
+
+            assert_kb_writable(operation="moc add-member")
             active_config = ZKConfig.for_kb(config.base_dir)
             payload = _add_member_impl(active_config, moc_id, note_id, group)
     except (MocDiagnoseError, ValueError, OSError) as exc:
@@ -859,6 +868,9 @@ def remove_member_cmd(
 
     try:
         with use_kb(kb):
+            from ..mount.guard import assert_kb_writable
+
+            assert_kb_writable(operation="moc remove-member")
             active_config = ZKConfig.for_kb(config.base_dir)
             payload = _remove_member_impl(active_config, moc_id, note_id)
     except (MocDiagnoseError, ValueError, OSError) as exc:

@@ -926,6 +926,102 @@ jfox model download [OPTIONS]
 | `output_format` | `--format` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 
+## `jfox mount`
+
+Manage read-only mounted external or Git knowledge bases with incremental local indexing.
+
+**Usage**:
+
+```text
+jfox mount COMMAND [ARGS]...
+```
+
+## `jfox mount add`
+
+Mount an external directory or Git repository read-only and build its isolated local index.
+
+**Usage**:
+
+```text
+jfox mount add [OPTIONS] NAME SOURCE
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `name` | `NAME` | TEXT | yes | — | — | no | no |
+| `source` | `SOURCE` | TEXT | yes | — | — | no | no |
+| `mount_type` | `--type` | TEXT | no | `auto` | — | no | no |
+| `branch` | `--branch, -b` | TEXT | no | — | — | no | no |
+| `include` | `--include` | TEXT | no | — | — | yes | no |
+| `exclude` | `--exclude` | TEXT | no | — | — | yes | no |
+| `owner` | `--owner` | TEXT | no | — | — | no | no |
+| `description` | `--desc, -d` | TEXT | no | — | — | no | no |
+| `no_sync` | `--no-sync` | BOOL | no | `false` | — | no | yes |
+| `no_default_search` | `--no-default-search` | BOOL | no | `false` | — | no | yes |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `jfox mount info`
+
+Show metadata, filter rules, and sync status for a mounted knowledge base.
+
+**Usage**:
+
+```text
+jfox mount info [OPTIONS] NAME
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `name` | `NAME` | TEXT | yes | — | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `jfox mount list`
+
+List all registered read-only mounted knowledge bases.
+
+**Usage**:
+
+```text
+jfox mount list [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `jfox mount remove`
+
+Unmount a read-only knowledge base and clean local cache without deleting the external source.
+
+**Usage**:
+
+```text
+jfox mount remove [OPTIONS] NAME
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `name` | `NAME` | TEXT | yes | — | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `jfox mount sync`
+
+Incrementally synchronize one or all mounted knowledge bases using git diff or content-hash fallback.
+
+**Usage**:
+
+```text
+jfox mount sync [OPTIONS] [NAME]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `name` | `NAME` | TEXT | no | — | — | no | no |
+| `all_mounts` | `--all` | BOOL | no | `false` | — | no | yes |
+| `no_pull` | `--no-pull` | BOOL | no | `false` | — | no | yes |
+| `force_full` | `--full` | BOOL | no | `false` | — | no | yes |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
 ## `jfox perf`
 
 View performance metrics or clear the embedding cache.

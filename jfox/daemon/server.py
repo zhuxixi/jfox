@@ -661,6 +661,26 @@ def _resolve_registered_kb_path(kb_name: str):
         return None
 
 
+def _resolve_registered_kb_config(kb_name: str):
+    """查询全局注册表构造 ZKConfig（只读挂载库自动分离源仓与 .mounts 缓存目录 #536）。"""
+    from pathlib import Path
+
+    from ..config import ZKConfig
+    from ..global_config import get_global_config_manager
+
+    kb_path = _resolve_registered_kb_path(kb_name)
+    if kb_path is None:
+        return None
+    try:
+        mgr = get_global_config_manager()
+        entry = mgr.get_kb_entry(kb_name)
+        if entry is not None and entry.readonly:
+            return ZKConfig.for_entry(entry)
+    except Exception:  # noqa: BLE001
+        pass
+    return ZKConfig.for_kb(Path(kb_path))
+
+
 @app.post("/search")
 def search(req: SearchRequest):
     """常驻检索端点（#609 / #534）。
@@ -683,8 +703,8 @@ def search(req: SearchRequest):
 
     engine = search_holder.get_daemon_search_for_kb(req.kb)
     if engine is None:
-        kb_path = _resolve_registered_kb_path(req.kb)
-        if kb_path is None:
+        kb_cfg = _resolve_registered_kb_config(req.kb)
+        if kb_cfg is None:
             raise HTTPException(
                 status_code=409,
                 detail={
@@ -696,7 +716,11 @@ def search(req: SearchRequest):
             )
         engine = search_holder.get_or_init_daemon_search(
             kb=req.kb,
-            engine_factory=lambda: create_search_engine_for_kb(kb_path),
+            engine_factory=(
+                (lambda: create_search_engine_for_kb(kb_cfg.base_dir, kb_cfg=kb_cfg))
+                if kb_cfg.readonly
+                else (lambda: create_search_engine_for_kb(kb_cfg.base_dir))
+            ),
         )
         if engine is None:
             raise HTTPException(status_code=503, detail="search_unavailable")

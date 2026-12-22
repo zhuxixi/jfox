@@ -161,6 +161,9 @@ def save_note(note: Note, add_to_index: bool = True) -> bool:
     加载路径」；就地写不保证文件名随字段变化。改 title/topic/type 的意图请用
     update_note（规范化写：按当前字段现算目标并删除旧文件）。
     """
+    from .mount.guard import assert_kb_writable
+
+    assert_kb_writable(operation="save_note")
     try:
         _atomic_write(note.filepath, note.to_markdown())
 
@@ -327,6 +330,15 @@ def load_note_by_id(note_id: str, cfg: Optional[ZKConfig] = None) -> Optional[No
     """
     use_config = cfg or config
 
+    # #536 只读挂载库支持任意子目录布局与 include/exclude 过滤，经 NoteIndex 精确定位
+    if getattr(use_config, "readonly", False) is True:
+        from .note_index import get_note_index
+
+        meta = get_note_index(use_config).find_by_id(note_id)
+        if meta is not None and meta.filepath:
+            return load_note(Path(meta.filepath))
+        return None
+
     # 在所有类型目录中搜索
     for note_type in NoteType:
         dir_path = use_config.notes_dir / note_type.value
@@ -419,6 +431,9 @@ def list_notes(
 
 def delete_note(note_id: str) -> bool:
     """删除笔记"""
+    from .mount.guard import assert_kb_writable
+
+    assert_kb_writable(operation="delete_note")
     note = load_note_by_id(note_id)
     if not note:
         logger.warning(f"Note {note_id} not found")
@@ -546,6 +561,9 @@ def archive_note(note_id: str) -> bool:
     Returns:
         是否成功归档
     """
+    from .mount.guard import assert_kb_writable
+
+    assert_kb_writable(operation="archive_note")
     n = load_note_by_id(note_id)
     if not n:
         logger.warning(f"Note {note_id} not found")
@@ -575,6 +593,9 @@ def unarchive_note(note_id: str) -> bool:
     Returns:
         是否成功恢复
     """
+    from .mount.guard import assert_kb_writable
+
+    assert_kb_writable(operation="unarchive_note")
     n = load_note_by_id(note_id)
     if not n:
         logger.warning(f"Note {note_id} not found")
@@ -757,6 +778,9 @@ def update_note(note_obj: Note, add_to_index: bool = True) -> bool:
     Returns:
         是否更新成功
     """
+    from .mount.guard import assert_kb_writable
+
+    assert_kb_writable(operation="update_note")
     # 查找当前文件路径（可能标题改了，按 ID 查）
     old_filepath = find_note_file(config, note_obj.id)
     if not old_filepath:

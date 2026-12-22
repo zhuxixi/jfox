@@ -280,82 +280,101 @@ class NoteIndex:
 
         start = time.monotonic()
 
-        for note_type in NoteType:
-            dir_path = self._cfg.notes_dir / note_type.value
-            if not dir_path.exists():
+        is_mounted_readonly = getattr(self._cfg, "readonly", False) is True
+        if is_mounted_readonly:
+            from .mount.filters import iter_mounted_markdown_files
+
+            candidate_files = [
+                abs_p
+                for _, abs_p in iter_mounted_markdown_files(
+                    self._cfg.base_dir,
+                    include_patterns=getattr(self._cfg, "include_patterns", ()),
+                    exclude_patterns=getattr(self._cfg, "exclude_patterns", ()),
+                )
+            ]
+        else:
+            candidate_files = []
+            for note_type in NoteType:
+                dir_path = self._cfg.notes_dir / note_type.value
+                if not dir_path.exists():
+                    continue
+                candidate_files.extend(sorted(dir_path.glob("*.md"), reverse=True))
+
+        for filepath in candidate_files:
+            fm = _parse_frontmatter_only(filepath)
+            if fm is None:
+                if not is_mounted_readonly:
+                    self._invalid_files.append(str(filepath))
                 continue
 
-            for filepath in sorted(dir_path.glob("*.md"), reverse=True):
-                fm = _parse_frontmatter_only(filepath)
-                if fm is None:
-                    self._invalid_files.append(str(filepath))
+            try:
+                note_id = fm.get("id", "")
+                if not note_id:
+                    if not is_mounted_readonly:
+                        self._invalid_files.append(str(filepath))
                     continue
+                note_id = str(note_id)
+
+                def _to_str(val):
+                    if val is None:
+                        return ""
+                    if isinstance(val, datetime):
+                        return val.isoformat()
+                    return str(val)
+
+                def _to_list(val):
+                    if val is None:
+                        return []
+                    return list(val) if isinstance(val, list) else []
 
                 try:
-                    note_id = fm.get("id", "")
-                    if not note_id:
-                        self._invalid_files.append(str(filepath))
-                        continue
+                    stat_mtime_ns: Optional[int] = filepath.stat().st_mtime_ns
+                except OSError:
+                    stat_mtime_ns = None
 
-                    def _to_str(val):
-                        if val is None:
-                            return ""
-                        if isinstance(val, datetime):
-                            return val.isoformat()
-                        return str(val)
+                meta = NoteMeta(
+                    id=note_id,
+                    title=fm.get("title", "Untitled"),
+                    type=NoteType(fm.get("type", "fleeting")),
+                    tags=_to_list(fm.get("tags")),
+                    created=_to_str(fm.get("created")),
+                    updated=_to_str(fm.get("updated")),
+                    filepath=str(filepath),
+                    links=_to_list(fm.get("links")),
+                    backlinks=_to_list(fm.get("backlinks")),
+                    archived=_to_bool(fm.get("archived", False)),
+                    mtime_ns=stat_mtime_ns,
+                )
 
-                    def _to_list(val):
-                        if val is None:
-                            return []
-                        return list(val) if isinstance(val, list) else []
-
-                    try:
-                        stat_mtime_ns: Optional[int] = filepath.stat().st_mtime_ns
-                    except OSError:
-                        stat_mtime_ns = None
-
-                    meta = NoteMeta(
-                        id=note_id,
-                        title=fm.get("title", "Untitled"),
-                        type=NoteType(fm.get("type", "fleeting")),
-                        tags=_to_list(fm.get("tags")),
-                        created=_to_str(fm.get("created")),
-                        updated=_to_str(fm.get("updated")),
-                        filepath=str(filepath),
-                        links=_to_list(fm.get("links")),
-                        backlinks=_to_list(fm.get("backlinks")),
-                        archived=_to_bool(fm.get("archived", False)),
-                        mtime_ns=stat_mtime_ns,
+                self._by_id[meta.id] = meta
+                lower_title = meta.title.lower()
+                bucket = self._by_title_all.setdefault(lower_title, [])
+                bucket.append(meta)
+                prev = self._by_title.get(lower_title)
+                if prev is None:
+                    self._by_title[lower_title] = meta
+                else:
+                    winner = select_preferred_title_meta((prev, meta))
+                    assert winner is not None
+                    loser = meta if winner is prev else prev
+                    self._by_title[lower_title] = winner
+                    logger.debug(
+                        "Duplicate title '%s': keeping %s (%s, archived=%s) "
+                        "over %s (%s, archived=%s)",
+                        meta.title,
+                        winner.id,
+                        winner.type.value,
+                        winner.archived,
+                        loser.id,
+                        loser.type.value,
+                        loser.archived,
                     )
+                self._by_type[meta.type].append(meta)
 
-                    self._by_id[meta.id] = meta
-                    lower_title = meta.title.lower()
-                    bucket = self._by_title_all.setdefault(lower_title, [])
-                    bucket.append(meta)
-                    prev = self._by_title.get(lower_title)
-                    if prev is None:
-                        self._by_title[lower_title] = meta
-                    else:
-                        winner = select_preferred_title_meta((prev, meta))
-                        assert winner is not None
-                        loser = meta if winner is prev else prev
-                        self._by_title[lower_title] = winner
-                        logger.debug(
-                            "Duplicate title '%s': keeping %s (%s, archived=%s) "
-                            "over %s (%s, archived=%s)",
-                            meta.title,
-                            winner.id,
-                            winner.type.value,
-                            winner.archived,
-                            loser.id,
-                            loser.type.value,
-                            loser.archived,
-                        )
-                    self._by_type[meta.type].append(meta)
-
-                except (ValueError, KeyError):
+            except (ValueError, KeyError):
+                if not is_mounted_readonly:
                     self._invalid_files.append(str(filepath))
-                    continue
+                continue
 
         elapsed = time.monotonic() - start
         logger.debug(
