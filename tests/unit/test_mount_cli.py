@@ -361,3 +361,32 @@ def test_kb_manager_stats_reads_mount_state_without_disk_rebuild(tmp_path, monke
     assert stats.total_notes == 2
     assert stats.by_type["permanent"] == 1
     assert stats.by_type["fleeting"] == 1
+
+
+def test_remove_cache_tree_handles_readonly_and_os_open_error_safely(tmp_path, monkeypatch):
+    """_remove_cache_tree 清理只读文件返回 True，遇 os.open 等失败绝不抛 TypeError 并返回 False。"""
+    import stat
+
+    from jfox.mount.cli import _remove_cache_tree
+
+    # 1. 只读文件正常清理
+    ro_tree = tmp_path / "ro_cache"
+    ro_file = ro_tree / "repo" / ".git" / "objects" / "aa" / "obj"
+    ro_file.parent.mkdir(parents=True)
+    ro_file.write_text("git-object", encoding="utf-8")
+    os.chmod(ro_file, stat.S_IREAD)
+    assert _remove_cache_tree(ro_tree) is True
+    assert not ro_tree.exists()
+
+    # 2. 模拟 shutil.rmtree 在目录打开阶段回调 os.open 失败：不抛 TypeError，返回 False
+    stuck_tree = tmp_path / "stuck_cache"
+    stuck_tree.mkdir()
+
+    def fake_rmtree(path, **kwargs):
+        cb = kwargs.get("onexc") or kwargs.get("onerror")
+        if cb is not None:
+            cb(os.open, str(path), PermissionError(13, "denied", str(path)))
+
+    monkeypatch.setattr("jfox.mount.cli.shutil.rmtree", fake_rmtree)
+    assert _remove_cache_tree(stuck_tree) is False
+    assert stuck_tree.exists()

@@ -499,19 +499,23 @@ def execute_mount_sync(
     pending_set.difference_update(delete_path_set)
 
     pending_retry_paths: set[str] = set()
+    relocated_pending_paths: set[str] = set()
     if pending_set:
         remaining_relocated: List[Tuple[str, str]] = []
         upsert_set = set(plan.to_upsert)
         for old_rel, new_rel in plan.relocated:
             if old_rel in pending_set:
                 pending_set.discard(old_rel)
+                # 始终保留重命名映射，确保步骤 1 正常移除 old_rel 防止留下幽灵条目
+                remaining_relocated.append((old_rel, new_rel))
                 if semantic_enabled:
+                    relocated_pending_paths.add(new_rel)
                     if new_rel not in upsert_set:
                         plan.to_upsert.append(new_rel)
                         upsert_set.add(new_rel)
+                        pending_retry_paths.add(new_rel)
                 else:
                     pending_set.add(new_rel)
-                    remaining_relocated.append((old_rel, new_rel))
             else:
                 remaining_relocated.append((old_rel, new_rel))
         plan.relocated = remaining_relocated
@@ -546,7 +550,8 @@ def execute_mount_sync(
                     note_type=tracked.note_type,
                 )
                 if (
-                    vector_store is not None
+                    new_rel not in relocated_pending_paths
+                    and vector_store is not None
                     and not report.semantic_skipped
                     and hasattr(vector_store, "update_note_filepath")
                 ):

@@ -439,3 +439,71 @@ def test_run_git_sets_noninteractive_env_defaults(monkeypatch, tmp_path):
     monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i /custom/key")
     _run_git(["status"], cwd=tmp_path)
     assert captured["env"]["GIT_SSH_COMMAND"] == "ssh -i /custom/key"
+
+
+def test_pending_r100_rename_then_delete_leaves_no_ghost(tmp_path):
+    """semantic_pending 条目经 R100 重命名后再补建向量并删除，不残留旧路径幽灵条目。"""
+    repo = tmp_path / "peer_repo"
+    kb_root = tmp_path / "zk_root"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "t@e.com")
+    _git(repo, "config", "user.name", "T")
+    _write_md(repo / "shared" / "a.md", "8001", "A", "body a")
+    _write_md(repo / "shared" / "b.md", "8002", "B", "body b")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+    entry = KnowledgeBaseEntry(
+        name="ghost_check",
+        path=str(repo),
+        created="2026-12-22",
+        readonly=True,
+        mount_type="git",
+    )
+    zk_dir = kb_root / ".mounts" / "ghost_check" / ".zk"
+    bm25 = BM25Index(index_dir=zk_dir)
+
+    # 1. 无 embed 首同步 → 两条均记入 semantic_pending
+    rep1 = execute_mount_sync(
+        entry,
+        no_pull=True,
+        kb_root=kb_root,
+        vector_store=None,
+        bm25_index=bm25,
+        embed_available_fn=lambda: False,
+    )
+    assert rep1.semantic_skipped is True
+
+    # 2. R100 重命名 shared/a.md -> shared/c.md，随后在有 embed 环境下同步
+    _git(repo, "mv", "shared/a.md", "shared/c.md")
+    _git(repo, "commit", "-m", "rename a to c")
+
+    store = _RecordingStore()
+    rep2 = execute_mount_sync(
+        entry, no_pull=True, kb_root=kb_root, vector_store=store, bm25_index=bm25
+    )
+    assert rep2.relocated == 1
+    assert rep2.added == 0
+    assert rep2.updated == 0
+    assert rep2.unchanged == 1
+    assert rep2.warnings == []
+    assert sorted(store.upserted_ids) == ["8001", "8002"]
+    assert store.relocated_meta == []  # pending 项走完整 upsert，不误调 update_note_filepath
+    st2 = load_mount_state(zk_dir)
+    assert st2 is not None
+    assert sorted(st2.files.keys()) == ["shared/b.md", "shared/c.md"]
+    assert st2.semantic_pending == []
+
+    # 3. 删除 shared/c.md 后同步：8001 必须从向量与 BM25 中彻底清除
+    (repo / "shared" / "c.md").unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "delete c")
+
+    store.deleted_ids.clear()
+    rep3 = execute_mount_sync(
+        entry, no_pull=True, kb_root=kb_root, vector_store=store, bm25_index=bm25
+    )
+    assert rep3.removed == 1
+    assert store.deleted_ids == ["8001"]
+    assert "8001" not in store.live

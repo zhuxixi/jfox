@@ -370,15 +370,22 @@ def mount_sync(
 
 
 def _remove_cache_tree(cache_root: Path) -> bool:
-    """安全删除本机受管缓存目录（兼容 Windows 下 .git/objects 只读文件清理）。"""
+    """安全删除本机受管缓存目录（兼容 Windows 下 .git/objects 只读文件清理，永不抛异常）。"""
     if not cache_root.exists():
         return False
 
     def _clear_readonly_and_retry(func: Any, path: str, _exc: Any) -> None:
+        # 仅对单参数删除操作补写权限后重试，避免 os.open 等多参数函数抛 TypeError
+        if func not in (os.unlink, os.remove, os.rmdir):
+            return
         try:
-            os.chmod(path, stat.S_IWRITE)
+            if os.name == "nt":
+                os.chmod(path, stat.S_IWRITE)
+            else:
+                mode = os.stat(path).st_mode
+                os.chmod(path, mode | stat.S_IWUSR)
             func(path)
-        except OSError:
+        except Exception:  # noqa: BLE001
             pass
 
     try:
@@ -386,7 +393,7 @@ def _remove_cache_tree(cache_root: Path) -> bool:
             shutil.rmtree(cache_root, onexc=_clear_readonly_and_retry)
         else:
             shutil.rmtree(cache_root, onerror=_clear_readonly_and_retry)
-    except OSError:
+    except Exception:  # noqa: BLE001
         pass
     return not cache_root.exists()
 
@@ -410,6 +417,7 @@ def mount_remove(
     # 仅清理受管本机缓存目录 ~/.zettelkasten/.mounts/<name>/（含远端 URL 克隆副本）
     # 绝不触碰用户本地外部源目录
     cache_root = _mount_cache_root(name)
+    cache_existed = cache_root.exists()
     cache_removed = _remove_cache_tree(cache_root)
 
     if json_out:
@@ -422,7 +430,16 @@ def mount_remove(
             }
         )
     else:
-        _console.print(
-            f"[green]✓[/green] Unmounted '{rich_escape(name)}' "
-            "(local cache cleaned; external source untouched)"
-        )
+        if cache_existed and not cache_removed:
+            _console.print(
+                f"[green]✓[/green] Unmounted '{rich_escape(name)}' (external source untouched)"
+            )
+            _console.print(
+                f"[yellow]⚠ Local cache could not be fully removed: "
+                f"{rich_escape(str(cache_root))}[/yellow]"
+            )
+        else:
+            _console.print(
+                f"[green]✓[/green] Unmounted '{rich_escape(name)}' "
+                "(local cache cleaned; external source untouched)"
+            )
