@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .search_engine import SearchMode
@@ -161,9 +162,11 @@ class RemoteSearchEngine:
         self,
         *,
         kb: Optional[str] = None,
+        kb_path: Optional[Path] = None,
         timeout: Optional[float] = None,
     ) -> None:
         self._kb_override = kb
+        self._kb_path = kb_path
         self._timeout_override = timeout
         self._local_engine: Any = None
         self.last_embed_warning: Optional[str] = None
@@ -174,9 +177,9 @@ class RemoteSearchEngine:
     def _resolve_kb(self) -> str:
         if self._kb_override is not None:
             return self._kb_override
-        from .config import config
+        from .config import current_kb_name
 
-        return config.base_dir.name
+        return current_kb_name()
 
     def _resolve_timeout(self) -> float:
         if self._timeout_override is not None:
@@ -197,9 +200,13 @@ class RemoteSearchEngine:
 
     # -- 回退 ------------------------------------------------------------
 
-    @staticmethod
-    def _build_local_engine() -> Any:
-        """构造本地引擎（A4：由调用方缓存，仅构造一次）。"""
+    def _build_local_engine(self) -> Any:
+        """构造本地引擎（A4：由调用方缓存，仅构造一次；有 kb_path 时绑定独立配置）。"""
+        if self._kb_path is not None:
+            from .search_engine import create_search_engine_for_kb
+
+            return create_search_engine_for_kb(self._kb_path)
+
         from .search_engine import HybridSearchEngine
 
         return HybridSearchEngine()

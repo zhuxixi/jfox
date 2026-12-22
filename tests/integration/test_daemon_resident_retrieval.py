@@ -382,9 +382,9 @@ class TestFallback:
 
 
 class TestKbMismatch:
-    """A9: a request for another KB gets 409 and falls back locally."""
+    """A9 (#609 -> #534): 已注册非默认库由 daemon 懒加载命中，未注册库仍返回 409 并本地回退。"""
 
-    def test_other_kb_falls_back_to_its_own_index(self, daemon_search):
+    def test_other_registered_kb_lazy_loads_in_daemon(self, daemon_search):
         from jfox import note as note_module
         from jfox.config import use_kb
         from jfox.global_config import DEFAULT_KB_PATH
@@ -415,24 +415,38 @@ class TestKbMismatch:
             served_before = _served(port)
             reset_search_engine()
 
-            # use_kb() 重置全部单例后重新探测：daemon 活着 → 引擎是 Remote 的，
-            # 但 /search 会因 KB 不匹配返回 409，客户端就地回退到目标 KB 的本地索引。
+            # #534：已注册非默认库由 daemon 多库常驻池懒加载并直接服务（200）。
             with use_kb("other"):
                 engine = get_search_engine()
                 assert type(engine).__name__ == "RemoteSearchEngine"
                 results = engine.search("exclusive", top_k=10, mode=SearchMode.KEYWORD)
                 assert (
-                    _served(port) == served_before
-                ), "KB mismatch should have fallen back locally, but the daemon was hit"
+                    _served(port) == served_before + 1
+                ), "registered non-default KB should be lazy-loaded and served by daemon"
 
             assert other_note_id in [
                 r["id"] for r in results
             ], "results did not come from the requested KB"
+            status_body = _get(f"http://127.0.0.1:{port}/search/status")
+            assert "other" in status_body.get("cached_kbs", [])
         finally:
             try:
                 manager.remove("other", delete_data=True)
             except Exception:  # noqa: BLE001 - 清理失败不能掩盖测试本身的失败
                 pass
+
+    def test_unregistered_kb_gets_409_and_falls_back_locally(self, daemon_search):
+        from jfox.search_remote import RemoteSearchEngine
+
+        port = daemon_search["port"]
+        served_before = _served(port)
+
+        engine = RemoteSearchEngine(kb="definitely_unregistered_kb")
+        results = engine.search("anything", top_k=5, mode=SearchMode.KEYWORD)
+        assert isinstance(results, list)
+        assert (
+            _served(port) == served_before
+        ), "unregistered KB should get 409 and fall back locally without bumping served count"
 
 
 class TestStatusEndpoint:

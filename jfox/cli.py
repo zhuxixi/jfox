@@ -1198,8 +1198,10 @@ def add(
         raise typer.Exit(1)
 
 
-def _format_search_json_item(item: Dict[str, Any]) -> Dict[str, Any]:
-    """构造 search --json 的单条结果项：保留 metadata 并提升 title/type 顶层快捷字段（#560）。"""
+def _format_search_json_item(
+    item: Dict[str, Any], *, kb_name: Optional[str] = None
+) -> Dict[str, Any]:
+    """构造 search --json 的单条结果项：保留 metadata，提升 title/type 并附来源 kb（#560 / #534）。"""
     formatted = dict(item)
     metadata = item.get("metadata")
     if isinstance(metadata, dict):
@@ -1207,6 +1209,8 @@ def _format_search_json_item(item: Dict[str, Any]) -> Dict[str, Any]:
             formatted["title"] = metadata["title"]
         if "type" not in formatted and "type" in metadata:
             formatted["type"] = metadata["type"]
+    if "kb" not in formatted and kb_name:
+        formatted["kb"] = kb_name
     return formatted
 
 
@@ -1218,8 +1222,9 @@ def _search_impl(
     search_mode: str,
     output_format: str,
     include_archived: bool = False,
+    kb_name: Optional[str] = None,
 ):
-    """搜索笔记的内部实现"""
+    """搜索笔记的内部实现（单库快路径）"""
     from .formatters import OutputFormatter
 
     # #519 显式语义入口：服务不可用 → 拒绝，不静默换 BM25
@@ -1243,11 +1248,13 @@ def _search_impl(
         include_archived=include_archived,
     )
 
-    formatted_results = [_format_search_json_item(r) for r in results]
+    resolved_kb = kb_name or config.base_dir.name
+    formatted_results = [_format_search_json_item(r, kb_name=resolved_kb) for r in results]
     result = {
         "query": query,
         "mode": search_mode,
         "include_archived": include_archived,
+        "kbs": [resolved_kb],
         "total": len(formatted_results),
         "results": formatted_results,
     }
@@ -1315,7 +1322,7 @@ def _search_impl(
                 n = note_module.load_note_by_id(note_id)
                 if n and n.filepath:
                     paths.append({"filepath": n.filepath})
-        console.print(OutputFormatter.to_paths(paths, key="filepath"))
+        print(OutputFormatter.to_paths(paths, key="filepath"))
     else:
         raise ValueError(f"Unsupported format: {output_format}")
 
@@ -1338,6 +1345,160 @@ def _search_impl(
         print(f"⚠ {engine.last_embed_warning}", file=sys.stderr)
 
 
+def _multi_kb_search_impl(
+    kbs: List[str],
+    kb_paths: Dict[str, Path],
+    query: str,
+    top: int,
+    note_type: Optional[str],
+    tags: Optional[List[str]],
+    search_mode: str,
+    output_format: str,
+    include_archived: bool = False,
+):
+    """跨知识库搜索实现（#534）：逐库检索 + RRF 融合 + 来源库渲染。"""
+    import sys
+
+    from .config import ZKConfig
+    from .formatters import OutputFormatter
+    from .multi_kb_search import execute_multi_kb_search, make_kb_searcher
+    from .search_engine import SearchMode
+
+    if search_mode == "semantic":
+        from .embedding_backend import is_embedding_service_available
+
+        if not is_embedding_service_available():
+            _print_embed_refusal(output_format, "语义检索")
+            raise typer.Exit(1)
+
+    mode_map = {
+        "hybrid": SearchMode.HYBRID,
+        "semantic": SearchMode.SEMANTIC,
+        "keyword": SearchMode.KEYWORD,
+    }
+    mode_enum = mode_map.get(search_mode.lower(), SearchMode.HYBRID)
+
+    kb_searcher = make_kb_searcher(
+        kb_paths=kb_paths,
+        query=query,
+        mode=mode_enum,
+        note_type=note_type,
+        tags=tags,
+        include_archived=include_archived,
+    )
+    outcome = execute_multi_kb_search(kbs, top_k=top, kb_searcher=kb_searcher)
+
+    formatted_results = [_format_search_json_item(r, kb_name=r.get("kb")) for r in outcome.results]
+    result: Dict[str, Any] = {
+        "query": query,
+        "mode": search_mode,
+        "include_archived": include_archived,
+        "kbs": outcome.kbs,
+        "total": len(formatted_results),
+        "results": formatted_results,
+    }
+    if outcome.kb_errors:
+        result["kb_errors"] = outcome.kb_errors
+
+    if output_format == "json":
+        warnings: List[Dict[str, Any]] = []
+        for kb_name, msg in outcome.embed_warnings.items():
+            warnings.append({"code": "embed_unavailable", "kb": kb_name, "message": msg})
+        for kb_name, msg in outcome.dimension_warnings.items():
+            warnings.append({"code": "dimension_mismatch", "kb": kb_name, "message": msg})
+        for kb_name, err in outcome.kb_errors.items():
+            warnings.append({"code": "kb_search_error", "kb": kb_name, "message": err})
+        if warnings:
+            result["warnings"] = warnings
+        print(OutputFormatter.to_json({"success": True, **result}))
+    elif output_format == "table":
+        from rich.markup import escape as rich_escape
+
+        mode_display = {
+            "hybrid": "Hybrid (BM25 + Semantic)",
+            "semantic": "Semantic",
+            "keyword": "Keyword (BM25)",
+        }.get(search_mode, search_mode)
+
+        console.print(f"[bold]Query:[/bold] {rich_escape(query)}")
+        console.print(f"[bold]Mode:[/bold] {mode_display}")
+        console.print(f"[bold]KBs:[/bold] {rich_escape(', '.join(outcome.kbs))}")
+        console.print(f"[bold]Results:[/bold] {len(outcome.results)}\n")
+
+        for i, r in enumerate(outcome.results, 1):
+            score = r.get("score", 0)
+            mode_badge = r.get("search_mode", "")
+            badge = ""
+            if mode_badge == "semantic":
+                badge = " [cyan]S[/cyan]"
+            elif mode_badge == "keyword":
+                badge = " [yellow]K[/yellow]"
+            kb_val = r.get("kb", "")
+            kb_badge = f" [magenta]\\[{rich_escape(kb_val)}][/magenta]" if kb_val else ""
+            title = rich_escape(str((r.get("metadata") or {}).get("title", "Untitled")))
+            snippet = rich_escape(str((r.get("document") or "")[:100]))
+
+            console.print(f"{i}. [{score:.3f}]{badge}{kb_badge} {title}")
+            console.print(f"   {snippet}...")
+            console.print()
+
+        seen_embed: set[str] = set()
+        for kb_name, msg in outcome.embed_warnings.items():
+            if msg not in seen_embed:
+                seen_embed.add(msg)
+                console.print(f"[yellow]⚠ {rich_escape(msg)}[/yellow]")
+        for kb_name, msg in outcome.dimension_warnings.items():
+            console.print(f"[yellow]⚠ \\[{rich_escape(kb_name)}] {rich_escape(msg)}[/yellow]")
+        for kb_name, err in outcome.kb_errors.items():
+            console.print(
+                f"[yellow]⚠ KB '{rich_escape(kb_name)}' 检索失败（已跳过）: {rich_escape(err)}[/yellow]"
+            )
+    elif output_format == "csv":
+        flat_results = []
+        for r in outcome.results:
+            meta = r.get("metadata") or {}
+            flat_results.append(
+                {
+                    "kb": r.get("kb", ""),
+                    "id": r.get("id", ""),
+                    "title": meta.get("title", ""),
+                    "type": meta.get("type", ""),
+                    "score": r.get("score", 0),
+                    "search_mode": r.get("search_mode", ""),
+                }
+            )
+        print(
+            OutputFormatter.to_csv(
+                flat_results, headers=["kb", "id", "title", "type", "score", "search_mode"]
+            )
+        )
+    elif output_format == "yaml":
+        print(OutputFormatter.to_yaml(result))
+    elif output_format == "paths":
+        from . import note as note_module
+
+        paths = []
+        for r in outcome.results:
+            note_id = r.get("id")
+            res_kb = r.get("kb")
+            kb_path = kb_paths.get(res_kb) if res_kb else None
+            if note_id and kb_path is not None:
+                n = note_module.load_note_by_id(note_id, cfg=ZKConfig.for_kb(kb_path))
+                if n and n.filepath:
+                    paths.append({"filepath": n.filepath})
+        print(OutputFormatter.to_paths(paths, key="filepath"))
+    else:
+        raise ValueError(f"Unsupported format: {output_format}")
+
+    if output_format not in ("json", "table"):
+        for kb_name, msg in outcome.dimension_warnings.items():
+            print(f"⚠ [{kb_name}] {msg}", file=sys.stderr)
+        for kb_name, msg in outcome.embed_warnings.items():
+            print(f"⚠ [{kb_name}] {msg}", file=sys.stderr)
+        for kb_name, err in outcome.kb_errors.items():
+            print(f"⚠ [{kb_name}] {err}", file=sys.stderr)
+
+
 @app.command()
 def search(
     query: str = typer.Argument(..., help="搜索查询"),
@@ -1354,7 +1515,10 @@ def search(
     ),
     json_output: bool = typer.Option(False, "--json/--no-json", help="JSON 输出（向后兼容）"),
     include_archived: bool = typer.Option(False, "--include-archived", help="搜索时包含已归档笔记"),
-    kb: Optional[str] = typer.Option(None, "--kb", "-k", help="目标知识库名称"),
+    kb: Optional[List[str]] = typer.Option(
+        None, "--kb", "-k", help="目标知识库名称（支持逗号分隔或多次传入以跨库检索）"
+    ),
+    all_kb: bool = typer.Option(False, "--all-kb", help="检索所有已启用知识库（与 --kb 互斥）"),
 ):
     """
     搜索笔记
@@ -1364,11 +1528,16 @@ def search(
     - semantic: 纯语义搜索
     - keyword: 纯关键词搜索 (BM25)
 
+    支持跨知识库检索（#534）：
+    - --kb a,b 或 --kb a --kb b: 同时检索多个知识库并按 RRF 融合
+    - --all-kb: 检索所有 searchable=true 的已注册知识库
+
     已归档笔记默认不会出现在搜索结果中，可使用 --include-archived 包含。
 
     示例:
         jfox search "Python" --mode hybrid
-        jfox search "async await" --mode keyword --top 10
+        jfox search "async await" --kb default,private --top 10
+        jfox search "架构决策" --all-kb --json
     """
     try:
         # 向后兼容：如果指定了 --json，使用 json 格式
@@ -1376,9 +1545,78 @@ def search(
             output_format = "json"
 
         from .config import use_kb
+        from .kb_manager import get_kb_manager
+        from .multi_kb_search import parse_kb_spec
 
-        with use_kb(kb):
-            _search_impl(query, top, note_type, tags, search_mode, output_format, include_archived)
+        env_kb = os.environ.get("JFOX_KB", "").strip()
+        kb_mgr = get_kb_manager()
+        cfg_mgr = kb_mgr.config_manager
+        global_cfg = cfg_mgr.get_config()
+
+        # 默认无显式多库参数且默认范围仍为单库时，直通原有 use_kb(None) 路径以保证零回归
+        if not kb and not all_kb and not env_kb and global_cfg.search.default_scope == "default":
+            with use_kb(None):
+                _search_impl(
+                    query,
+                    top,
+                    note_type,
+                    tags,
+                    search_mode,
+                    output_format,
+                    include_archived,
+                    kb_name=global_cfg.default,
+                )
+            return
+
+        target_kbs = parse_kb_spec(
+            kb_options=kb,
+            all_kb=all_kb,
+            env_kb=env_kb or None,
+            default_scope=global_cfg.search.default_scope,
+            default_kb=global_cfg.default,
+            entries=global_cfg.knowledge_bases,
+        )
+
+        if len(target_kbs) == 1:
+            single_kb = target_kbs[0]
+            # 若仅来自 JFOX_KB 单库，传 None 交给 use_kb 保留既有环境提示语义
+            use_arg = (
+                None if (not kb and not all_kb and env_kb and "," not in env_kb) else single_kb
+            )
+            with use_kb(use_arg):
+                _search_impl(
+                    query,
+                    top,
+                    note_type,
+                    tags,
+                    search_mode,
+                    output_format,
+                    include_archived,
+                    kb_name=single_kb,
+                )
+            return
+
+        kb_paths: Dict[str, Path] = {}
+        for name in target_kbs:
+            path = cfg_mgr.get_kb_path(name)
+            if path is None:
+                raise ValueError(f"Knowledge base '{name}' not found")
+            kb_paths[name] = path
+
+        for name in target_kbs:
+            cfg_mgr.update_last_used(name)
+
+        _multi_kb_search_impl(
+            target_kbs,
+            kb_paths,
+            query,
+            top,
+            note_type,
+            tags,
+            search_mode,
+            output_format,
+            include_archived,
+        )
 
     except typer.Exit:
         # #519 拒绝路径的退出码需透传，否则会被下方 except Exception 二次包装

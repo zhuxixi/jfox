@@ -1236,7 +1236,8 @@ jfox search [OPTIONS] QUERY
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json / --no-json` | BOOL | no | `false` | — | no | yes |
 | `include_archived` | `--include-archived` | BOOL | no | `false` | — | no | yes |
-| `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
+| `kb` | `--kb, -k` | TEXT | no | — | — | yes | no |
+| `all_kb` | `--all-kb` | BOOL | no | `false` | — | no | yes |
 
 ## `jfox show`
 

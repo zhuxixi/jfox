@@ -67,17 +67,24 @@ def _load_model() -> None:
 
 
 def _maybe_init_search() -> None:
-    """安装常驻检索引擎（#609）。
+    """安装主默认库的常驻检索引擎（#609 / #534）。
 
-    失败不致命：/search 应答 503，客户端回退本地。
+    - 使用 current_kb_name() 统一解析主库注册名，与客户端 RemoteSearchEngine._resolve_kb()
+      共享同一键空间，避免注册名与目录名不一致时未命中或双载；
+    - 通过 create_search_engine_for_kb(..., shared_singletons=True) 经工厂构造，
+      复用全局 VectorStore/BM25Index 单例避免双 PersistentClient，同时显式绑定 cfg；
+    - 失败不致命：/search 应答 503，客户端回退本地。
     """
-    from ..config import config
-    from ..search_engine import HybridSearchEngine
+    from ..config import config, current_kb_name
+    from ..search_engine import create_search_engine_for_kb
     from . import search_holder
 
+    kb_path = config.base_dir
+    kb_name = current_kb_name()
+
     search_holder.init_daemon_search(
-        kb=config.base_dir.name,
-        engine_factory=HybridSearchEngine,
+        kb=kb_name,
+        engine_factory=lambda: create_search_engine_for_kb(kb_path, shared_singletons=True),
     )
 
 
@@ -635,27 +642,68 @@ def _is_chroma_handle_error(exc: BaseException) -> bool:
     return "does not exist" in str(exc).lower()
 
 
+def _resolve_registered_kb_path(kb_name: str):
+    """查询全局注册表解析目标知识库磁盘路径（未注册或路径不存在返回 None）。"""
+    from pathlib import Path
+
+    from ..global_config import get_global_config_manager
+
+    try:
+        mgr = get_global_config_manager()
+        mgr.reload()
+        kb_path = mgr.get_kb_path(kb_name)
+        if kb_path is None:
+            return None
+        resolved = Path(kb_path).expanduser()
+        return resolved if resolved.exists() else None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Daemon: 查询知识库 '%s' 注册路径失败: %s", kb_name, exc)
+        return None
+
+
 @app.post("/search")
 def search(req: SearchRequest):
-    """常驻检索端点（#609）。
+    """常驻检索端点（#609 / #534）。
 
-    引擎钉死在 daemon 启动时构造它的那个知识库；请求其他库得到 409，
-    客户端回退本地。
+    支持多库按需懒加载常驻池：
+    - 命中已缓存库直接使用；未命中时查全局注册表并按需构造独立绑定 cfg 的引擎；
+    - 未注册库返回 409 kb_mismatch；
+    - 若命中的是未显式绑定 _cfg 的旧式单例引擎且全局 live_kb 漂移，返回 409 防串库。
     """
     from ..config import config
-    from ..search_engine import SearchMode
+    from ..search_engine import SearchMode, create_search_engine_for_kb
     from . import search_holder
 
-    engine = search_holder.get_daemon_search()
-    if engine is None:
+    primary_engine = search_holder.get_daemon_search()
+    if primary_engine is None:
         raise HTTPException(status_code=503, detail="search_unavailable")
 
     daemon_kb = search_holder.get_daemon_search_kb()
-    # use_kb() 可能在进程内翻转全局 config（auto_summary/runner.py:647）；
-    # 那个窗口期常驻引擎会对错误的知识库解析笔记并以 200 返回 []——
-    # 正是 C4 禁止的失败。所以还要比对 LIVE kb。
     live_kb = config.base_dir.name
-    if req.kb != daemon_kb or live_kb != daemon_kb:
+
+    engine = search_holder.get_daemon_search_for_kb(req.kb)
+    if engine is None:
+        kb_path = _resolve_registered_kb_path(req.kb)
+        if kb_path is None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "kb_mismatch",
+                    "daemon_kb": daemon_kb,
+                    "requested_kb": req.kb,
+                    "live_kb": live_kb,
+                },
+            )
+        engine = search_holder.get_or_init_daemon_search(
+            kb=req.kb,
+            engine_factory=lambda: create_search_engine_for_kb(kb_path),
+        )
+        if engine is None:
+            raise HTTPException(status_code=503, detail="search_unavailable")
+
+    # 未显式绑定 _cfg 的引擎仍依赖进程级全局 config：若 use_kb() 临时翻转了 live_kb，
+    # 必须拒答 409 防串库（#609 C4）；显式绑定 _cfg 的独立引擎不受全局翻转影响。
+    if getattr(engine, "_cfg", None) is None and live_kb != req.kb:
         raise HTTPException(
             status_code=409,
             detail={
@@ -729,7 +777,7 @@ def search(req: SearchRequest):
         "results": results,
         "embed_warning": engine.last_embed_warning,
         "dimension_warning": getattr(engine, "last_dimension_warning", None),
-        "kb": daemon_kb,
+        "kb": req.kb,
         "engine": "daemon",
     }
 
@@ -749,6 +797,7 @@ def search_status():
         return {
             "ready": False,
             "kb": None,
+            "cached_kbs": [],
             "bm25_docs": 0,
             "chroma_count": 0,
             "model": None,
@@ -769,6 +818,7 @@ def search_status():
     return {
         "ready": True,
         "kb": search_holder.get_daemon_search_kb(),
+        "cached_kbs": search_holder.list_cached_kbs(),
         "bm25_docs": bm25_docs,
         "chroma_count": chroma_count,
         "model": _backend.model_name if _backend is not None else None,
