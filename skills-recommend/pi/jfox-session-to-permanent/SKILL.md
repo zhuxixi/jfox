@@ -35,9 +35,13 @@ permanent 和 session 的本质要分清：**session 记「行为历史」**（�
 ## 前置条件
 
 - 知识库已初始化（`jfox init`）。未初始化时，提示用户先调用 `jfox-common` 技能创建。
-- 默认写入**默认知识库**，下文命令一律不带 `--kb`（与原 #365 的去重需求一致）。如需写到别的知识库，按 `jfox-common` §4.1 的 `--kb` 约定显式指定。
+- **多知识库显式路由原则（#694）**：
+  - **不硬编码 `"default"`，也不在写作流程中调用 `jfox kb switch`**（多终端并发会话下切换全局 `current` 会互相劫持；且不同机器的 `current` 未必叫 `default`，如公司电脑可能指向工作库）。
+  - Step 1 先跑 `jfox kb list --json` 获取本机 `current`（非只读、非测试库时作为默认兜底库 `<default_kb>`）与全部本地可写库（过滤 `readonly: true` 的只读挂载库）。
+  - **单库环境**（仅 1 个可写库）：沿用精简展示，仍可显式传 `--kb <default_kb>` 防止外部劫持 `current`。
+  - **多库环境**（可写库 ≥ 2）：为每条候选独立预判 `<target_kb>`，在 Step 4 审阅卡片中展示目标库，所有落库、库内去重/补链与 MOC 挂载命令**一律显式传递 `--kb <target_kb>`**；只读挂载库永不作为写入、编辑或 MOC 挂载目标。
 
-> 本技能复用 `jfox-common` §4.1 的共享约定（`--kb` / `--json` / `--content-file`），下文示例统一使用 `--json` 简写。
+> 本技能复用 `jfox-common` §4.1 的共享约定（`--kb` / `--json` / `--content-file`），下文示例统一使用 `--json` 简写；涉及目标库的参数用 `<target_kb>` 占位，单库环境下即本机 `<default_kb>`。
 
 ## 五步流程
 
@@ -64,42 +68,60 @@ permanent 和 session 的本质要分清：**session 记「行为历史」**（�
 
 > 为什么连项目特定事实都要记：充足且准确的现状描述，是你审视全局、挖掘潜在待办的基础。比如「这里加了个脚本，后续可能挪走」——当前脚本在这个位置就是一条有价值的现状，日后审视时能据此判断是否该整理。permanent 笔记越能完整描述你的所有事实和现状，jfox 就越能帮你发现「该做但还没做的事」。
 
-把筛选结果列成候选清单给用户看一眼（这一步只是预告，草稿还没生成；候选多于 5 条时分批，规则见 Step 4）：
+**发现可写库与目标库预判（多库路由，#694）**：
+
+提取候选后，先执行一次 `jfox kb list --json` 获取本机全部知识库与当前指针 `current`：
+
+```bash
+jfox kb list --json
+```
+
+- **过滤只读挂载库**：凡是条目包含 `"readonly": true` 的均为只读挂载库，只参与 Step 2 的跨库检索参考，**绝不纳入可写目标库清单**。
+- **校验本机兜底库 `<default_kb>`**：取 `current` 作为本机默认兜底库（不硬编码 `"default"`，兼容公司电脑将 `current` 设为非 `default` 主力库的场景）。若 `current` 不在可写库清单中，或名称以测试库前缀 `test_`/`zk_test_` 开头，**不得当作兜底库**，应立即停止并向用户报告异常。
+- **单库快速路径**：可写库仅有 1 个时，所有候选直接绑定 `<default_kb>`，后续审阅保持精简展示。
+- **多库按条预判（可写库 ≥ 2）**：允许同一批 5 条候选分流到不同目标库，按以下优先级为每条候选独立预判 `<target_kb>`：
+  1. **显式规则优先**：用户本会话指定，或当前仓库 / 全局 `AGENTS.md` 中的知识库路由约定；
+  2. **语义与上下文匹配**：对照各可写库的 `description` 与当前仓库/主题上下文匹配（如纯 JFox 研发架构笔记路由到 `jfox`，其余通用/本机运维路由到 `<default_kb>`）；
+  3. **保守兜底**：拿不准归属时回退本机 `<default_kb>`，并在 Step 4 审阅卡片中注明备选库供用户改判（同时禁止该条进入 Step 3.5 自动档）。
+
+把筛选结果列成候选清单给用户看一眼（这一步只是预告，草稿还没生成；候选多于 5 条时分批，规则见 Step 4；多库环境下顺带标出每条的预判目标库）：
 
 ```
 候选知识点（N 条，N>5 时本次将分 ⌈N/5⌉ 批过）：
-1. [现状] scripts/foo.sh 当前位于 X，用途是 Y，后续可能挪到 Z
-2. [ADR] 某模块为何采用方案 A 而非 B，当前决策已落定
-3. [工具用法] jfox suggest-links 的阈值含义与误命中坑
+1. [现状 → jfox] scripts/foo.sh 当前位于 X，用途是 Y，后续可能挪到 Z
+2. [ADR → <default_kb>] 某模块为何采用方案 A 而非 B，当前决策已落定
+3. [工具用法 → jfox] jfox suggest-links 的阈值含义与误命中坑
 ```
 
 ### Step 2: 强制去重（硬约束）
 
 对每条候选知识点，**先查知识库里有没有**，没记录过的才进入起草。这一步防止重复造笔记——已有的就跳过或标记为「补充」。
 
-每条候选跑两个命令，互补使用：
+每条候选跑两个命令，**跨库防重、库内补链**：
 
 ```bash
-# 1. 关键词搜已有 permanent（找「讲同一件事」的笔记）
-jfox search "<知识点关键词>" --type permanent --json
+# 1. 跨库搜已有 permanent（--all-kb 防跨库重复造笔记；单库环境等价查本库）
+jfox search "<知识点关键词>" --type permanent --all-kb --json
 
-# 2. 语义找关联笔记（找「讲相关概念」的笔记，供起草时嵌入 wiki link）
-jfox suggest-links "<知识点一句话摘要>" --json   # 阈值默认 ≥ 0.6
+# 2. 在目标库内语义找关联笔记与 MOC 信号（严限 --kb <target_kb>，禁止跨库 [[...]] 与跨库挂 MOC）
+jfox suggest-links "<知识点一句话摘要>" --kb <target_kb> --json   # 阈值默认 ≥ 0.6
 ```
 
 > `suggest-links` 返回两类分数（`match_type` 字段区分）：`semantic` 是 cosine 语义相似度，`keyword` 是关键词重合率合成分（0.3–0.6）。**两个量纲不可直接比较**，`score` 仅在同类型内可比；cosine 在本库中普遍偏高（无关笔记也可达 0.55–0.68），`0.6` 只能当噪声地板、不等于强相关——应按排序取 top-N 并看 `match_type`，不要只看绝对分。关键词分支的准入线是 `threshold × 0.5`；语义分支的阈值就是 `threshold`。
 
-按搜出来的结果给每条候选分三类：
+按搜出来的结果给每条候选分三类（多库命中时结合 `hit.kb` 与 `hit.readonly` 处置）：
 
 | 查询结果 | 判定 | 处置 |
 |---------|------|------|
-| 已有 permanent 完整覆盖该知识点 | **已覆盖** | 跳过，不重复造 |
-| 已有 permanent 讲了相关主题，但这条是新增量 | **可补充** | 标记，起草时准备用 `jfox edit` 追加到那条已有笔记 |
+| 同目标库已有 permanent 完整覆盖该知识点 | **已覆盖** | 跳过，不重复造 |
+| 同目标库已有 permanent 讲了相关主题，但这条是新增量 | **可补充** | 标记，起草时准备用 `jfox edit --kb <target_kb>` 追加到那条已有笔记 |
+| 其他**可写库**已有同类/重叠 permanent（`hit.kb != target_kb` 且非只读） | **跨库已存在** | 在审阅卡片标出 `hit.kb` 与标题，由用户决定跳过、切换目标库为 `hit.kb` 做补充，还是确认独立记录（不得静默跨库 edit 或写跨库 `[[...]]`） |
+| 仅**只读挂载库**命中（`hit.readonly: true`） | **只读参考** | 只读库不可编辑且不可建立跨库 `[[...]]`；若本机需独立沉淀则按「未记录」起草并注明仅参考远端 |
 | 没找到对应 permanent | **未记录** | 进入 Step 3 起草新笔记 |
 
-**记录本步基线快照（#528）**：在本步开始时顺手记录本地时间戳（`date +%Y-%m-%dT%H:%M:%S`，与 frontmatter 中 `created`/`updated` 的本地时间口径一致）并快照一份最近创建的 permanent 列表 ID（`jfox list --type permanent --limit 10 --json`），供 Step 5 落库前与同命令结果做 ID diff——Step 2 到 Step 5 之间隔着起草与等用户回复（分钟级窗口），并发运行的其他会话可能在此期间新建同类或主题相邻的 permanent 笔记。
+**记录本步基线快照（#528）**：在本步开始时顺手记录本地时间戳（`date +%Y-%m-%dT%H:%M:%S`，与 frontmatter 中 `created`/`updated` 的本地时间口径一致），并对本批涉及的每个 `<target_kb>` 分别快照一份最近创建的 permanent 列表 ID（`jfox list --type permanent --limit 10 --kb <target_kb> --json`，单库只跑 1 次），供 Step 5 落库前与同命令结果做 ID diff——Step 2 到 Step 5 之间隔着起草与等用户回复（分钟级窗口），并发运行的其他会话可能在此期间新建同类或主题相邻的 permanent 笔记。
 
-**MOC 候选信号（顺带采集）**：查看 suggest-links 结果里的 `type` 字段——`type: structure` 的条目是 MOC（主题地图）候选信号。按 MOC ID 去重，保留标题和 score，记到对应候选名下；归档 structure 不会出现在默认结果里，无法确认状态的不当作信号。本步只采集信号，不自动挂载，也不改变上面的去重判定。
+**MOC 候选信号（顺带采集）**：查看 `suggest-links --kb <target_kb>` 结果里的 `type` 字段——`type: structure` 的条目是**该目标库内**的 MOC（主题地图）候选信号。按 MOC ID 去重，保留标题和 score，记到对应候选名下；归档 structure 不会出现在默认结果里，无法确认状态的不当作信号；**绝不把其他库的 MOC 当作本条候选的挂载信号**。本步只采集信号，不自动挂载，也不改变上面的去重判定。
 
 > **别只信 `suggest-links`**：它既会按关键词误命中，也会漏掉语义相近的笔记（语义分支 #583 已修，关键词误命中仍需人工复核；参见 `jfox-promote` §6 的已知坑）。关键词搜（`jfox search`）和语义搜（`suggest-links`）要一起看，拿不准时手动按概念补查一次。
 >
@@ -154,7 +176,7 @@ jfox suggest-links "<知识点一句话摘要>" --json   # 阈值默认 ≥ 0.6
 4. **句子要完整，别过度缩写**：别丢主语丢动词丢助词（「阈值放宽到 0.4」「全良性」）。写完整句子，宁可多两个字。精简是删掉不重要的信息，不是把句子压成电报。
 5. **表格是对比工具，不是结论的替代品**：表格适合放同类项横向对比，表上方必须有一句话总结你看完表想让读者记住的结论。逻辑主线永远用文字承载。
 
-**嵌入 wiki links**：把 Step 2 查到的关联笔记用 `[[精确标题]]` 嵌进正文（wiki link 必须精确匹配目标笔记标题，短链会悬空——见 `jfox-promote` §6）。
+**嵌入 wiki links**：把 Step 2 在**同一目标库 `<target_kb>`** 内查到的关联笔记用 `[[精确标题]]` 嵌进正文（wiki link 必须精确匹配目标库内笔记标题，严禁跨库引用其他库或只读挂载库的笔记，短链或跨库链会悬空——见 `jfox-promote` §6）。
 
 ### Step 3.5: 高确信度闸门（默认关，仅当用户会话内授权时启用）
 
@@ -165,10 +187,10 @@ jfox suggest-links "<知识点一句话摘要>" --json   # 阈值默认 ≥ 0.6
 | 信号 | 判定标准 | 失败时 |
 |------|----------|--------|
 | S1 证据锚点 | 每条核心事实有出处：文件路径类事实用 `test -e <path>` 实测存在；命令类须本会话实际执行过；issue/PR 号真实可查；用户原话会话中有 | 降人工档 |
-| S2 去重余量 | ① `jfox search --type permanent` 无「已覆盖」命中；② 追加 `jfox similarity check --title "<草稿标题>" --content-file <草稿正文文件> --json`：`verdict=new` 通过；`gray` 灰色区降人工；`covered` 降人工并按「可补充/已覆盖」走原流程；`unavailable` / 命令不存在 / 无 verdict 字段 / 非零退出 = 信号缺失 → 降人工（fail-closed，不得退回 0.5/0.65）；分位阈值由 `jfox similarity stats` 暴露，初始 20/90（#586 dogfood 校准）；③ 补查 `jfox search --type candidate` 无同主题 pending；④ 落库前重跑一次 `jfox similarity check`（防并行会话窗口，基线有缓存） | 灰色区/异常降人工 |
+| S2 去重余量 | ① `jfox search --type permanent --all-kb` 无「已覆盖」或跨库重叠命中；② 追加 `jfox similarity check --kb <target_kb> --title "<草稿标题>" --content-file <草稿正文文件> --json`：`verdict=new` 通过；`gray` 灰色区降人工；`covered` 降人工并按「可补充/已覆盖」走原流程；`unavailable` / 命令不存在 / 无 verdict 字段 / 非零退出 = 信号缺失 → 降人工（fail-closed，不得退回 0.5/0.65）；分位阈值由 `jfox similarity stats --kb <target_kb>` 暴露，初始 20/90（#586 dogfood 校准）；③ 补查 `jfox search --type candidate --kb <target_kb>` 无同主题 pending；④ 落库前重跑一次 `jfox similarity check`（带 `--kb <target_kb>`，防并行会话窗口，基线有缓存） | 灰色区/异常降人工 |
 | S3 类型白名单 | 仅放行：现状快照（文件/脚本/配置位置）、工具/命令用法、已发生且可验证的事实。排除：ADR/决策、偏好、推测、待办、概念解释、冲突信息——**S3 排除 ≠ 不沉淀**，这些照常提炼并走 Step 4 人工确认，只是不进自动档 | 降人工档 |
 | S4 只新增不覆盖 | 仅 `jfox add` 新笔记可自动；`jfox edit` 追加存量一律人工 | edit 类永远人工 |
-| S5 fail-closed | 任一通道退化/异常/拿不准 → 降人工。检测动作：跑 `jfox daemon status` 确认 embedding daemon 在跑；抽查 `jfox search --json` 结果的 `search_mode` 是否全为 `keyword`（健康态为 `hybrid`）。注意：`--json` 的 `warnings` 仅在组件缺失时写入，「成功且无 warnings」≠ 通道健康 | 降人工档 |
+| S5 fail-closed | 任一通道退化/异常/拿不准 → 降人工。检测动作：跑 `jfox daemon status` 确认 embedding daemon 在跑；抽查 `jfox search --json` 结果的 `search_mode` 是否全为 `keyword`（健康态为 `hybrid`）；**多库模式下若 `<target_kb>` 存在路由歧义（无法由显式规则或唯一匹配的库描述确定）或命中测试库/只读库，必须降回 Step 4 人工确认**。注意：`--json` 的 `warnings` 仅在组件缺失时写入，「成功且无 warnings」≠ 通道健康 | 降人工档 |
 
 三级分流：
 
@@ -188,20 +210,22 @@ jfox suggest-links "<知识点一句话摘要>" --json   # 阈值默认 ≥ 0.6
 
 **分批审阅规则**：候选分批过，**每批最多 5 条**。会话短、候选只有 1–2 条就一批过完；候选超过 5 条时，第一批只取 5 条走完 Step 2–5，落库后再回到 Step 1–2 处理剩余候选、启动第二批……直到某一批不足 5 条（即没有额外可记的知识了）才算挖完结束。这样避免一次甩出十几条草稿把用户淹没，也让用户能逐批消化。
 
-展示格式（每批最多 5 条，让用户一眼看到去重结论和草稿内容）：
+展示格式（每批最多 5 条，让用户一眼看到去重结论、目标库与草稿内容；**多库环境下必须逐条展示 `目标库` 行与预判依据**，单库环境可省略）：
 
 ```
 本次拟沉淀 2 条 permanent：
 
 【1】新笔记：jfox suggest-links 的阈值含义与误命中坑
-去重：未记录（search 无命中；suggest-links 最近的相关笔记是 [[ChromaDB 索引重建]]）
+目标库：jfox（依据：JFox 检索机制，匹配库描述「JFox 项目研发与架构知识库」）
+去重：未记录（--all-kb 无覆盖；jfox 库内关联 [[ChromaDB 索引重建]]）
 草稿：
 ---
 <完整草稿正文>
 ---
 
 【2】补充到已有笔记：ChromaDB "Error finding id" 排查
-去重：可补充（已有 [[ChromaDB 索引重建]]，本条补「多进程并发触发」这个新增量）
+目标库：<default_kb>（依据：通用排查经验，匹配已有笔记所在库）
+去重：可补充（<default_kb> 已有 [[ChromaDB 索引重建]]，本条补「多进程并发触发」这个新增量）
 追加内容：
 ---
 <要追加的段落>
@@ -255,8 +279,9 @@ question(
 
 - **全部写入** → 直接进 Step 5 落库。
 - **跳过某条** → 列出本批每条草稿（「编号 + 标题」）让用户选要跳过的条目：支持多选的宿主（如 Antigravity 的 `ask_question`，设 `is_multi_select: true`）一次勾选全部要跳过的条目；仅支持单选的宿主（如 Pi 的 `question`）则重复追问直到用户选「不再跳过」。其余照常写入。
-- **改某条** → 列出草稿让用户选要改的编号，按反馈改完、重新展示该条草稿，再回到本选择题。
-- **其他**（含 Antigravity UI 自带的「其他」输入） → 选项覆盖不了的场景（混合处置、想调整标题/标签、临时改主意等），按用户自由说明处置，处置完再回到本选择题收尾。
+- **改某条** → 列出草稿让用户选要改的编号（支持修改正文、标题、标签或**改目标库**），按反馈改完、重新展示该条草稿，再回到本选择题。
+  - **改目标库联动硬约束**：用户把某条草稿从库 A 改为可写库 B（严禁改为 `readonly: true` 只读挂载库）后，**必须以新目标库 B 重跑 `jfox suggest-links "<摘要>" --kb B --json` 与基线快照**，移除正文里只属于库 A 的 `[[...]]` 并按库 B 重新补链与采集 MOC 信号，重新展示草稿后再次确认，不得直接沿用旧草稿落库。
+- **其他**（含 Antigravity UI 自带的「其他」输入） → 选项覆盖不了的场景（混合处置、批量改目标库、想调整标题/标签、临时改主意等），按用户自由说明处置，处置完再回到本选择题收尾。
 - 用户对某条明确说「不要了」→ 等同跳过，不写入；若本批全部被跳过/否决 → 不写入任何内容，按「错误处理」结束。
 
 **MOC 归属确认（仅「新笔记」候选）**
@@ -268,9 +293,9 @@ question(
   - **支持多选的宿主（如 Antigravity 的 `ask_question`，设 `is_multi_select: true`）**：对每条新笔记一次列出所有信号 MOC（含标题、ID 和 score）以及「不挂」，用户一次勾选全部目标 MOC，无需循环追问；选择「不挂」或未勾选任何 MOC 时不挂载。
   - **仅支持单选的宿主（如 Pi 的 `question`）**：追问「挂到哪个 MOC？」（`label` 用标题，`description` 带 ID 和 score，附「不挂」）；选了 MOC 就再追问「继续挂到其他 MOC 吗？」，直到用户选完。
   - **无选择题工具的宿主**：用纯文本列出候选 MOC（标题 + ID + score）并请用户回复编号或「不挂」。
-- 手动指定路径保留：用户通过「其他」输入 MOC ID 后，先用 `jfox show <MOC_ID> --json` 核对是未归档的 structure，无效就重新询问或选「不挂」。
+- 手动指定路径保留：用户通过「其他」输入 MOC ID 后，先用 `jfox show <MOC_ID> --kb <target_kb> --json` 核对是**该笔记同一目标库内**未归档的 structure，无效或跨库就重新询问或选「不挂」。
 - 每条新笔记独立确认，允许不同笔记挂不同 MOC；不要把一次选择套用到整批。
-- 用户改过新笔记草稿的，必须对最终草稿重新跑 suggest-links 采集 MOC 信号，不能复用修改前的结果。
+- 用户改过新笔记草稿或改过目标库的，必须对最终草稿与最终目标库重新跑 `suggest-links --kb <target_kb>` 采集 MOC 信号，不能复用修改前的结果。
 
 一批落库后，若仍有剩余候选，继续下一批同样按当前宿主交互工具确认（Antigravity 用 `ask_question`，Pi 用 `question`，无工具则纯文本询问）：
 
@@ -302,80 +327,84 @@ question(
 
 ### Step 5: 落库
 
-**落库前核对当前知识库**：执行任何 `jfox add` / `jfox edit` 前，先跑 `jfox kb current --json` 确认 `name` 是预期库（默认 `default`）。不符则停止写入并报告，不得继续写（并发测试或其他会话可能劫持 current 指针，见 jfox #584）；确认后再继续。
+**落库前核对目标库可写性与显式路由（#584 / #694）**：
+
+- 确认每条待写入笔记的 `<target_kb>` 在 Step 1 得到的本地可写库清单内（非 `readonly: true` 只读挂载库），且不以测试库前缀 `test_`/`zk_test_` 开头；若任一条件不符，**停止写入并报告**。
+- **严禁调用 `jfox kb switch`**：所有写入、复核与 MOC 挂载命令一律显式传递 `--kb <target_kb>`，从而完全不受其他并发会话改动全局 `current` 指针的影响。
+- 每次 `jfox add` / `jfox edit` 返回 JSON 后，核对响应的 `kb` 字段等于预期 `<target_kb>`，且无 `kb_warning` 或 `code: "kb_readonly"`；若异常立即停止并向用户报告。
 
 **落库前二次轻复核（人工确认路径，防并发去重过期，#528）**：用户确认后、执行每条 `jfox add` / `jfox edit` 之前，把 Step 2→5 的竞态窗口压缩到单次查询耗时：
 
 ```bash
-# 1. 对本条待写入笔记重跑一次关键词+混合搜索（覆盖并发新建与并发 edit 改写）
-jfox search "<标题或核心关键词>" --type permanent --json
+# 1. 对本条待写入笔记重跑一次跨库关键词+混合搜索（覆盖并发新建与并发 edit 改写）
+jfox search "<标题或核心关键词>" --type permanent --all-kb --json
 
-# 2. 复查最近创建的 permanent（按 ID 倒序取最新 10 条），与 Step 2 同命令快照做 ID diff
+# 2. 复查目标库最近创建的 permanent（按 ID 倒序取最新 10 条），与 Step 2 同库基线快照做 ID diff
 #    补抓主题相邻但相似度 < 0.6 的并发新建笔记（created/updated 仅作辅助核对）
-jfox list --type permanent --limit 10 --json
+jfox list --type permanent --limit 10 --kb <target_kb> --json
 ```
 
-- **排除本会话自身写入**：记下本会话在 Step 5 每次 `jfox add` 返回的新 ID 与 `jfox edit` 过的目标 ID（及最近一次自身修改该笔记的时刻）；做 ID diff 或核对 `updated` 时排除本会话自身写入，避免同批第 2 条起误拦自己刚落库的笔记（单批最多 5 条，切下一批会回 Step 2 重拍基线）。
-- 排除本会话自身写入后，若 ID diff 发现**非本会话新建**且与本条草稿**同主题/部分重叠**的 permanent，或 `jfox search` 命中 Step 2 之后非本会话新增/改写的同主题/部分重叠 permanent → **暂停写入该条**，向用户报告新出现的笔记 ID、标题与重叠点，由用户决定跳过、`jfox edit` 合并，还是收窄范围并用 `[[精确标题]]` 互联；**不得静默重复落库**。
+- **排除本会话自身写入**：记下本会话在 Step 5 每次 `jfox add` 返回的新 ID（含所属库）与 `jfox edit` 过的目标 ID（及最近一次自身修改该笔记的时刻）；做 ID diff 或核对 `updated` 时排除本会话自身写入，避免同批第 2 条起误拦自己刚落库的笔记（单批最多 5 条，切下一批会回 Step 2 重拍基线）。
+- 排除本会话自身写入后，若 ID diff 发现**非本会话新建**且与本条草稿**同主题/部分重叠**的 permanent，或 `jfox search` 命中 Step 2 之后非本会话新增/改写的同主题/部分重叠 permanent → **暂停写入该条**，向用户报告新出现的笔记 ID、所属库、标题与重叠点，由用户决定跳过、`jfox edit` 合并，还是收窄范围并用 `[[精确标题]]` 互联；**不得静默重复落库**。
 - 新笔记 `jfox add` **默认不传 `--force`**（保留 #383 服务端防重闸门）；若返回 `skipped: duplicate`，停止该条并向用户报告命中的既有笔记 ID。
-- 补充已有笔记（`jfox edit`）前，用 `jfox show <已有笔记_id> --json` 核对 `updated` 是否晚于 Step 2 基线本地时间（或本会话最近一次修改该笔记的时刻；`jfox list` 按 ID 倒序，不会把并发 edit 的旧笔记顶到前 10，因此并发追加由第 1 步 `search` 与本步 `show` 兜底）——排除本会话自身写入后若仍有其他会话写入的变更，先向用户说明再决定是否继续追加。
+- 补充已有笔记（`jfox edit`）前，用 `jfox show <已有笔记_id> --kb <target_kb> --json` 核对 `updated` 是否晚于 Step 2 基线本地时间（或本会话最近一次修改该笔记的时刻；`jfox list` 按 ID 倒序，不会把并发 edit 的旧笔记顶到前 10，因此并发追加由第 1 步 `search` 与本步 `show` 兜底）——排除本会话自身写入后若仍有其他会话写入的变更，先向用户说明再决定是否继续追加。
 
-用户确认并复核通过后再执行写入。**新笔记**用 `jfox add`，**补充已有笔记**用 `jfox edit` 追加。
+用户确认并复核通过后再执行写入。**新笔记**用 `jfox add --kb <target_kb>`，**补充已有笔记**用 `jfox edit --kb <target_kb>` 追加。
 
 ```bash
-# 新笔记：内容含 [[wiki links]]，类型 permanent
+# 新笔记：内容含目标库内 [[wiki links]]，类型 permanent，显式传 --kb
 jfox add "<包含 [[links]] 的草稿>" --title "<标题>" --type permanent \
-  --tag <tag1> --tag <tag2> --json
+  --kb <target_kb> --tag <tag1> --tag <tag2> --json
 
 # 长内容或含特殊字符，用 --content-file
 cat > /tmp/note-draft.md << 'EOF'
 <草稿正文>
 EOF
 jfox add --content-file /tmp/note-draft.md --title "<标题>" --type permanent \
-  --tag <tag1> --json
+  --kb <target_kb> --tag <tag1> --json
 
-# 补充已有笔记：把追加段落拼到原内容后，整体写回
+# 补充已有笔记：把追加段落拼到原内容后，整体写回同一目标库
 # jfox show 默认输出原始 Markdown；--content-file 回灌时会剥 frontmatter 与 H1
-jfox show <已有笔记_id> > /tmp/existing.md
+jfox show <已有笔记_id> --kb <target_kb> > /tmp/existing.md
 cat >> /tmp/existing.md << 'EOF'
 
 <追加段落>
 EOF
-jfox edit <已有笔记_id> --content-file /tmp/existing.md
+jfox edit <已有笔记_id> --kb <target_kb> --content-file /tmp/existing.md
 ```
 
-**自动档落库（仅 Step 3.5 判定为高确信的笔记）**
+**自动档落库（仅 Step 3.5 判定为高确信且目标库无歧义的笔记）**
 
 ```bash
-# 落库前重跑一次 similarity check 复核去重结论（S2④，防并行会话窗口）
-jfox similarity check --title "<标题>" --content-file /tmp/note-draft.md --json
+# 落库前重跑一次 similarity check 复核去重结论（S2④，显式带 --kb 防并行会话窗口）
+jfox similarity check --kb <target_kb> --title "<标题>" --content-file /tmp/note-draft.md --json
 
-# 写入 permanent：带审计 tag；正文含「## 依据」锚点段
+# 写入 permanent：带审计 tag 与显式 --kb；正文含「## 依据」锚点段
 jfox add --content-file /tmp/note-draft.md --title "<标题>" --type permanent \
-  --tag auto-distilled --tag <主题tag> --json
+  --kb <target_kb> --tag auto-distilled --tag <主题tag> --json
 ```
 
 - **不传 `--force`**：若返回 `skipped: duplicate`（#383 防重闸门命中），该条降级人工确认，其余候选不受影响。自动档的并发窗口由上方落库前重跑的 `jfox similarity check`（S2④）与 `#383` 服务端防重闸门共同覆盖，无需重复执行人工路径的二次轻复核。
-- 自动档正文必须含「## 依据」锚点段（记录核心事实的出处，与 S1 对应）。
-- 自动档跳过 MOC 归属问询；落库后在审计清单里提示用户可用 `jfox moc update` 批量兜底归属。
-- 判断不了档位时按中/低档处理（fail-closed）。
+- 自动档正文必须含「## 依据」锚点段（记录核心事实的出处，与 S1 对应）；审计清单须注明每条落入的目标库（标题 | ID | 目标库 | 档位依据摘要）。
+- 自动档跳过 MOC 归属问询；落库后在审计清单里提示用户可用 `jfox moc update --kb <target_kb>` 批量兜底归属。
+- 判断不了档位或目标库有歧义时按中/低档处理（fail-closed）。
 
 > 支持 `codemode` 工具的宿主（如 Pi）可用 §codemode 加速 的模板二把「重查 → 写入」压进同一脚本；无此工具时直接跳过。
 
 **MOC 归属挂载（Step 4 确认过归属的新笔记）**
 
-`jfox add` 成功拿到新笔记 ID 后，对每个选定的 MOC 执行挂载：
+`jfox add` 成功拿到新笔记 ID 后，对每个选定的同库 MOC 执行挂载：
 
 ```bash
-jfox moc add-member <MOC_ID> <NEW_NOTE_ID> --json
+jfox moc add-member <MOC_ID> <NEW_NOTE_ID> --kb <target_kb> --json
 ```
 
-- 多个 MOC 就逐个调用；目标库非默认时，与 `jfox add` 传同一个 `--kb`。
-- `jfox add` 失败就不调用挂载；挂载失败不回滚已落库的笔记——报告失败的 note ID、MOC ID 和重试命令，继续处理其余笔记和 MOC。
+- 多个 MOC 就逐个调用；一律与 `jfox add` 传同一个 `--kb <target_kb>`，严禁跨库挂载。
+- `jfox add` 失败就不调用挂载；挂载失败不回滚已落库的笔记——报告失败的 note ID、MOC ID、目标库和重试命令，继续处理其余笔记和 MOC。
 - 挂载返回 `partial: true` 表示已挂上但仍有未收敛状态（如 MOC 正文里保留了同名旧标题行），照实转告用户。
-- 无 MOC 信号的批次正常落库结束，收尾时可提示用户后续用 `jfox moc add-member` 手动补挂。
+- 无 MOC 信号的批次正常落库结束，收尾时可提示用户后续用 `jfox moc add-member --kb <target_kb>` 手动补挂。
 
-> 写入后的验证（`jfox show` / `jfox refs`）详见 `jfox-common` §4.5。落库后可以顺手 `jfox graph --stats --json` 看 avg_degree、isolated_nodes 是否健康（目标见 `jfox-organize` Step 3）。
+> 写入后的验证（`jfox show --kb <target_kb>` / `jfox refs --kb <target_kb>`）详见 `jfox-common` §4.5。落库后可以顺手 `jfox graph --stats --kb <target_kb> --json` 看 avg_degree、isolated_nodes 是否健康（目标见 `jfox-organize` Step 3）。
 
 ## codemode 加速（宿主可选加速能力，Pi 支持）
 
@@ -394,12 +423,12 @@ jfox moc add-member <MOC_ID> <NEW_NOTE_ID> --json
 
 ### 模板一：批量去重查询（Step 2）
 
-把候选列表内联进脚本，一次拿到每条候选的 permanent 命中、`similarity check` 判定、pending candidate 与 MOC 信号（`metadata.type == "structure"` 的命中）；不输出 `document`、`baseline`、`matches` 全量，分档仍由模型按 Step 2 判定表完成。Step 2 的基线快照（本地时间戳与最近创建 permanent ID 列表）仍按 Step 2 正文先行执行，供 Step 5 人工确认路径二次轻复核做 ID diff。
+把候选列表（每条含预判好的可写 `kb`）内联进脚本，一次拿到每条候选的跨库 permanent 命中、`similarity check` 判定、目标库 pending candidate 与目标库内 MOC 信号（`metadata.type == "structure"` 且归属同 `kb` 的命中）；不输出 `document`、`baseline`、`matches` 全量，分档仍由模型按 Step 2 判定表完成。Step 2 的基线快照（本地时间戳与按目标库分拍的最近创建 permanent ID 列表）仍按 Step 2 正文先行执行，供 Step 5 人工确认路径二次轻复核做 ID diff。
 
 ```js
 // @options: {"max_output_tokens": 6000, "timeout_ms": 180000}
 const candidates = [
-  { title: "候选标题", summary: "一句话摘要" },
+  { title: "候选标题", summary: "一句话摘要", kb: "目标库名" },
 ];
 
 // 统一兜底：bash 非零退出也会 resolve，解析失败不能把整批带崩
@@ -412,29 +441,31 @@ const run = async (cmd) => {
   }
 };
 
-// 摘要/标题是用户文本：必须走单引号包裹，否则 $() 与反引号会被 shell 展开
+// 摘要/标题/库名均须走单引号包裹，否则 $() 与反引号会被 shell 展开
 const shq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
 
 const settled = await Promise.allSettled(candidates.map(async (c) => {
+  const kbArg = `--kb ${shq(c.kb)}`;
   const [hits, sim, pending] = await Promise.all([
-    // 不加 --type：structure 笔记也要能被看见（MOC 信号来源）
-    // 窗口取 25 而不是 10：类型过滤发生在检索层，混合窗口里 structure/candidate
-    // 会挤掉 permanent 的坑位，窗口太小会漏掉真重复
-    run(`jfox search ${shq(c.summary)} --top 25 --json`),
+    // --all-kb 跨库防重；不加类型过滤以同步捕捉目标库内 structure 信号
+    // 窗口取 25 而不是 10：混合窗口里 structure/candidate 会挤掉 permanent 坑位
+    run(`jfox search ${shq(c.summary)} --all-kb --top 25 --json`),
     run(
-      `jfox similarity check --title ${shq(c.title)} ` +
+      `jfox similarity check ${kbArg} --title ${shq(c.title)} ` +
         `--content ${shq(c.summary)} --json`,
     ),
-    run(`jfox search ${shq(c.summary)} --type candidate --json`),
+    run(`jfox search ${shq(c.summary)} ${kbArg} --type candidate --json`),
   ]);
   const results = hits.results || [];
   return {
     title: c.title,
+    kb: c.kb,
     permanent_hits: results
       .filter((r) => r.metadata.type === "permanent")
-      .map((r) => ({ id: r.id, title: r.metadata.title })),
+      .map((r) => ({ id: r.id, kb: r.kb, readonly: Boolean(r.readonly), title: r.metadata.title })),
+    // MOC 信号仅限同目标库，禁止跨库挂载
     moc_signals: results
-      .filter((r) => r.metadata.type === "structure")
+      .filter((r) => r.metadata.type === "structure" && (!r.kb || r.kb === c.kb))
       .map((r) => ({ id: r.id, title: r.metadata.title, score: r.score })),
     // S5 抽查用：全为 keyword 表示语义通道退化
     all_keyword: results.length > 0 && results.every((r) => r.search_mode === "keyword"),
@@ -447,19 +478,19 @@ const settled = await Promise.allSettled(candidates.map(async (c) => {
 return settled.map((s, i) =>
   s.status === "fulfilled"
     ? s.value
-    : { title: candidates[i].title, error: String(s.reason).slice(0, 200) },
+    : { title: candidates[i].title, kb: candidates[i].kb, error: String(s.reason).slice(0, 200) },
 );
 ```
 
-### 模板二：自动档原子落库（Step 5，仅高确信 + 已授权）
+### 模板二：自动档原子落库（Step 5，仅高确信 + 已授权 + 目标库无歧义）
 
-每条候选内部严格按「写盘 → `similarity check` → 读 `verdict` → `add`」执行，候选之间并行；脚本只消费 `verdict`，不内嵌任何判定阈值或分档规则。
+每条候选内部严格按「写盘 → `similarity check --kb` → 读 `verdict` → `add --kb`」执行，候选之间并行；脚本只消费 `verdict`，不内嵌任何判定阈值或分档规则。
 
 ```js
 // @options: {"max_output_tokens": 6000, "timeout_ms": 180000}
 // 防重闸门：不追加任何强制覆盖参数；add 返回 duplicate 即降级人工
 const drafts = [
-  { title: "笔记标题", body: "正文（含 [[链接]]）", topicTag: "主题标签" },
+  { title: "笔记标题", body: "正文（含 [[链接]]）", topicTag: "主题标签", kb: "目标库名" },
 ];
 
 // 统一兜底：bash 非零退出也会 resolve，解析失败不能把整批带崩
@@ -472,7 +503,7 @@ const run = async (cmd) => {
   }
 };
 
-// 标题/标签是用户文本：必须走单引号包裹，否则 $() 与反引号会被 shell 展开
+// 标题/标签/库名均须走单引号包裹，否则 $() 与反引号会被 shell 展开
 const shq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
 
 // 临时名带随机后缀：避免多会话/连续两批互相串写
@@ -480,19 +511,21 @@ const runId = Math.random().toString(36).slice(2, 8);
 
 const settled = await Promise.allSettled(drafts.map(async (d, i) => {
   const path = `/tmp/codemode-draft-${runId}-${i}.md`;
+  const kbArg = `--kb ${shq(d.kb)}`;
   // 顺序固定：先落盘，similarity check 才有文件可读
   await tools.write({ path, content: d.body });
 
   const sim = await run(
-    `jfox similarity check --title ${shq(d.title)} --content-file ${path} --json`,
+    `jfox similarity check ${kbArg} --title ${shq(d.title)} --content-file ${path} --json`,
   );
   const verdict = sim.verdict;
   if (verdict === "gray" || verdict === "covered") {
-    return { title: d.title, outcome: "needs_manual", verdict };
+    return { title: d.title, kb: d.kb, outcome: "needs_manual", verdict };
   }
   if (verdict !== "new") {
     return {
       title: d.title,
+      kb: d.kb,
       outcome: "signal_missing",
       verdict: verdict || null,
       reason: sim.unavailable_reason || sim.error || "no verdict",
@@ -500,27 +533,28 @@ const settled = await Promise.allSettled(drafts.map(async (d, i) => {
   }
 
   const added = await run(
-    `jfox add --content-file ${path} --title ${shq(d.title)} --type permanent ` +
+    `jfox add ${kbArg} --content-file ${path} --title ${shq(d.title)} --type permanent ` +
       `--tag auto-distilled --tag ${shq(d.topicTag)} --json`,
   );
   if (added.success) {
-    return { title: d.title, outcome: "added", note_id: added.id, verdict };
+    return { title: d.title, kb: added.kb || d.kb, outcome: "added", note_id: added.id, verdict };
   }
   if (added.skipped === "duplicate") {
     return {
       title: d.title,
+      kb: d.kb,
       outcome: "duplicate",
       matched_id: added.duplicate?.matched_id,
       verdict,
     };
   }
-  return { title: d.title, outcome: "error", reason: added.error || "unknown", verdict };
+  return { title: d.title, kb: d.kb, outcome: "error", reason: added.error || "unknown", verdict };
 }));
-// 一条失败不影响其余条：失败项保留标题，避免审计清单漏条
+// 一条失败不影响其余条：失败项保留标题与目标库，避免审计清单漏条
 const items = settled.map((s, i) =>
   s.status === "fulfilled"
     ? s.value
-    : { title: drafts[i].title, outcome: "error", reason: String(s.reason).slice(0, 200) },
+    : { title: drafts[i].title, kb: drafts[i].kb, outcome: "error", reason: String(s.reason).slice(0, 200) },
 );
 const count = (name) => items.filter((o) => o.outcome === name).length;
 return {
@@ -549,11 +583,12 @@ return {
 本技能专属命令（通用命令见 `jfox-common` §4）：
 
 ```bash
-jfox search "<query>" --type permanent --json   # 关键词搜已有 permanent（去重）
-jfox suggest-links "<摘要>" --json              # 语义找关联笔记（去重 + 补链，阈值 ≥ 0.6；semantic/cosine 项按 ≥0.6；keyword 项按 threshold×0.5 准入，勿把 keyword 分当语义分过滤）
-jfox add ... --type permanent                   # 写入新 permanent 笔记
-jfox edit <id> --content-file <path>            # 追加内容到已有 permanent 笔记
-jfox graph --stats --json                        # 落库后看图谱健康度
+jfox kb list --json                                              # 发现本机 current 兜底库与全部可写库（过滤 readonly: true）
+jfox search "<query>" --type permanent --all-kb --json           # 跨库搜已有 permanent（防跨库重复）
+jfox suggest-links "<摘要>" --kb <target_kb> --json              # 目标库内语义找关联笔记与 MOC（阈值 ≥ 0.6；semantic/cosine 项按 ≥0.6；keyword 项按 threshold×0.5 准入，勿把 keyword 分当语义分过滤）
+jfox add ... --type permanent --kb <target_kb>                   # 显式指定目标库写入新 permanent 笔记
+jfox edit <id> --kb <target_kb> --content-file <path>            # 追加内容到目标库内已有 permanent 笔记
+jfox graph --stats --kb <target_kb> --json                       # 落库后看目标库图谱健康度
 ```
 
 ## 错误处理
@@ -568,5 +603,5 @@ jfox graph --stats --json                        # 落库后看图谱健康度
 - **去重是硬约束**：起草前必须先 `jfox search --type permanent` 查已有，已覆盖的跳过、可补充的标记；人工确认路径落库前必须执行二次轻复核（`jfox search --type permanent` + `jfox list --type permanent --limit 10 --json` 与 Step 2 基线做 ID diff，补充已有笔记另以 `jfox show --json` 核对 `updated`），命中新增重叠时暂停并报告用户；自动档由落库前重跑 `jfox similarity check`（S2④）覆盖并发窗口；两条路径均默认不传 `--force` 绕过 #383 防重闸门。不查就写等于重复造笔记。
 - **审阅默认是硬约束**：仅 Step 3.5 高确信度（S1–S5 全过）且用户会话内明确授权的笔记可免确认自动落库（必须带 `auto-distilled` 并输出审计清单）；其余一律完整展示并等用户确认，严禁直接 `jfox add`。
 - **一事实一笔记**：一条 permanent 只讲一个知识点，多个知识点分多条写。
-- **wiki link 精确标题**：`[[xxx]]` 必须精确匹配目标笔记标题，短链会悬空。
-- **默认知识库**：默认不带 `--kb`，写入默认知识库；显式指定时用 `jfox-common` §4.1 的约定。
+- **wiki link 精确标题与同库隔离**：`[[xxx]]` 必须精确匹配**同一目标库内**笔记标题，严禁跨库引用或跨库挂载 MOC。
+- **多知识库显式路由（#694）**：Step 1 先跑 `jfox kb list --json` 识别本机 `current`（作 `<default_kb>` 兜底，不硬编码 `"default"`）并排除 `readonly: true` 只读挂载库；全程严禁 `jfox kb switch`，多库审阅卡片逐条展示 `目标库`，落库、复核与 MOC 挂载一律显式传 `--kb <target_kb>`。
