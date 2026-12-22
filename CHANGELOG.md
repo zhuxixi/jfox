@@ -2,6 +2,19 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
+## [1.22.0] - 2026-12-22
+
+### Features
+
+- **mount**: support read-only Git/external KB mount with incremental sync (#536) (#684)
+- **search**: support cross-KB search and multi-KB daemon pool (#534) (#681)
+
+### Changes
+
+- **skill**: sync read-only mount and cross-KB guidance across all 4 skill mirrors (#685) (#686)
+
+[1.22.0]: https://github.com/zhuxixi/jfox/compare/v1.21.1...v1.22.0
+
 ## [1.21.1] - 2026-12-21
 
 ### Performance
