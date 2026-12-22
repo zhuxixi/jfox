@@ -119,7 +119,7 @@ jfox mount remove <name> --json
 
 **Read-only boundary & sync rules:**
 
-- **No writes or switching**: `add`, `edit`, `delete`, `archive`, `unarchive`, `kb switch`, `index repair/rebuild`, and `moc` write commands reject mounted KBs with `code: "kb_readonly"`.
+- **No writes or switching**: `add`, `edit`, `delete`, `archive`, `unarchive`, `index repair/rebuild`, `ingest-log`, `bulk-import`, and `redirect` reject mounted KBs with `code: "kb_readonly"` (exit 1); `kb switch` and `moc` write commands are also rejected (exit 1, `error` contains `"mounted read-only"`, without a `code` field).
 - **Cross-KB read-only access**: View mounted notes via `jfox show <id_or_title> --kb <mount>`; never link local notes to mounted KBs with `[[...]]`.
 - **Index backfill & refresh**: Do not run `jfox index repair` on mounted KBs; run `jfox mount sync <name>` (automatically retries `semantic_pending` entries once embeddings are available, or `--full` for a full rebuild).
 - **Filtering & frontmatter**: `--exclude` overrides `--include`; `.git`, `.zk`, and `bookshelf` are always excluded; only `.md` files with valid jfox YAML frontmatter (`id`) are indexed (plain `README.md` files are skipped).
@@ -399,5 +399,5 @@ All commands support `--kb <name>` and `--format json` (or `--json`).
 | Verify passes but results are stale | Verify cannot tell why (it compares IDs, not content): if the content changed outside the CLI with the ID unchanged, re-save the note with `jfox edit <id> --content-file <note path>`, or run `jfox index rebuild` for many notes; if only keyword results are stale, see the next row |
 | BM25-only drift | Inspect with `jfox index bm25-status`, rebuild with `jfox index rebuild-bm25` |
 | When `jfox index rebuild` is needed | Switching the embedding model; repair reporting `vector_dimension_warning` (confirm the embedding model is consistent first); ChromaDB reporting `Error finding id` |
-| `code: "kb_readonly"` | Target KB is a read-only mount; writes, switching, and `index repair/rebuild` are blocked — inspect with `jfox show <id> --kb <mount>` and refresh indexes with `jfox mount sync <name>` (or `--full`) |
+| `code: "kb_readonly"` or `error` containing `"mounted read-only"` | Target KB is a read-only mount; writes, switching, and `index repair/rebuild` are blocked — inspect with `jfox show <id> --kb <mount>` and refresh indexes with `jfox mount sync <name>` (or `--full`) |
 | `ingest-log` "Not a git repository" | Provide correct Git repository path |

@@ -51,6 +51,7 @@ def test_manage_mirrors_document_mount_lifecycle_and_guard() -> None:
         "--include",
         "--exclude",
         "kb_readonly",
+        "mounted read-only",
         "semantic_pending",
         ".mounts/",
     )
@@ -73,6 +74,7 @@ def test_retrieval_mirrors_document_cross_kb_and_readonly_boundary() -> None:
         "[<kb>:ro]",
         "jfox show <note_id> --kb <hit.kb>",
         'code: "kb_readonly"',
+        "mounted read-only",
         "jfox mount sync",
     )
     missing: list[str] = []

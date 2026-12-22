@@ -106,5 +106,5 @@ jfox daemon status
 | `Knowledge base not found` | 调用 `/skill:jfox-manage` 创建知识库 |
 | `Knowledge base already exists` | `jfox kb switch <name>` 或换名称 |
 | `Index not found` / 索引异常 | `jfox index repair` 补齐缺失的向量索引条目（只修 verify 报出的漏索引/孤儿）；verify 通过但检索陈旧时 verify 看不到原因（只对账 ID）：内容在 CLI 之外被改过而 ID 未变则 `jfox edit <id> --content-file <笔记路径>` 重存或 `jfox index rebuild`，仅 BM25 漂移用 `jfox index rebuild-bm25` |
-| `code: "kb_readonly"` | 目标为只读挂载库，禁止写入/切换/`index repair`；阅读用 `jfox show <id> --kb <mount>`，刷新索引用 `jfox mount sync <name>` |
+| `code: "kb_readonly"` / `"mounted read-only"` | 目标为只读挂载库，禁止写入/切换/`index repair`；阅读用 `jfox show <id> --kb <mount>`，刷新索引用 `jfox mount sync <name>` |
 | 内容过长导致 shell 解析失败 | 改用 `--content-file` |

@@ -135,7 +135,7 @@ jfox mount remove <name> --json
 
 **只读边界与同步注意事项：**
 
-- **严禁写入与切换**：对只读挂载库执行 `add` / `edit` / `delete` / `archive` / `unarchive` / `kb switch` / `index repair` / `index rebuild` / `moc` 等写操作会统一返回 `code: "kb_readonly"`。
+- **严禁写入与切换**：对只读挂载库执行 `add` / `edit` / `delete` / `archive` / `unarchive` / `index repair` / `index rebuild` / `ingest-log` / `bulk-import` / `redirect` 等写操作会返回 `code: "kb_readonly"`（exit 1）；`kb switch` 与 `moc create/update/add-member/remove-member` 同样被拒绝（exit 1，`error` 含 `"mounted read-only"`，无 `code` 字段）。
 - **跨库只读查阅**：查看挂载库笔记使用 `jfox show <id_or_title> --kb <mount>`；不要从本地笔记用 `[[...]]` 跨库链接挂载库笔记。
 - **索引补建与刷新**：挂载库不走 `jfox index repair`；在无 embed 环境跳过语义索引或部分向量写入失败后，待补装语义组件/恢复 daemon，重新运行 `jfox mount sync <name>` 会自动补建 `semantic_pending` 条目（必要时用 `--full`）。
 - **过滤与解析**：`--exclude` 黑名单优先级高于 `--include` 白名单，`.git` / `.zk` / `bookshelf` 固定排除；仅索引带合法 jfox YAML frontmatter（含非空 `id`）的 `.md` 文件，普通 `README.md` 自动跳过。
@@ -464,5 +464,5 @@ jfox daemon status                           # 查看状态
 | verify 通过但检索结果陈旧 | verify 看不到原因（只对账 ID、不比对内容）：若内容在 CLI 之外被改过而 ID 未变，`jfox edit <id> --content-file <笔记路径>` 重新保存该笔记，批量则 `jfox index rebuild`；若只有关键词结果陈旧，见下一行 |
 | 仅 BM25 关键词索引漂移 | `jfox index bm25-status` 查看，`jfox index rebuild-bm25` 重建 |
 | 需要 `jfox index rebuild` 的场景 | 切换 embedding 模型；repair 报 `vector_dimension_warning`（先确认 embedding 模型一致）；ChromaDB 报 `Error finding id` |
-| `code: "kb_readonly"` | 目标知识库为只读挂载库，禁止写入、切换或运行 `index repair/rebuild`；阅读用 `jfox show <id> --kb <mount>`，刷新或补建索引用 `jfox mount sync <name>`（或 `--full`） |
+| `code: "kb_readonly"` 或 `error` 含 `"mounted read-only"` | 目标知识库为只读挂载库，禁止写入、切换或运行 `index repair/rebuild`；阅读用 `jfox show <id> --kb <mount>`，刷新或补建索引用 `jfox mount sync <name>`（或 `--full`） |
 | `ingest-log` 报 "Not a git repository" | 提供正确的 Git 仓库路径（详见 `/jfox:ingest`） |

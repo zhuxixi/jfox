@@ -112,7 +112,7 @@ jfox search "<query>" --all-kb --format json
 
 - **Default cross-KB scope**: To make plain `jfox search` query every `searchable: true` KB (local + mounted) without passing `--all-kb` each time, set `"search": {"default_scope": "all"}` in `~/.zk_config.json`.
 - **Viewing cross-KB / mounted hits**: Always pass `--kb <hit.kb>` when reading a hit from a non-default or mounted KB (`jfox show <note_id> --kb <hit.kb>`), because different KBs can share identical note IDs.
-- **Read-only boundary**: Hits with `"readonly": true` belong to mounted read-only KBs — never attempt `edit`, `delete`, `archive`, or `moc` writes against them (CLI rejects with `code: "kb_readonly"`), and never insert cross-KB `[[...]]` links from local notes into a mounted KB.
+- **Read-only boundary**: Hits with `"readonly": true` belong to mounted read-only KBs — never attempt `edit`, `delete`, `archive` (CLI rejects with `code: "kb_readonly"`), or `moc` writes (CLI rejects with `error` containing `"mounted read-only"`, without a `code` field), and never insert cross-KB `[[...]]` links from local notes into a mounted KB.
 - **Refreshing stale mounted hits**: Mounted KBs do not accept `jfox index repair`; refresh or backfill their local index with `jfox mount sync <name>` (or `jfox mount sync --all`).
 
 ## Error Handling
