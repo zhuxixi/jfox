@@ -408,6 +408,27 @@ class VectorStore:
         # 添加新的
         return self.add_note(note)
 
+    def update_note_filepath(self, note_id: str, new_filepath: str) -> bool:
+        """仅更新向量元数据中的 filepath，不重算 embedding（挂载库 R100 重命名用，#536）。"""
+        if self.collection is None:
+            self.init()
+
+        try:
+            collection = self.collection
+            assert collection is not None
+            existing = collection.get(ids=[note_id], include=["metadatas"])
+            ids = existing.get("ids") or []
+            metadatas = existing.get("metadatas") or []
+            if not ids or not metadatas:
+                return False
+            updated_meta = dict(metadatas[0] or {})
+            updated_meta["filepath"] = str(new_filepath)
+            collection.update(ids=[note_id], metadatas=[updated_meta])
+            return True
+        except Exception as e:
+            logger.warning(f"Failed to update filepath metadata for {note_id}: {e}")
+            return False
+
     def get_all_ids(self, strict: bool = False) -> List[str]:
         """获取所有索引的笔记 ID。
 

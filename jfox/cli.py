@@ -151,7 +151,31 @@ from .similarity_cli import similarity_app  # noqa: E402
 
 app.add_typer(similarity_app, name="similarity", help="查看相似度基线并判定候选笔记")
 
+# Mount 子命令组（#536 只读挂载外部 / Git 知识库）
+from .mount.cli import mount_app  # noqa: E402
+
+app.add_typer(mount_app, name="mount", help="只读挂载外部 / Git 知识库管理")
+
 console = Console(legacy_windows=False)
+
+
+def _guard_writable_cli(
+    kb: Optional[str],
+    *,
+    output_format: str,
+    operation: str,
+) -> None:
+    """CLI 写命令只读护栏（#536）：拒绝写入只读挂载库，--json 输出 code='kb_readonly'。"""
+    from .mount.guard import ReadOnlyKnowledgeBaseError, assert_kb_writable
+
+    try:
+        assert_kb_writable(kb, operation=operation)
+    except ReadOnlyKnowledgeBaseError as exc:
+        if output_format == "json":
+            print(output_json({"success": False, "code": "kb_readonly", "error": str(exc)}))
+        else:
+            console.print(f"[red]✗[/red] {exc}")
+        raise typer.Exit(1)
 
 
 def output_json(data: dict) -> str:
@@ -1142,6 +1166,7 @@ def add(
         # except 分支里再调 current_kb_name() 会解析回原库）
         active_kb: Optional[str] = None
         with use_kb(kb):
+            _guard_writable_cli(None, output_format=output_format, operation="add")
             active_kb = current_kb_name()
             _add_note_impl(
                 content,
@@ -1199,9 +1224,9 @@ def add(
 
 
 def _format_search_json_item(
-    item: Dict[str, Any], *, kb_name: Optional[str] = None
+    item: Dict[str, Any], *, kb_name: Optional[str] = None, readonly: bool = False
 ) -> Dict[str, Any]:
-    """构造 search --json 的单条结果项：保留 metadata，提升 title/type 并附来源 kb（#560 / #534）。"""
+    """构造 search --json 的单条结果项：保留 metadata，提升 title/type 并附来源 kb/readonly（#560/#534/#536）。"""
     formatted = dict(item)
     metadata = item.get("metadata")
     if isinstance(metadata, dict):
@@ -1211,6 +1236,8 @@ def _format_search_json_item(
             formatted["type"] = metadata["type"]
     if "kb" not in formatted and kb_name:
         formatted["kb"] = kb_name
+    if readonly:
+        formatted["readonly"] = True
     return formatted
 
 
@@ -1249,7 +1276,10 @@ def _search_impl(
     )
 
     resolved_kb = kb_name or config.base_dir.name
-    formatted_results = [_format_search_json_item(r, kb_name=resolved_kb) for r in results]
+    is_ro = getattr(config, "readonly", False) is True
+    formatted_results = [
+        _format_search_json_item(r, kb_name=resolved_kb, readonly=is_ro) for r in results
+    ]
     result = {
         "query": query,
         "mode": search_mode,
@@ -1355,8 +1385,9 @@ def _multi_kb_search_impl(
     search_mode: str,
     output_format: str,
     include_archived: bool = False,
+    kb_configs: Optional[Dict[str, Any]] = None,
 ):
-    """跨知识库搜索实现（#534）：逐库检索 + RRF 融合 + 来源库渲染。"""
+    """跨知识库搜索实现（#534 / #536）：逐库检索 + RRF 融合 + 来源库/只读渲染。"""
     import sys
 
     from .config import ZKConfig
@@ -1385,10 +1416,19 @@ def _multi_kb_search_impl(
         note_type=note_type,
         tags=tags,
         include_archived=include_archived,
+        kb_configs=kb_configs,
     )
     outcome = execute_multi_kb_search(kbs, top_k=top, kb_searcher=kb_searcher)
 
-    formatted_results = [_format_search_json_item(r, kb_name=r.get("kb")) for r in outcome.results]
+    def _is_kb_readonly(name: Optional[str]) -> bool:
+        if not name or not kb_configs or name not in kb_configs:
+            return False
+        return getattr(kb_configs[name], "readonly", False) is True
+
+    formatted_results = [
+        _format_search_json_item(r, kb_name=r.get("kb"), readonly=_is_kb_readonly(r.get("kb")))
+        for r in outcome.results
+    ]
     result: Dict[str, Any] = {
         "query": query,
         "mode": search_mode,
@@ -1434,7 +1474,8 @@ def _multi_kb_search_impl(
             elif mode_badge == "keyword":
                 badge = " [yellow]K[/yellow]"
             kb_val = r.get("kb", "")
-            kb_badge = f" [magenta]\\[{rich_escape(kb_val)}][/magenta]" if kb_val else ""
+            ro_suffix = ":ro" if _is_kb_readonly(kb_val) else ""
+            kb_badge = f" [magenta]\\[{rich_escape(kb_val)}{ro_suffix}][/magenta]" if kb_val else ""
             title = rich_escape(str((r.get("metadata") or {}).get("title", "Untitled")))
             snippet = rich_escape(str((r.get("document") or "")[:100]))
 
@@ -1481,9 +1522,11 @@ def _multi_kb_search_impl(
         for r in outcome.results:
             note_id = r.get("id")
             res_kb = r.get("kb")
+            res_cfg = kb_configs.get(res_kb) if (kb_configs and res_kb) else None
             kb_path = kb_paths.get(res_kb) if res_kb else None
-            if note_id and kb_path is not None:
-                n = note_module.load_note_by_id(note_id, cfg=ZKConfig.for_kb(kb_path))
+            if note_id and (res_cfg is not None or kb_path is not None):
+                effective_cfg = res_cfg if res_cfg is not None else ZKConfig.for_kb(kb_path)
+                n = note_module.load_note_by_id(note_id, cfg=effective_cfg)
                 if n and n.filepath:
                     paths.append({"filepath": n.filepath})
         print(OutputFormatter.to_paths(paths, key="filepath"))
@@ -1596,12 +1639,19 @@ def search(
                 )
             return
 
+        from .config import ZKConfig
+
         kb_paths: Dict[str, Path] = {}
+        kb_configs: Dict[str, ZKConfig] = {}
         for name in target_kbs:
+            entry = cfg_mgr.get_kb_entry(name)
             path = cfg_mgr.get_kb_path(name)
             if path is None:
                 raise ValueError(f"Knowledge base '{name}' not found")
             kb_paths[name] = path
+            kb_configs[name] = (
+                ZKConfig.for_entry(entry) if entry is not None else ZKConfig.for_kb(path)
+            )
 
         for name in target_kbs:
             cfg_mgr.update_last_used(name)
@@ -1616,6 +1666,7 @@ def search(
             search_mode,
             output_format,
             include_archived,
+            kb_configs=kb_configs,
         )
 
     except typer.Exit:
@@ -2421,6 +2472,7 @@ def delete(
         from .config import use_kb
 
         with use_kb(kb):
+            _guard_writable_cli(None, output_format=output_format, operation="delete")
             _delete_impl(note_id, force, output_format, allow_dangling=allow_dangling)
 
     except typer.Exit:
@@ -2508,6 +2560,7 @@ def archive(
         from .config import use_kb
 
         with use_kb(kb):
+            _guard_writable_cli(None, output_format=output_format, operation="archive")
             _archive_impl(note_id, output_format)
 
     except typer.Exit:
@@ -2541,6 +2594,7 @@ def unarchive(
         from .config import use_kb
 
         with use_kb(kb):
+            _guard_writable_cli(None, output_format=output_format, operation="unarchive")
             _unarchive_impl(note_id, output_format)
 
     except typer.Exit:
@@ -2817,6 +2871,7 @@ def edit(
         from .config import use_kb
 
         with use_kb(kb):
+            _guard_writable_cli(None, output_format=output_format, operation="edit")
             _edit_impl(
                 note_id,
                 content,
@@ -3354,6 +3409,8 @@ def inbox(
 
 def _index_impl(action: str, output_format: str, backlinks: bool = False):
     """索引管理实现：查看状态、重建索引、验证完整性"""
+    if action in ("rebuild", "rebuild-bm25", "repair"):
+        _guard_writable_cli(None, output_format=output_format, operation=f"index {action}")
     if action == "rebuild-bm25":
         # 重建 BM25 索引
         from . import note as note_module
@@ -3852,6 +3909,17 @@ def kb(
                         "last_used": s.last_used,
                         "description": s.description,
                         "is_current": s.is_current,
+                        **(
+                            {
+                                "readonly": True,
+                                "mount_type": s.mount_type,
+                                "mount_source": s.mount_source,
+                                "last_synced": s.last_synced,
+                                "owner": s.owner,
+                            }
+                            if s.readonly
+                            else {}
+                        ),
                     }
                     for s in stats_list
                 ],
@@ -3911,7 +3979,7 @@ def kb(
                 table.add_column("Last Used", style="dim")
 
                 for s in stats_list:
-                    status = "*" if s.is_current else ""
+                    status = "RO" if s.readonly else ("*" if s.is_current else "")
                     types_str = f"{s.by_type.get('fleeting', 0)}/{s.by_type.get('literature', 0)}/{s.by_type.get('permanent', 0)}"
                     last_used = s.last_used[:10] if s.last_used else "Never"
                     table.add_row(
@@ -4312,6 +4380,7 @@ def ingest_log(
         from .config import use_kb
 
         with use_kb(kb):
+            _guard_writable_cli(None, output_format=output_format, operation="ingest-log")
             _ingest_log_impl(repo_path, limit, note_type, batch_size, output_format, json_output)
 
     except typer.Exit:
@@ -4390,6 +4459,11 @@ def bulk_import(
         from .performance import bulk_import_notes
 
         with use_kb(kb):
+            _guard_writable_cli(
+                None,
+                output_format="json" if json_output else "table",
+                operation="bulk-import",
+            )
             result = bulk_import_notes(
                 notes_data=notes_data,
                 note_type=note_type,
@@ -5838,8 +5912,10 @@ def redirect(
             from .config import use_kb
 
             with use_kb(kb):
+                _guard_writable_cli(None, output_format=output_format, operation="redirect")
                 _redirect_impl(old_id, keep_id, dry_run, output_format)
         else:
+            _guard_writable_cli(None, output_format=output_format, operation="redirect")
             _redirect_impl(old_id, keep_id, dry_run, output_format)
 
     except typer.Exit:

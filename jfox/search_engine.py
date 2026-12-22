@@ -563,32 +563,40 @@ def create_search_engine_for_kb(
     rrf_k: int = 60,
     *,
     shared_singletons: bool = False,
+    kb_cfg: Optional[ZKConfig] = None,
 ) -> HybridSearchEngine:
-    """为指定知识库路径构造独立的 HybridSearchEngine，不依赖全局 config 单例（#534）。
+    """为指定知识库路径或显式 ZKConfig 构造独立的 HybridSearchEngine（#534 / #536）。
 
     Args:
         kb_path: 目标知识库根目录
         rrf_k: RRF 融合常数
-        shared_singletons: True 时复用全局 VectorStore / BM25Index 单例（供 daemon 主库
-            避免对同一 Chroma persist 目录打开双 PersistentClient），同时仍绑定显式 cfg
-            以免疫 use_kb() 全局翻转。
+        shared_singletons: True 时在当前全局 config.base_dir 与目标库一致的前提下复用
+            全局 VectorStore / BM25Index 单例，避免双 PersistentClient；若不一致则安全
+            回退独立构造分支以防静默串库。
+        kb_cfg: 可选的预构建 ZKConfig（如只读挂载库经 ZKConfig.for_entry() 构造，
+            其 zk_dir 指向本机缓存目录而 notes_dir 指向源目录）。
     """
-    from .config import ZKConfig
+    from .config import ZKConfig, config
 
-    kb_cfg = ZKConfig.for_kb(kb_path)
-    if shared_singletons:
-        from .bm25_index import get_bm25_index
-        from .vector_store import get_vector_store
+    resolved_cfg = kb_cfg if kb_cfg is not None else ZKConfig.for_kb(kb_path)
+    if shared_singletons and not resolved_cfg.readonly:
+        try:
+            same_kb = Path(config.base_dir).resolve() == Path(resolved_cfg.base_dir).resolve()
+        except OSError:
+            same_kb = False
+        if same_kb:
+            from .bm25_index import get_bm25_index
+            from .vector_store import get_vector_store
 
-        bm25 = get_bm25_index()
-        bm25.check_stale_and_reload()
-        return HybridSearchEngine(
-            vector_store=get_vector_store(),
-            bm25_index=bm25,
-            rrf_k=rrf_k,
-            cfg=kb_cfg,
-        )
-    return HybridSearchEngine(rrf_k=rrf_k, cfg=kb_cfg)
+            bm25 = get_bm25_index()
+            bm25.check_stale_and_reload()
+            return HybridSearchEngine(
+                vector_store=get_vector_store(),
+                bm25_index=bm25,
+                rrf_k=rrf_k,
+                cfg=resolved_cfg,
+            )
+    return HybridSearchEngine(rrf_k=rrf_k, cfg=resolved_cfg)
 
 
 def reset_search_engine():

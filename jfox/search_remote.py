@@ -163,10 +163,12 @@ class RemoteSearchEngine:
         *,
         kb: Optional[str] = None,
         kb_path: Optional[Path] = None,
+        kb_cfg: Any = None,
         timeout: Optional[float] = None,
     ) -> None:
         self._kb_override = kb
         self._kb_path = kb_path
+        self._kb_cfg = kb_cfg
         self._timeout_override = timeout
         self._local_engine: Any = None
         self.last_embed_warning: Optional[str] = None
@@ -201,7 +203,11 @@ class RemoteSearchEngine:
     # -- 回退 ------------------------------------------------------------
 
     def _build_local_engine(self) -> Any:
-        """构造本地引擎（A4：由调用方缓存，仅构造一次；有 kb_path 时绑定独立配置）。"""
+        """构造本地引擎（A4：由调用方缓存，仅构造一次；有 kb_cfg/kb_path 时绑定独立配置）。"""
+        if self._kb_cfg is not None:
+            from .search_engine import create_search_engine_for_kb
+
+            return create_search_engine_for_kb(self._kb_cfg.base_dir, kb_cfg=self._kb_cfg)
         if self._kb_path is not None:
             from .search_engine import create_search_engine_for_kb
 

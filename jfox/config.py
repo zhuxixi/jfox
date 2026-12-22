@@ -5,7 +5,7 @@ import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Tuple
 
 import yaml
 from rich.console import Console
@@ -33,6 +33,12 @@ class ZKConfig:
     notes_dir: Path = field(init=False)
     zk_dir: Path = field(init=False)
     chroma_dir: Path = field(init=False)
+    # #536 只读挂载分离路径与过滤规则（普通库保持 None/False/空元组）
+    notes_dir_override: Optional[Path] = None
+    zk_dir_override: Optional[Path] = None
+    readonly: bool = False
+    include_patterns: Tuple[str, ...] = ()
+    exclude_patterns: Tuple[str, ...] = ()
 
     # Embedding 配置
     embedding_model: str = "auto"  # auto = 根据 device 自动选择模型
@@ -50,21 +56,34 @@ class ZKConfig:
     sync_interval: int = 30  # 秒
 
     def __post_init__(self):
-        self.notes_dir = self.base_dir / "notes"
-        self.zk_dir = self.base_dir / ".zk"
+        self.notes_dir = (
+            self.notes_dir_override
+            if self.notes_dir_override is not None
+            else self.base_dir / "notes"
+        )
+        self.zk_dir = (
+            self.zk_dir_override if self.zk_dir_override is not None else self.base_dir / ".zk"
+        )
         self.chroma_dir = self.zk_dir / "chroma_db"
 
     def ensure_dirs(self):
-        """确保目录存在"""
-        dirs = [
-            self.notes_dir / "fleeting",
-            self.notes_dir / "literature",
-            self.notes_dir / "permanent",
-            self.notes_dir / "session",
-            self.zk_dir,
-            self.chroma_dir,
-            self.zk_dir / "cache",
-        ]
+        """确保目录存在（只读挂载库绝不触碰源 notes_dir，仅建本机缓存目录 #536）"""
+        if self.readonly:
+            dirs = [
+                self.zk_dir,
+                self.chroma_dir,
+                self.zk_dir / "cache",
+            ]
+        else:
+            dirs = [
+                self.notes_dir / "fleeting",
+                self.notes_dir / "literature",
+                self.notes_dir / "permanent",
+                self.notes_dir / "session",
+                self.zk_dir,
+                self.chroma_dir,
+                self.zk_dir / "cache",
+            ]
         for d in dirs:
             d.mkdir(parents=True, exist_ok=True)
 
@@ -116,6 +135,33 @@ class ZKConfig:
     def for_kb(cls, kb_path: Path) -> "ZKConfig":
         """为指定知识库创建配置"""
         return cls(base_dir=kb_path)
+
+    @classmethod
+    def for_entry(cls, entry: Any, *, kb_root: Optional[Path] = None) -> "ZKConfig":
+        """由全局注册表 KnowledgeBaseEntry 统一构建配置（#536）。
+
+        - 普通本地库：notes_dir=<path>/notes, zk_dir=<path>/.zk, readonly=False；
+        - 只读挂载库：notes_dir 优先 <path>/notes 否则 <path> 根，zk_dir 落在
+          <kb_root>/.mounts/<name>/.zk（绝不写入源仓），readonly=True 并附过滤规则。
+        """
+        source_dir = Path(entry.path).expanduser()
+        if getattr(entry, "readonly", False) is not True:
+            return cls(base_dir=source_dir)
+
+        from .global_config import DEFAULT_KB_PATH
+
+        root = (kb_root if kb_root is not None else DEFAULT_KB_PATH).expanduser()
+        cache_zk_dir = root / ".mounts" / entry.name / ".zk"
+        notes_candidate = source_dir / "notes"
+        notes_root = notes_candidate if notes_candidate.is_dir() else source_dir
+        return cls(
+            base_dir=source_dir,
+            notes_dir_override=notes_root,
+            zk_dir_override=cache_zk_dir,
+            readonly=True,
+            include_patterns=tuple(getattr(entry, "mount_include", ()) or ()),
+            exclude_patterns=tuple(getattr(entry, "mount_exclude", ()) or ()),
+        )
 
 
 # 全局配置实例（动态获取当前默认知识库）
@@ -202,14 +248,33 @@ def use_kb(kb_name: Optional[str] = None):
     original_notes_dir = config.notes_dir
     original_zk_dir = config.zk_dir
     original_chroma_dir = config.chroma_dir
+    original_readonly = config.readonly
+    original_include = config.include_patterns
+    original_exclude = config.exclude_patterns
 
     try:
-        # 切换到目标知识库
-        kb_path = manager.config_manager.get_kb_path(kb_name)
-        config.base_dir = kb_path
-        config.notes_dir = kb_path / "notes"
-        config.zk_dir = kb_path / ".zk"
-        config.chroma_dir = config.zk_dir / "chroma_db"
+        # 切换到目标知识库（统一走 ZKConfig.for_entry 兼容只读挂载库 #536）
+        from .global_config import KnowledgeBaseEntry
+
+        entry = manager.config_manager.get_kb_entry(kb_name)
+        if isinstance(entry, KnowledgeBaseEntry):
+            target_cfg = ZKConfig.for_entry(entry)
+            config.base_dir = target_cfg.base_dir
+            config.notes_dir = target_cfg.notes_dir
+            config.zk_dir = target_cfg.zk_dir
+            config.chroma_dir = target_cfg.chroma_dir
+            config.readonly = target_cfg.readonly
+            config.include_patterns = target_cfg.include_patterns
+            config.exclude_patterns = target_cfg.exclude_patterns
+        else:
+            kb_path = manager.config_manager.get_kb_path(kb_name)
+            config.base_dir = kb_path
+            config.notes_dir = kb_path / "notes"
+            config.zk_dir = kb_path / ".zk"
+            config.chroma_dir = config.zk_dir / "chroma_db"
+            config.readonly = False
+            config.include_patterns = ()
+            config.exclude_patterns = ()
 
         # 更新最后使用时间
         if not manager.config_manager.update_last_used(kb_name):
@@ -231,6 +296,9 @@ def use_kb(kb_name: Optional[str] = None):
         config.notes_dir = original_notes_dir
         config.zk_dir = original_zk_dir
         config.chroma_dir = original_chroma_dir
+        config.readonly = original_readonly
+        config.include_patterns = original_include
+        config.exclude_patterns = original_exclude
 
         # 重置单例，下次访问会用恢复后的配置重建
         _reset_singletons()

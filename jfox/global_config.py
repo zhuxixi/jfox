@@ -50,7 +50,7 @@ def pick_fallback_default(names: Iterable[str], removed: str) -> Optional[str]:
 
 @dataclass
 class KnowledgeBaseEntry:
-    """知识库条目"""
+    """知识库条目（含可选只读挂载元数据，#536）"""
 
     name: str
     path: str
@@ -58,14 +58,61 @@ class KnowledgeBaseEntry:
     description: Optional[str] = None
     last_used: Optional[str] = None
     searchable: bool = True
+    readonly: bool = False
+    mount_type: Optional[str] = None  # None=本地可写库 | "git" | "dir"
+    mount_source: Optional[str] = None  # 原始来源（本地路径或远端 Git URL）
+    mount_branch: Optional[str] = None  # Git 分支（可选）
+    mount_include: List[str] = field(default_factory=list)
+    mount_exclude: List[str] = field(default_factory=list)
+    last_synced: Optional[str] = None
+    owner: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        data: Dict[str, Any] = {
+            "name": self.name,
+            "path": self.path,
+            "created": self.created,
+            "description": self.description,
+            "last_used": self.last_used,
+            "searchable": self.searchable,
+        }
+        # 普通本地库不写冗余挂载字段，保持旧配置快照零变动
+        if self.readonly or self.mount_type is not None or self.mount_source is not None:
+            data.update(
+                {
+                    "readonly": bool(self.readonly),
+                    "mount_type": self.mount_type,
+                    "mount_source": self.mount_source,
+                    "mount_branch": self.mount_branch,
+                    "mount_include": list(self.mount_include),
+                    "mount_exclude": list(self.mount_exclude),
+                    "last_synced": self.last_synced,
+                    "owner": self.owner,
+                }
+            )
+        return data
 
     @classmethod
     def from_dict(cls, name: str, data: Dict[str, Any]) -> "KnowledgeBaseEntry":
         raw_searchable = data.get("searchable", True)
         searchable = raw_searchable if isinstance(raw_searchable, bool) else True
+        raw_readonly = data.get("readonly", False)
+        readonly = raw_readonly if isinstance(raw_readonly, bool) else False
+        raw_mount_type = data.get("mount_type")
+        mount_type = raw_mount_type if raw_mount_type in ("git", "dir") else None
+        if mount_type is not None:
+            readonly = True
+
+        def _str_list(val: Any) -> List[str]:
+            if not isinstance(val, list):
+                return []
+            return [x.strip() for x in val if isinstance(x, str) and x.strip()]
+
+        def _opt_str(val: Any) -> Optional[str]:
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            return None
+
         return cls(
             name=name,
             path=data.get("path", ""),
@@ -73,6 +120,14 @@ class KnowledgeBaseEntry:
             description=data.get("description"),
             last_used=data.get("last_used"),
             searchable=searchable,
+            readonly=readonly,
+            mount_type=mount_type,
+            mount_source=_opt_str(data.get("mount_source")),
+            mount_branch=_opt_str(data.get("mount_branch")),
+            mount_include=_str_list(data.get("mount_include")),
+            mount_exclude=_str_list(data.get("mount_exclude")),
+            last_synced=_opt_str(data.get("last_synced")),
+            owner=_opt_str(data.get("owner")),
         )
 
 
@@ -983,6 +1038,32 @@ class GlobalConfigManager:
             return Path(config.knowledge_bases[name].path)
         return None
 
+    def get_kb_entry(self, name: str) -> Optional[KnowledgeBaseEntry]:
+        """获取指定知识库的完整注册条目（#536）"""
+        config = self._load()
+        return config.knowledge_bases.get(name)
+
+    def add_mounted_kb(self, entry: KnowledgeBaseEntry) -> bool:
+        """注册外部只读挂载知识库（#536）"""
+        config = self._load()
+        if entry.name in config.knowledge_bases:
+            logger.warning(f"Knowledge base '{entry.name}' already exists")
+            return False
+        entry.readonly = True
+        config.knowledge_bases[entry.name] = entry
+        self._config = config
+        return self._save()
+
+    def update_mount_sync_time(self, name: str, synced_at: str) -> bool:
+        """更新挂载知识库最近同步时间戳（#536）"""
+        config = self._load()
+        entry = config.knowledge_bases.get(name)
+        if entry is None:
+            return False
+        entry.last_synced = synced_at
+        self._config = config
+        return self._save()
+
     def list_knowledge_bases(self) -> List[KnowledgeBaseEntry]:
         """列出所有知识库"""
         config = self._load()
@@ -1039,11 +1120,15 @@ class GlobalConfigManager:
         return self._save()
 
     def set_default(self, name: str) -> bool:
-        """设置默认知识库"""
+        """设置默认知识库（拒绝将只读挂载库设为默认库，#536）"""
         config = self._load()
 
         if name not in config.knowledge_bases:
             logger.warning(f"Knowledge base '{name}' not found")
+            return False
+
+        if config.knowledge_bases[name].readonly:
+            logger.warning(f"Knowledge base '{name}' is mounted read-only and cannot be default")
             return False
 
         config.default = name

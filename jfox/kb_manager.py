@@ -45,6 +45,12 @@ class KBStats:
     last_used: Optional[str] = None
     description: Optional[str] = None
     is_current: bool = False
+    searchable: bool = True
+    readonly: bool = False
+    mount_type: Optional[str] = None
+    mount_source: Optional[str] = None
+    last_synced: Optional[str] = None
+    owner: Optional[str] = None
 
 
 class KnowledgeBaseManager:
@@ -83,8 +89,8 @@ class KnowledgeBaseManager:
         if self.config_manager.kb_exists(name):
             return False, f"Knowledge base '{name}' already exists"
 
-        # 检查名称不与保留目录冲突（default KB 的内部目录）
-        reserved_names = {"notes", ".zk", ".zk_config.json"}
+        # 检查名称不与保留目录冲突（default KB 与挂载缓存的内部目录）
+        reserved_names = {"notes", ".zk", ".mounts", ".zk_config.json"}
         if name.lower() in reserved_names:
             return False, f"Name '{name}' is reserved and cannot be used as a KB name"
 
@@ -146,12 +152,25 @@ class KnowledgeBaseManager:
         if not self.config_manager.kb_exists(name):
             return False, f"Knowledge base '{name}' not found"
 
-        # 获取路径
+        # 获取路径与条目（用于区分只读挂载库 #536）
+        entry = self.config_manager.get_kb_entry(name)
         path = self.config_manager.get_kb_path(name)
+        is_readonly = isinstance(entry, KnowledgeBaseEntry) and entry.readonly is True
 
         # 从配置中移除
         if not self.config_manager.remove_knowledge_base(name):
             return False, "Failed to unregister knowledge base"
+
+        # #536 只读挂载库：只清理本机 .mounts/<name>/ 缓存，绝不删除外部源目录
+        if is_readonly:
+            cache_dir = DEFAULT_KB_PATH.expanduser() / ".mounts" / name
+            if cache_dir.exists():
+                shutil.rmtree(cache_dir, ignore_errors=True)
+            return (
+                True,
+                f"Unmounted read-only KB '{name}' "
+                f"(local cache cleaned; external source preserved at {path})",
+            )
 
         # 删除数据（如果需要）
         if delete_data and path and path.exists():
@@ -205,6 +224,13 @@ class KnowledgeBaseManager:
         if not self.config_manager.kb_exists(name):
             return False, f"Knowledge base '{name}' not found"
 
+        entry = self.config_manager.get_kb_entry(name)
+        if isinstance(entry, KnowledgeBaseEntry) and entry.readonly is True:
+            return (
+                False,
+                f"Knowledge base '{name}' is mounted read-only and cannot be set as default",
+            )
+
         # 更新最后使用时间
         self.config_manager.update_last_used(name)
 
@@ -255,14 +281,33 @@ class KnowledgeBaseManager:
         return None
 
     def _get_kb_stats(self, entry: KnowledgeBaseEntry) -> KBStats:
-        """获取知识库统计信息"""
+        """获取知识库统计信息（兼容只读挂载库自定义目录布局，#536）"""
         path = Path(entry.path)
 
         # 统计笔记数量
         total = 0
         by_type = {"fleeting": 0, "literature": 0, "permanent": 0, "session": 0}
 
-        if path.exists():
+        if entry.readonly:
+            from .mount.state import load_mount_state
+
+            cfg = ZKConfig.for_entry(entry)
+            state = load_mount_state(cfg.zk_dir)
+            if state is not None:
+                for tf in state.files.values():
+                    if tf.note_type:
+                        by_type[tf.note_type] = by_type.get(tf.note_type, 0) + 1
+                    total += 1
+            elif path.exists():
+                from .note_index import NoteIndex
+
+                idx = NoteIndex(cfg)
+                idx.rebuild()
+                for meta in idx.get_all():
+                    t_val = meta.type.value
+                    by_type[t_val] = by_type.get(t_val, 0) + 1
+                    total += 1
+        elif path.exists():
             notes_dir = path / "notes"
             if notes_dir.exists():
                 for note_type in ["fleeting", "literature", "permanent", "session"]:
@@ -281,6 +326,12 @@ class KnowledgeBaseManager:
             last_used=entry.last_used,
             description=entry.description,
             is_current=False,
+            searchable=entry.searchable,
+            readonly=entry.readonly,
+            mount_type=entry.mount_type,
+            mount_source=entry.mount_source,
+            last_synced=entry.last_synced,
+            owner=entry.owner,
         )
 
     def get_current_kb_info(self) -> Optional[KBStats]:

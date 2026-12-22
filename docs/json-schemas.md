@@ -41,7 +41,7 @@ else:
 |------|--------------|----------|----------|
 | `init` | `success, message, name` | 平铺 | `{success, error}` |
 | `add` | `success, id, title, kb, note{id,title,type,filepath,links}`（`kb` 为实际写入的注册库名，string，#584）+ 可选 `agent,session_file,agent_model`（#578）+ 可选 `warnings, ambiguous_links[], backfill_failures, rollback_failures, backfill_note_save_failed, vector_dimension_warning, semantic_index_warning`（#470 正文命中同名标题时 `ambiguous_links[]` 与 `warnings` 一并给出；#519 无语义组件时降级提示）+ 可选 `kb_warning`（#584：未显式指定 `--kb`/`JFOX_KB` 而落在测试库时的告警文案，string；`--json` 下 logger 被静默，仅此字段可见） | 嵌套 `note`；顶层冗余 `id`/`title` | 重复：`{success, skipped:"duplicate", duplicate{matched_id,matched_title,matched_by,score}, kb}`（`kb` 为实际目标注册库名，#584）；其余 `{success, error}` |
-| `search` | `success, query, mode, include_archived, kbs[], total, results[]`（每项含 `id, title, type, document, metadata{title,type,tags,...}, score, kb`，多库 RRF 融合另含 `kb_score, kb_rank`；`kbs` 为参与检索的库名列表；#560 顶层 `title`/`type` 为 `metadata` 快捷提升；#534 新增 `kbs`/`kb`）+ 可选 `kb_errors{}`（部分库失败时）+ 可选 `warnings[]`（#519 单库降级或 #534 多库 `embed_unavailable`/`dimension_mismatch`/`kb_search_error`） | 列表 `results` | `{success, error}`；`--mode semantic` 且无语义服务时拒绝：`{success, code:"embed_dependency_missing", error}`（#519） |
+| `search` | `success, query, mode, include_archived, kbs[], total, results[]`（每项含 `id, title, type, document, metadata{title,type,tags,...}, score, kb`，挂载只读库条目另含 `readonly:true` #536，多库 RRF 融合另含 `kb_score, kb_rank`；`kbs` 为参与检索的库名列表；#560 顶层 `title`/`type` 为 `metadata` 快捷提升；#534 新增 `kbs`/`kb`）+ 可选 `kb_errors{}`（部分库失败时）+ 可选 `warnings[]`（#519 单库降级或 #534 多库 `embed_unavailable`/`dimension_mismatch`/`kb_search_error`） | 列表 `results` | `{success, error}`；`--mode semantic` 且无语义服务时拒绝：`{success, code:"embed_dependency_missing", error}`（#519） |
 | `status` | `success, knowledge_base{path,exists}, stats, backend{type,model,dimension,source}, embedding{local_package,daemon_running,service_available}, index_health{checked,healthy,vector_missing,vector_orphaned,bm25_missing,bm25_orphaned[,error]}`（#519 可用性块；#363 `backend.source` 取 `daemon`/`local`/`unloaded`，`unloaded` 时 `dimension` 为 `null`；#625 `index_health` 纯只读聚合双索引差集计数，读取降级时 `checked:"unavailable"` 且 `healthy:null`） | 嵌套四段 | `{success, error}` |
 | `list` | `success, total, notes[]`（项含 `outgoing,incoming`） | 列表 `notes` | `{success, error}` |
 | `show` | `success` + `id,title,type,created,updated,tags,links,backlinks,topic,filepath,content,content_body` + 可选 `source,archived,agent,session_file,agent_model`、candidate 字段（`gem_level` 等）、溯源字段（`source_fragments` 等） | 顶层平铺 | `{success, error}` |
@@ -67,6 +67,16 @@ else:
 | `model download` | `model, success, cache_dir, instructions` | 平铺 | `{success:false, error}`（意外异常也保证 JSON） |
 
 ## 子应用命令 schema
+
+### mount（#536）
+
+| 命令 | 成功顶层字段 | 实体位置 | 失败形状 |
+|------|--------------|----------|----------|
+| `mount add <name> <source> --json` | `success, mount{name,path,readonly,mount_type,mount_source,mount_branch,mount_include[],mount_exclude[],searchable,owner,last_synced,last_commit,indexed_notes,cache_dir}` + 可选 `sync{name,strategy,pulled,commit,added,updated,removed,relocated,unchanged,skipped_non_notes,semantic_skipped,warnings[],errors[],synced_at}` | 嵌套 `mount` / `sync` | `{success, error[, code]}` |
+| `mount list --json` | `success, total, mounts[]` | 列表 `mounts` | `{success, error}` |
+| `mount info <name> --json` | `success, mount{...}` | 嵌套 `mount` | `{success, error}` |
+| `mount sync [name\|--all] --json` | `success, synced[]` + 可选 `errors{}` | 列表 `synced` | `{success, error}` / `{success:false, error, synced[], errors{}}` |
+| `mount remove <name> --json` | `success, removed, cache_removed, source_preserved` | 平铺 | `{success, error}` |
 
 ### template
 
