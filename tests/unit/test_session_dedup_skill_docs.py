@@ -1,4 +1,4 @@
-"""Static contracts for the S2 dedup gate docs across three platforms."""
+"""Static contracts for the S2 dedup gate docs."""
 
 from pathlib import Path
 
@@ -9,13 +9,9 @@ pytestmark = [pytest.mark.unit, pytest.mark.fast]
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SESSION_SKILLS = [
     REPO_ROOT / "skills-recommend/pi/jfox-session-to-permanent/SKILL.md",
-    REPO_ROOT / "packages/cc-plugin/skills/session-to-permanent/SKILL.md",
-    REPO_ROOT / "packages/kimi-plugin/skills/jfox-session-to-permanent/SKILL.md",
 ]
 COMMAND_REFS = [
     REPO_ROOT / "skills-recommend/pi/jfox-common/SKILL.md",
-    REPO_ROOT / "packages/cc-plugin/skills/manage/SKILL.md",
-    REPO_ROOT / "packages/kimi-plugin/skills/jfox-manage/SKILL.md",
 ]
 
 

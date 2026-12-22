@@ -93,7 +93,7 @@ jfox prompts list --limit 50        # 浏览已记录 prompt（默认每页 20�
 jfox prompts config                 # 查看/设置采集与判断配置（如 default_limit）
 ```
 
-采集链路：hook（Claude Code）/ pi 扩展 → 本地 spool → POST daemon → `user_prompts` 表。daemon 不可用时 spool 保留不丢，用 `drain` 恢复。pi 会话来源标记为 `pi-coding-agent`，Claude Code 为 `claude-code`。
+采集链路：pi 扩展 / Antigravity 插件 → 本地 spool → POST daemon → `user_prompts` 表。daemon 不可用时 spool 保留不丢，用 `drain` 恢复。pi 会话来源标记为 `pi-coding-agent`，Antigravity 为 `antigravity`（同时兼容历史或外部 `claude-code` 事件）。
 
 ## 与 jfox-promote 的分工
 

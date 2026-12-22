@@ -12,7 +12,7 @@ description: |
 
 # JFox 总览与路由
 
-JFox 是一个本地优先的 Zettelkasten 知识管理 CLI：混合搜索（BM25 + 语义）、知识图谱、多知识库，并提供 Claude Code / Kimi Code 插件集成。
+JFox 是一个本地优先的 Zettelkasten 知识管理 CLI：混合搜索（BM25 + 语义）、知识图谱、多知识库，并提供 Pi 与 Antigravity 集成。
 
 本 skill **只做总览与路由**：帮你判断「该用哪个 skill」，然后把具体动作派发出去。它不自己执行搜索 / 导入 / 整理 / 保存会话 / 管理这些动作。
 
@@ -46,11 +46,8 @@ uv tool install jfox-cli
 | 把读过的书作为资产管进书架（PDF + scan2book bundle） | `jfox-bookshelf` | 书架 / 加书 / bookshelf |
 | 触发 GitHub Actions CI 测试 | `jfox-ci` | 跑测试 / 跑 ci / run tests |
 | 发版（bump → CHANGELOG → PR → Release） | `jfox-release` | 发版 / release / bump version |
-| 发 cc-plugin（Claude Code marketplace） | `jfox-release-cc-plugin` | 发 cc-plugin / plugin 发版 |
-| 发 kimi-plugin | `jfox-release-kimi-plugin` | 发 kimi-plugin / bump kimi version |
-| 三件套编排发版（jfox + cc + kimi） | `jfox-release-all` | 全发 / release all / 三件套发版 |
 
-16 个 skill 一句话职责：
+13 个 skill 一句话职责：
 
 - **jfox-search** — 笔记检索：BM25 / 语义 / 混合搜索、跨库检索（`--kb a,b` / `--all-kb`）+ 知识图谱查询。
 - **jfox-ingest** — git 仓库 → fleeting 素材笔记（git log / PR / issues）。
@@ -64,9 +61,6 @@ uv tool install jfox-cli
 - **jfox-bookshelf** — 书架资产管理：PDF + scan2book bundle，纯文件管理不进索引。
 - **jfox-ci** — 触发 GitHub Actions CI（fast / full / core）。
 - **jfox-release** — jfox CLI 版本发布：bump → CHANGELOG verify → PR → GitHub Release。
-- **jfox-release-cc-plugin** — cc-plugin（Claude Code marketplace）发版：三处版本同步 bump → PR。
-- **jfox-release-kimi-plugin** — kimi-plugin 发版：单一版本号 bump → PR。
-- **jfox-release-all** — 三件套编排发版：detect 改动 → 跳过无改动者 → 批量 bump PR → jfox Release。
 
 ## 笔记模型（一句话）
 
@@ -79,7 +73,7 @@ JFox 笔记分 fleeting / literature / permanent 三类（另有 session / candi
 3. **会话沉淀**：只需存档对话用 `jfox-session-summary`（存为 session 笔记，记录行为历史）；要把这次对话里的当前现状（事实/决策/ADR）提炼为 permanent，用 `jfox-session-to-permanent`（强制去重 + 落库前审阅）。
 4. **知识库维护**：`jfox-common`（§5 体检 / 衰减信号检测）→ `jfox-organize`（清理 orphans / 补链接；图谱优化发现主题密集时交接 jfox-moc）→ `jfox-moc`（建/维护主题地图）。
 5. **多机共享 / 只读挂载**：`jfox-common`（§3.7 `jfox mount add` / `mount sync` 增量同步）→ `jfox-search`（`--all-kb` 跨库检索，`readonly: true` 命中项用 `jfox show <id> --kb <mount>` 只读查看）。
-6. **发版**：`jfox-ci`（PR 前跑 fast 测试）→ `jfox-release`（bump + CHANGELOG + PR + Release）；多组件同时发用 `jfox-release-all` 编排。
+6. **发版**：`jfox-ci`（PR 前跑 fast 测试）→ `jfox-release`（bump + CHANGELOG + PR + Release）。
 
 ## 公共约定（一句话）
 

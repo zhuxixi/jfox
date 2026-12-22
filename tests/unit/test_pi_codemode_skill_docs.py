@@ -9,10 +9,6 @@ pytestmark = [pytest.mark.unit, pytest.mark.fast]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SKILL_PI = REPO_ROOT / "skills-recommend/pi/jfox-session-to-permanent/SKILL.md"
-SKILL_OTHER = [
-    REPO_ROOT / "packages/cc-plugin/skills/session-to-permanent/SKILL.md",
-    REPO_ROOT / "packages/kimi-plugin/skills/jfox-session-to-permanent/SKILL.md",
-]
 
 FENCE_RE = re.compile(r"```[a-z]*\n(.*?)```", re.DOTALL)
 
@@ -69,11 +65,6 @@ def test_pi_skill_has_codemode_section():
 
 def test_pi_skill_has_both_templates():
     assert has_both_templates(_read(SKILL_PI))
-
-
-@pytest.mark.parametrize("path", SKILL_OTHER, ids=lambda p: p.parent.name)
-def test_other_platforms_have_no_codemode(path):
-    assert "codemode" not in _read(path)
 
 
 def test_auto_tier_template_keeps_dedup_gate():

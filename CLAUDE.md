@@ -83,7 +83,7 @@ Notes are Markdown files with YAML frontmatter stored under `~/.zettelkasten/<kb
 | `embedding_migration.py` | 全 KB 向量维度不匹配检测（#442）：daemon start/restart 时比对各 KB Chroma 集合维度与 daemon 服务维度，发现旧模型建库则交互式逐 KB 提示 rebuild，单 KB 失败不阻断其余 |
 | `fragment/` | 碎片子系统（采集已退役，#498）：detector 分类与 `ingest_event` 采集链删除，仅留 store SQLite(WAL) 与历史回溯 CLI `jfox fragments list/show`；旧 `session_fragments` 表保留供 prompts `backfill` 回填 |
 | `bookshelf/` | 好书资产管理：store 文件夹 CRUD + meta jfox 自有元数据（wrap scan2book manifest，兼容 v1 扁平布局——manifest/pages/images 平铺顶层无需 `bundle/` 包裹）+ cli sub-app；add 时校验 manifest 页数与实际页文件漂移（漂移 JSON 出 `drift` 告警，`--reconcile` 入库即重算修平），事后 `jfox bookshelf fix <slug>` 从页文件重算 page_count/pages 清单并同步 manifest/meta（#360/#649）；纯文件管理不进索引 |
-| `prompts/` | Prompt 记录与按需判断（#399，已合 parts 2-6）：记录层全量保存 CC / pi / Antigravity `UserPromptSubmit` 到 `user_prompts`（与 fragment 共用 fragments.db，`JFOX_FRAGMENTS_DB` 可覆盖；cc-plugin hook / pi-plugin / antigravity-plugin 先原子写 spool `~/.zettelkasten/prompt-spool/`（带 UTC `captured_at`，`JFOX_PROMPT_SPOOL_DIR` 可覆盖）再尽力 POST daemon `/api/prompt`，失败留 spool 待 daemon 启动自动异步 drain 或手动 `jfox prompts drain` 导入，入库优先采用合法带时区 `captured_at`，#594/#651）；判断层 `judge.py` session 批量编排（claim 租约 → `transcript.py` 按 `prompt_capture.transcript_roots` 白名单读取 CC + Antigravity transcript 并生成三模式上下文 → `runner.py` 外部 runner → `grounding.py` strict grounding → 存 candidate 带 `source_prompts` 溯源），成功只写 pending 留人工 disposition；`actions.py`+`cli.py` 人工处置面 `jfox prompts list/show/status/drain/backfill/judge/promote/unresolved/resolve-unresolved/ignore/retry/config`（#508；`status` 暴露 `spool_pending` 积压计数，#594），`lifecycle.py` 订阅 candidate 直接 promote/reject 时同步 judgment；runner 安全边界：argv + shell=False、prompt 只走 stdin、reserved flags 不被 `extra_args` 覆盖；配置在 `~/.zk_config.json` 的 `prompt_capture` 与 `prompt_judge` 两节 |
+| `prompts/` | Prompt 记录与按需判断（#399，已合 parts 2-6）：记录层全量保存 pi / Antigravity 及兼容的 `UserPromptSubmit` 事件到 `user_prompts`（与 fragment 共用 fragments.db，`JFOX_FRAGMENTS_DB` 可覆盖；pi-plugin / antigravity-plugin 先原子写 spool `~/.zettelkasten/prompt-spool/`（带 UTC `captured_at`，`JFOX_PROMPT_SPOOL_DIR` 可覆盖）再尽力 POST daemon `/api/prompt`，失败留 spool 待 daemon 启动自动异步 drain 或手动 `jfox prompts drain` 导入，入库优先采用合法带时区 `captured_at`，#594/#651）；判断层 `judge.py` session 批量编排（claim 租约 → `transcript.py` 按 `prompt_capture.transcript_roots` 白名单读取 CC + Antigravity transcript 并生成三模式上下文 → `runner.py` 外部 runner → `grounding.py` strict grounding → 存 candidate 带 `source_prompts` 溯源），成功只写 pending 留人工 disposition；`actions.py`+`cli.py` 人工处置面 `jfox prompts list/show/status/drain/backfill/judge/promote/unresolved/resolve-unresolved/ignore/retry/config`（#508；`status` 暴露 `spool_pending` 积压计数，#594），`lifecycle.py` 订阅 candidate 直接 promote/reject 时同步 judgment；runner 安全边界：argv + shell=False、prompt 只走 stdin、reserved flags 不被 `extra_args` 覆盖；配置在 `~/.zk_config.json` 的 `prompt_capture` 与 `prompt_judge` 两节 |
 | `candidates/` | 候选宝石过审 CLI（#497 从 gem_synth 原样解耦迁移）：`jfox candidates list/show/promote/reject`，命令名/输出不变，#459 起补齐 `--json` 快捷；gem_synth 自动合成与合成进度命令已整体退役（#498，daemon 只剩 auto-summary/backup loop） |
 | `dedup.py` / `dedup_lifecycle.py` | 顶层 dedup 表（原 `gem_synth/dedup.py`，#498 迁移）：正文余弦查重 SQLite，`jfox add` 防重共查；`dedup_lifecycle.py` 订阅 note delete/archive/promote/reject 同步 dedup 行（删除/归档清行、promote 改类型——残留 embedding 会让 add 误拦重新添加已删内容，#383 语义） |
 | `similarity.py` / `similarity_cli.py` | S2 判重校准基线（#586/#587）：live permanent 向量快照算最近邻相似度分位基线（p50–p99），候选按库分位判 verdict——<p20 `new`、p20–p90 `gray`、≥p90 `covered`、基线不可用 `unavailable`（fail-closed，不得回退原始 cosine 阈值）；分位线 20/90 为 #607 dogfood 校准（自 50/90），常量 `DEFAULT_PASS_BELOW`/`DEFAULT_GRAY_BELOW`，CLI 字面默认值避免启动拉 numpy、由 `tests/integration/test_similarity_cli.py` 钉住——改常量须同步改 CLI 字面量；`MIN_BASELINE_NOTES=30` 不足即 unavailable；基线缓存 `.zk/similarity_stats.json`（key=model/dimension/note_count/`index_rebuilt_at`，`--refresh` 强制重算）；`classify_vector_id` ghost/archived/live 三态分类自 `moc/cluster.py` 迁入（cluster.py re-import 兼容）；CLI `jfox similarity stats/check` |
@@ -160,7 +160,7 @@ Four jobs in `.github/workflows/integration-test.yml`:
 - **Full** (manual): All tests, all OS, all Python versions
 - **Coverage** (after fast): Runs coverage on fast tests, uploads HTML/XML artifacts
 
-**CI 触发受 `paths` 限制**：`integration-test.yml` 的 `paths` 含 `jfox/**`/`tests/**`/`pyproject.toml`/`**/*.md`/`scripts/**`/`docs/cli-descriptions.yaml`/`packages/**`/`.markdownlint-cli2.jsonc`/自身——#418 起 Markdown 文件改动也触发 CI（lint job 跑 markdownlint，并跑生成文档 drift gate：重跑 `scripts/generate_docs.py` 后 `git diff` 须为空且无 untracked 生成文件，#476/#480）；#480 起 `packages/**`（含 cc/kimi-plugin 发版 bump 的 json）改动也触发 CI。发版 bump PR 因此会跑测试；release-helper 测试仍须按当前版本动态算「下一版」（勿硬编码）——这是测试正确性要求，与 CI 触发范围无关（#382 的教训保留）。
+**CI 触发受 `paths` 限制**：`integration-test.yml` 的 `paths` 含 `jfox/**`/`tests/**`/`pyproject.toml`/`**/*.md`/`scripts/**`/`docs/cli-descriptions.yaml`/`packages/**`/`.markdownlint-cli2.jsonc`/自身——#418 起 Markdown 文件改动也触发 CI（lint job 跑 markdownlint，并跑生成文档 drift gate：重跑 `scripts/generate_docs.py` 后 `git diff` 须为空且无 untracked `docs/cli-reference.md`，#476/#480/#696）；`packages/**` 改动也触发 CI。发版 bump PR 因此会跑测试；release-helper 测试仍须按当前版本动态算「下一版」（勿硬编码）——这是测试正确性要求，与 CI 触发范围无关（#382 的教训保留）。
 
 **Release** workflow in `.github/workflows/publish.yml`: publishes to PyPI on GitHub release publication.
 
@@ -168,18 +168,13 @@ Four jobs in `.github/workflows/integration-test.yml`:
 
 ## Release Tooling
 
-三条独立发版轨道，各有单组件 skill + 一个编排 skill（`.claude/skills/`）：
+单一 `jfox` CLI 发版轨道（#696 已移除不再维护的 cc-plugin、kimi-plugin 与三件套编排轨道）：
 
 | 轨道 | skill | helper | 发版方式 |
 |------|-------|--------|----------|
-| jfox CLI | `/release` | `release_helper.py` | tag `v*` + GitHub Release（触发 PyPI publish） |
-| cc-plugin | `/release-cc-plugin` | `release_cc_plugin_helper.py` | 三处版本号原子 bump + PR，合 main 即发布（`/plugin update` 拉新） |
-| kimi-plugin | `/release-kimi-plugin` | `release_kimi_plugin_helper.py` | 单一 version bump + PR，合 main 即发布 |
-| 编排 | `/release-all` | `release_all_helper.py` | detect 三组件跳过无改动者、批量建 PR、最后发 jfox Release |
+| jfox CLI | `jfox-release`（`skills-recommend/pi/jfox-release/`） | `.claude/skills/release/release_helper.py` | bump `pyproject.toml` + `jfox/__init__.py` + `uv.lock` + `CHANGELOG.md` → PR → tag `v*` + GitHub Release（触发 PyPI publish） |
 
-- **三组件版本轨道独立**，语义各自不同；`/release-all` 只统一编排、不统一版本号。
-- **只有 jfox CLI 打 tag / 发 GitHub Release**；cc/kimi 仅 bump + PR。
-- `release_helper.py verify`（#333）：创建 jfox GitHub Release 前核对 `last_tag..HEAD` 功能 commit 的 PR 号是否都进 CHANGELOG 顶段，防 bump 后被外部 PR 抢先合入致漏项（v1.1.0/v1.5.0 踩过）。`/release` Step 9 与 `/release-all` 都调用。
+- `release_helper.py verify`（#333）：创建 jfox GitHub Release 前核对 `last_tag..HEAD` 功能 commit 的 PR 号是否都进 CHANGELOG 顶段，防 bump 后被外部 PR 抢先合入致漏项（v1.1.0/v1.5.0 踩过）。
 - CHANGELOG 条目格式受 markdownlint 约束（MD022/MD032：标题/列表前后空行）：`release_helper.py` 的 `generate_changelog` 已合规（#431），发版后手补条目（verify 兜底，如 #432/#433）同样须守，否则 CI lint job 挂。
 
 ## Windows Notes
@@ -188,24 +183,17 @@ Four jobs in `.github/workflows/integration-test.yml`:
 - Set `PYTHONUTF8=1` and `chcp 65001` for encoding
 - HuggingFace mirror for China: `export HF_ENDPOINT=https://hf-mirror.com`
 
-## Claude Code Plugin
+## Agent Integrations & Skills
 
-JFox ships as a Claude Code plugin. Two-tier structure:
+仓库内的 Agent 集成收敛为 **Pi 与 Antigravity 双宿主**（#696 已彻底移除 `packages/cc-plugin/`、`packages/kimi-plugin/` 与 `skills-recommend/kimi-cli/`）：
 
-- `.claude-plugin/marketplace.json` — top-level marketplace registry (version, description)
-- `packages/cc-plugin/.claude-plugin/plugin.json` — plugin source metadata
-- `packages/cc-plugin/skills/` — 9 skills: `search`, `ingest`, `manage`, `organize`, `promote`, `session-summary`, `session-to-permanent`, `using-jfox`, `bookshelf`
-
-**Plugin versioning**: bump version in **three** places together — `packages/cc-plugin/.claude-plugin/plugin.json` (`version`) and both version fields in `.claude-plugin/marketplace.json` (`metadata.version` + `plugins[0].version`). 漏改任一处都会导致 marketplace 与 plugin 版本不一致。Current: 0.8.4.
-**Skill rename history**: `kb` → `manage` (v0.2.0) — "manage" is the canonical KB lifecycle + CRUD skill.
-**Non-Claude-Code platforms**: `skills-recommend/`（`pi/` + `kimi-cli/`）是 pi / Kimi CLI 适配版 SKILL.md 集（如 `pi/jfox-moc`，#419）——CLI 语义或命令面变更时须与 cc-plugin skills 同步更新；`pi/` 副本 #639 起 Pi 与 Antigravity 双宿主共用，须保持宿主无关：溯源与审阅交互按宿主映射（`--agent` 第四值 `antigravity`，session-path 用 Antigravity `transcript.jsonl` 绝对路径；交互 Antigravity 原生 `ask_question` 多选 / Pi `question` 单选 / 无工具纯文本兜底），取不到的参数省略不传空串
-**pi prompt 采集扩展**（#462）：`packages/pi-plugin/extensions/jfox-prompt-capture.ts`（TypeScript 单文件、零 npm 依赖、node ≥ 22.6 直跑）监听 pi input 事件→合成 CC 兼容事件→原子写 spool 再尽力 POST daemon `/api/prompt`，与 cc-plugin hook 同链路、复用 `jfox prompts drain` 兜底（仅采集交互会话：`source` 为 extension/print、`ctx.mode` 为 print/json、`ctx.hasUI===false` 皆过滤，#557）；`user_prompts.source` 由 `prompts/service.py` 透传顶层 source（pi → `pi-coding-agent`，CC 默认 `claude-code`）；本地测试 `node --experimental-strip-types packages/pi-plugin/test/run-tests.ts`
-**Antigravity prompt 采集插件**（#651）：`packages/antigravity-plugin/`（原生布局：`plugin.json` + `hooks.json` + 零依赖 `scripts/jfox-prompt-capture.mjs`）订阅 `PreInvocation` 并严格门控 `invocationNum === 0`（含 proto3 默认 0 省略），毫秒级同步原子写 spool 后分离后台子进程 POST daemon `/api/prompt`、主进程立返 `{}` 不阻塞关键路径，`source` 标为 `antigravity`；`prompts/transcript.py` 支持 Antigravity `USER_INPUT`（剥离 `<USER_REQUEST>` 元数据）与 `PLANNER_RESPONSE`（跳过 `thinking`、保留正文与 `tool_calls`），`PromptCaptureConfig.transcript_roots` 默认纳入 `~/.gemini/antigravity{,-cli,-ide}/brain` 且由 `judge.py` 读取传给 `read_transcript_safe`；本地测试 `node packages/antigravity-plugin/test/run-tests.mjs`
-**Skill 多副本同步**: skill 文案/行为改动须同步所有镜像副本——`packages/cc-plugin/skills/`、`packages/kimi-plugin/skills/`、`skills-recommend/kimi-cli/`、`skills-recommend/pi/`，只改一处会各端行为分叉（#440 踩过同步模式）；例外：pi 的 session-to-permanent「codemode 加速」节（#585/#596）是 pi-only 能力，不得同步进 cc/kimi 副本——`tests/unit/test_pi_codemode_skill_docs.py` 静态契约锁定（含反向断言其他副本不得出现 "codemode"）
-**session-to-permanent S2 闸门已切 similarity check**（#586）：去重判定用 `jfox similarity check --title --content-file --json` 的 verdict（new/gray/covered/unavailable），不再用 `search --mode semantic` 原始 cosine 阈值；skill 文案被 `tests/unit/test_session_dedup_skill_docs.py` 静态锁定（必须含四 verdict token 与 similarity check 引用、不得残留 `--mode semantic`/`0.5–0.65`），改 S2 段落须过该测试
-**session-summary skill 文案静态锁定**（#578/#639）: 四平台 session-summary skill 与参数清单（manage/jfox-common）须含 `--agent`/`--session-path`/`--agent-model` 说明，由 `tests/unit/test_session_summary_skill_docs.py` 断言；#639 加锁宿主解耦——bash 示例禁硬编码 `--agent pi-coding-agent`/`$PI_SESSION_FILE`、禁 `/skill:` 斜杠引用，session-to-permanent 须含 `ask_question`/`is_multi_select` 宿主自适应交互；改这些 skill 文案须过该测试
-**skill 索引排障 repair-first 口径静态锁定**（#621）: 9 份 SKILL.md（manage/jfox-common + search 系列）与 README/installation/troubleshooting 的索引排障指引统一「verify 报漏索引/孤儿 → 首选 `jfox index repair`；`rebuild` 仅限切换 embedding 模型、repair 报 `vector_dimension_warning`、ChromaDB `Error finding id`、CLI 之外改动过多」口径，`tests/unit/test_skill_docs_repair_first.py` 双向钉死——旧「索引过时 → rebuild」措辞回潮或 repair-first 新句缺失都挂，改这些文案须过该测试
-**skill 只读挂载与跨库边界静态锁定**（#685）: 11 份 SKILL.md（四端 manage/jfox-common + 四端 search/jfox-search + 三端 using-jfox/jfox-overview）同步覆盖 `jfox mount` 生命周期、本地仓零写入（`--pull` opt-in）、`kb_readonly` 只读护栏与 `jfox show <note_id> --kb <hit.kb>` 查阅契约，由 `tests/unit/test_mount_skill_docs.py` 静态锁定，改这些文案须过该测试
+- **唯一 Skill 事实源**：`skills-recommend/pi/` 下的 13 个 SKILL.md 由 Pi 与 Antigravity 双宿主共用，须保持宿主无关：溯源与审阅交互按宿主映射（`--agent` 第四值 `antigravity`，session-path 用 Antigravity `transcript.jsonl` 绝对路径；交互 Antigravity 原生 `ask_question` 多选 / Pi `question` 单选 / 无工具纯文本兜底），取不到的参数省略不传空串（#639）；`jfox-session-to-permanent` 的「codemode 加速」节（#585/#596）由 `tests/unit/test_pi_codemode_skill_docs.py` 静态契约锁定。
+- **pi prompt 采集扩展**（#462）：`packages/pi-plugin/extensions/jfox-prompt-capture.ts`（TypeScript 单文件、零 npm 依赖、node ≥ 22.6 直跑）监听 pi input 事件→合成兼容事件→原子写 spool 再尽力 POST daemon `/api/prompt`，复用 `jfox prompts drain` 兜底（仅采集交互会话：`source` 为 extension/print、`ctx.mode` 为 print/json、`ctx.hasUI===false` 皆过滤，#557）；`user_prompts.source` 由 `prompts/service.py` 透传顶层 source（pi → `pi-coding-agent`）；本地测试 `node --experimental-strip-types packages/pi-plugin/test/run-tests.ts`。
+- **Antigravity prompt 采集插件**（#651）：`packages/antigravity-plugin/`（原生布局：`plugin.json` + `hooks.json` + 零依赖 `scripts/jfox-prompt-capture.mjs`）订阅 `PreInvocation` 并严格门控 `invocationNum === 0`（含 proto3 默认 0 省略），毫秒级同步原子写 spool 后分离后台子进程 POST daemon `/api/prompt`、主进程立返 `{}` 不阻塞关键路径，`source` 标为 `antigravity`；`prompts/transcript.py` 支持 Antigravity `USER_INPUT`（剥离 `<USER_REQUEST>` 元数据）与 `PLANNER_RESPONSE`（跳过 `thinking`、保留正文与 `tool_calls`），`PromptCaptureConfig.transcript_roots` 默认纳入 `~/.gemini/antigravity{,-cli,-ide}/brain` 且由 `judge.py` 读取传给 `read_transcript_safe`；本地测试 `node packages/antigravity-plugin/test/run-tests.mjs`。
+- **session-to-permanent S2 闸门已切 similarity check**（#586）：去重判定用 `jfox similarity check --title --content-file --json` 的 verdict（new/gray/covered/unavailable），不再用 `search --mode semantic` 原始 cosine 阈值；skill 文案被 `tests/unit/test_session_dedup_skill_docs.py` 静态锁定（必须含四 verdict token 与 similarity check 引用、不得残留 `--mode semantic`/`0.5–0.65`），改 S2 段落须过该测试。
+- **session-summary skill 文案静态锁定**（#578/#639）：`jfox-session-summary` 与参数清单（`jfox-common`）须含 `--agent`/`--session-path`/`--agent-model` 说明，由 `tests/unit/test_session_summary_skill_docs.py` 断言；#639 加锁宿主解耦——bash 示例禁硬编码 `--agent pi-coding-agent`/`$PI_SESSION_FILE`、禁 `/skill:` 斜杠引用，`jfox-session-to-permanent` 须含 `ask_question`/`is_multi_select` 宿主自适应交互；改这些 skill 文案须过该测试。
+- **skill 索引排障 repair-first 口径静态锁定**（#621）：`jfox-common`、`jfox-search` 与 `README.md`/`docs/installation.md`/`docs/troubleshooting.md` 的索引排障指引统一「verify 报漏索引/孤儿 → 首选 `jfox index repair`；`rebuild` 仅限切换 embedding 模型、repair 报 `vector_dimension_warning`、ChromaDB `Error finding id`、CLI 之外改动过多」口径，`tests/unit/test_skill_docs_repair_first.py` 双向钉死——旧「索引过时 → rebuild」措辞回潮或 repair-first 新句缺失都挂，改这些文案须过该测试。
+- **skill 只读挂载与跨库边界静态锁定**（#685）：`jfox-common`、`jfox-search` 与 `jfox-overview` 同步覆盖 `jfox mount` 生命周期、本地仓零写入（`--pull` opt-in）、`kb_readonly` 只读护栏与 `jfox show <note_id> --kb <hit.kb>` 查阅契约，由 `tests/unit/test_mount_skill_docs.py` 静态锁定，改这些文案须过该测试。
 
 ## Branch Rules
 

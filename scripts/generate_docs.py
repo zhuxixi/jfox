@@ -308,23 +308,12 @@ def write_reference(path: Path, content: str) -> None:
 def generate_all(
     cli_output: Path,
     descriptions: Path,
-    inventory_output: Path,
     readme_path: Path,
     models_path: Path,
-    packages_root: Path,
 ) -> None:
-    """Validate every source, then write both generated documents."""
+    """Validate every source, then write the generated CLI reference."""
     _ensure_isolated_config_environment()
 
-    # Lazy import: plugin_inventory imports GENERATED_MARKER from this module at
-    # top level, so a top-level import here would be circular.
-    from scripts.plugin_inventory import (
-        extract_skill_inventory,
-        render_inventory,
-    )
-
-    inventory_entries = extract_skill_inventory(packages_root)
-    inventory_markdown = render_inventory(inventory_entries)
     model_values = extract_model_enums(models_path)
     documented_values = parse_readme_enums(readme_path.read_text(encoding="utf-8"))
     validate_enum_coverage(model_values, documented_values)
@@ -339,7 +328,6 @@ def generate_all(
     cli_markdown = render_reference(commands, catalog)
 
     write_reference(cli_output, cli_markdown)
-    write_reference(inventory_output, inventory_markdown)
 
 
 _GENERATOR_TEMP_DIRS: list[tempfile.TemporaryDirectory[str]] = []
@@ -368,16 +356,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Generate the JFox English docs")
     parser.add_argument("--output", type=Path, default=Path("docs/cli-reference.md"))
     parser.add_argument("--descriptions", type=Path, default=Path("docs/cli-descriptions.yaml"))
-    parser.add_argument("--inventory-output", type=Path, default=Path("docs/plugin-inventory.md"))
     parser.add_argument("--readme", type=Path, default=Path("README.md"))
     parser.add_argument("--models", type=Path, default=Path("jfox/models.py"))
-    parser.add_argument("--packages-root", type=Path, default=Path("packages"))
     args = parser.parse_args()
     root = _repository_root()
-
-    # Lazy import inside main(): plugin_inventory imports GENERATED_MARKER from
-    # this module, so importing that name at module top level would be circular.
-    from scripts.plugin_inventory import PluginInventoryError
 
     def resolve(value: Path) -> Path:
         return value if value.is_absolute() else root / value
@@ -386,14 +368,10 @@ def main() -> int:
         generate_all(
             cli_output=resolve(args.output),
             descriptions=resolve(args.descriptions),
-            inventory_output=resolve(args.inventory_output),
             readme_path=resolve(args.readme),
             models_path=resolve(args.models),
-            packages_root=resolve(args.packages_root),
         )
     except EnumCoverageError as exc:
-        parser.error(str(exc))
-    except PluginInventoryError as exc:
         parser.error(str(exc))
     except OSError as exc:
         parser.error(str(exc))
@@ -402,7 +380,6 @@ def main() -> int:
     except ImportError as exc:
         parser.error(str(exc))
     print(f"Generated {resolve(args.output)}")
-    print(f"Generated {resolve(args.inventory_output)}")
     return 0
 
 
