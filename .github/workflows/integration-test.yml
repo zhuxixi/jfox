@@ -82,7 +82,7 @@ jobs:
       run: |
         uv run python scripts/generate_docs.py
         untracked_generated="$(git ls-files --others --exclude-standard -- \
-          docs/cli-reference.md docs/plugin-inventory.md)"
+          docs/cli-reference.md)"
         if ! git diff --exit-code; then
           tracked_drift=1
         else

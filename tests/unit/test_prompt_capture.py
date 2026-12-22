@@ -460,45 +460,6 @@ def test_startup_spool_drain_recovers_backlog_and_skips_when_disabled(tmp_path, 
         store.close()
 
 
-def test_cc_hook_injects_utc_captured_at_into_spool(tmp_path):
-    """CC fragment-capture.sh 离线写 spool 时自动注入合法 UTC captured_at（不覆盖已有值）。"""
-    import os
-    import re
-    import shutil
-    import subprocess
-    from pathlib import Path
-
-    bash = shutil.which("bash")
-    if not bash or os.name == "nt":
-        pytest.skip("bash hook test runs on POSIX")
-
-    hook = Path(__file__).resolve().parents[2] / "packages/cc-plugin/hooks/fragment-capture.sh"
-    spool = tmp_path / "cc-spool"
-    env = {
-        **os.environ,
-        "JFOX_PROMPT_SPOOL_DIR": str(spool),
-        "JFOX_DAEMON_URL": "http://127.0.0.1:1",  # 强制离线留 spool，绝不触碰 live daemon
-    }
-    env.pop("JFOX_INTERNAL_SESSION", None)
-
-    event = {"hook_event_name": "UserPromptSubmit", "session_id": "cc-s1", "prompt": "hi cc"}
-    proc = subprocess.run(
-        [bash, str(hook)],
-        input=json.dumps(event),
-        text=True,
-        capture_output=True,
-        env=env,
-        timeout=15,
-        check=False,
-    )
-    assert proc.returncode == 0
-    files = list(spool.glob("*.json"))
-    assert len(files) == 1
-    payload = json.loads(files[0].read_text(encoding="utf-8"))
-    assert payload["jfox_capture_id"]
-    assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", payload["captured_at"])
-
-
 def test_conftest_isolates_spool_dir_outside_real_home():
     """conftest 必须把 JFOX_PROMPT_SPOOL_DIR 隔离在临时目录，绝不能指向真实 HOME spool（#594 CR）。"""
     import os

@@ -12,16 +12,10 @@ BASH_BLOCK_RE = re.compile(r"```bash\n(.*?)```", re.DOTALL)
 
 SKILLS = [
     ROOT / "skills-recommend/pi/jfox-session-summary/SKILL.md",
-    ROOT / "skills-recommend/kimi-cli/jfox-session-summary/SKILL.md",
-    ROOT / "packages/cc-plugin/skills/session-summary/SKILL.md",
-    ROOT / "packages/kimi-plugin/skills/jfox-session-summary/SKILL.md",
 ]
 
 PARAM_LISTS = [
     ROOT / "skills-recommend/pi/jfox-common/SKILL.md",
-    ROOT / "skills-recommend/kimi-cli/jfox-common/SKILL.md",
-    ROOT / "packages/cc-plugin/skills/manage/SKILL.md",
-    ROOT / "packages/kimi-plugin/skills/jfox-manage/SKILL.md",
 ]
 
 PI_SESSION_TO_PERMANENT = ROOT / "skills-recommend/pi/jfox-session-to-permanent/SKILL.md"

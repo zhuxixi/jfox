@@ -1,4 +1,4 @@
-"""四端 SKILL.md 只读挂载（jfox mount）与跨库检索只读边界的静态防漂移测试（#685）。
+"""SKILL.md 只读挂载（jfox mount）与跨库检索只读边界的静态防漂移测试（#685）。
 
 命名纪律：conftest 按 nodeid 小写子串自动打标（search/suggest/query -> slow；
 vector/semantic/embedding -> embedding+very_slow；bulk/batch/large/many -> slow+bulk）。
@@ -17,22 +17,14 @@ pytestmark = [pytest.mark.unit, pytest.mark.fast]
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 MANAGE_MIRRORS: tuple[Path, ...] = (
-    REPO_ROOT / "packages" / "cc-plugin" / "skills" / "manage" / "SKILL.md",
-    REPO_ROOT / "packages" / "kimi-plugin" / "skills" / "jfox-manage" / "SKILL.md",
     REPO_ROOT / "skills-recommend" / "pi" / "jfox-common" / "SKILL.md",
-    REPO_ROOT / "skills-recommend" / "kimi-cli" / "jfox-common" / "SKILL.md",
 )
 
 RETRIEVAL_MIRRORS: tuple[Path, ...] = (
-    REPO_ROOT / "packages" / "cc-plugin" / "skills" / "search" / "SKILL.md",
-    REPO_ROOT / "packages" / "kimi-plugin" / "skills" / "jfox-search" / "SKILL.md",
     REPO_ROOT / "skills-recommend" / "pi" / "jfox-search" / "SKILL.md",
-    REPO_ROOT / "skills-recommend" / "kimi-cli" / "jfox-search" / "SKILL.md",
 )
 
 OVERVIEW_MIRRORS: tuple[Path, ...] = (
-    REPO_ROOT / "packages" / "cc-plugin" / "skills" / "using-jfox" / "SKILL.md",
-    REPO_ROOT / "packages" / "kimi-plugin" / "skills" / "using-jfox" / "SKILL.md",
     REPO_ROOT / "skills-recommend" / "pi" / "jfox-overview" / "SKILL.md",
 )
 

@@ -1,12 +1,10 @@
-"""session-to-permanent 三平台与 jfox-moc 文档的 MOC 归属静态契约检查。"""
+"""session-to-permanent 与 jfox-moc 文档的 MOC 归属静态契约检查。"""
 
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SESSION_SKILLS = [
     REPO_ROOT / "skills-recommend/pi/jfox-session-to-permanent/SKILL.md",
-    REPO_ROOT / "packages/cc-plugin/skills/session-to-permanent/SKILL.md",
-    REPO_ROOT / "packages/kimi-plugin/skills/jfox-session-to-permanent/SKILL.md",
 ]
 MOC_SKILL = REPO_ROOT / "skills-recommend/pi/jfox-moc/SKILL.md"
 

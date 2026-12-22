@@ -293,13 +293,11 @@ The architecture description is intentionally conceptual. The complete implement
 
 JFox can be used directly from the CLI or through agent-specific integrations:
 
-- **Claude Code** — The plugin in [`packages/cc-plugin/`](packages/cc-plugin/) provides knowledge-base management, search, ingest, organization, promotion, and session-related workflows.
-- **Kimi Code** — The maintained plugin package in [`packages/kimi-plugin/`](packages/kimi-plugin/) provides Kimi-compatible JFox skills and installation instructions.
-- **pi coding agent** — Recommended Agent Skills are available under [`skills-recommend/pi/`](skills-recommend/pi/) for knowledge-base management, search, organization, bookshelf operations, CI, and release workflows.
+- **pi coding agent & Antigravity (Skills)** — Recommended Agent Skills are maintained under [`skills-recommend/pi/`](skills-recommend/pi/) (shared by both Pi and Antigravity) for knowledge-base management, search, ingest, organization, MOCs, prompt judgment, promotion, bookshelf operations, CI, and CLI releases.
+- **pi coding agent (Prompt Capture)** — The extension in [`packages/pi-plugin/`](packages/pi-plugin/) captures interactive user prompts into JFox's spool and daemon API.
+- **Antigravity (Prompt Capture)** — The native plugin in [`packages/antigravity-plugin/`](packages/antigravity-plugin/) hooks `PreInvocation` to capture user prompts with offline spool fallback.
 
 The integration packages are adapters around the JFox CLI. Their installation and supported capabilities can evolve independently from the core command-line application.
-
-For the current per-skill directory inventory, see the [generated plugin skill inventory](docs/plugin-inventory.md).
 
 ## Installation and Development
 

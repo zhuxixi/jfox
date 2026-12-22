@@ -123,15 +123,8 @@ def _p(*parts: str) -> Path:
 
 # (文件, 该文件必须包含的子串)——按文件语言分组，逐文件钉死。
 EXPECTED_SUBSTRINGS: tuple[tuple[Path, tuple[str, ...]], ...] = (
-    (_p("packages", "cc-plugin", "skills", "manage", "SKILL.md"), _MANAGE_ZH),
-    (_p("packages", "kimi-plugin", "skills", "jfox-manage", "SKILL.md"), _MANAGE_ZH),
     (_p("skills-recommend", "pi", "jfox-common", "SKILL.md"), _MANAGE_ZH),
-    (_p("skills-recommend", "kimi-cli", "jfox-common", "SKILL.md"), _MANAGE_EN),
-    (_p("packages", "cc-plugin", "skills", "search", "SKILL.md"), _SEARCH_EN),
-    (_p("packages", "kimi-plugin", "skills", "jfox-search", "SKILL.md"), _SEARCH_EN),
     (_p("skills-recommend", "pi", "jfox-search", "SKILL.md"), _SEARCH_EN),
-    (_p("skills-recommend", "kimi-cli", "jfox-search", "SKILL.md"), _SEARCH_EN),
-    (_p("packages", "kimi-plugin", "skills", "using-jfox", "SKILL.md"), _USING_JFOX_ROW),
     (REPO_ROOT / "README.md", (_BACKFILL, _README_83)),
     (_p("docs", "installation.md"), (_BACKFILL,)),
     (_p("docs", "troubleshooting.md"), _TROUBLESHOOTING),
@@ -141,22 +134,6 @@ EXPECTED_SUBSTRINGS: tuple[tuple[Path, tuple[str, ...]], ...] = (
 # 只匹配裸注释会被「命令互换、注释不动」绕过。
 _COMMAND_COMMENT_PINS: tuple[tuple[Path, str], ...] = (
     (
-        _p("packages", "cc-plugin", "skills", "manage", "SKILL.md"),
-        r"^jfox index repair[ \t]+# 按 verify 差集只修漏索引/孤儿（日常首选）$",
-    ),
-    (
-        _p("packages", "cc-plugin", "skills", "manage", "SKILL.md"),
-        r"^jfox index rebuild[ \t]+# 全量重建（日常不用；",
-    ),
-    (
-        _p("packages", "kimi-plugin", "skills", "jfox-manage", "SKILL.md"),
-        r"^jfox index repair[ \t]+# 按 verify 差集只修漏索引/孤儿（日常首选）$",
-    ),
-    (
-        _p("packages", "kimi-plugin", "skills", "jfox-manage", "SKILL.md"),
-        r"^jfox index rebuild[ \t]+# 全量重建（日常不用；",
-    ),
-    (
         _p("skills-recommend", "pi", "jfox-common", "SKILL.md"),
         r"^jfox index repair[ \t]+# 按 verify 差集只修漏索引/孤儿（日常首选）$",
     ),
@@ -164,30 +141,10 @@ _COMMAND_COMMENT_PINS: tuple[tuple[Path, str], ...] = (
         _p("skills-recommend", "pi", "jfox-common", "SKILL.md"),
         r"^jfox index rebuild[ \t]+# 全量重建（日常不用；",
     ),
-    (
-        _p("skills-recommend", "kimi-cli", "jfox-common", "SKILL.md"),
-        r"^jfox index repair[ \t]+# Fix only verify-reported gaps/orphans \(preferred\)$",
-    ),
-    (
-        _p("skills-recommend", "kimi-cli", "jfox-common", "SKILL.md"),
-        r"^jfox index rebuild[ \t]+# Full rebuild \(not for daily use: ",
-    ),
-)
-
-# using-jfox 速查清单必须保持 verify → repair → rebuild 相邻（允许行尾空白，不允许插入其他行）。
-_USING_JFOX_SEQUENCE = (
-    r"^jfox index verify[ \t]*\njfox index repair[ \t]*\njfox index rebuild[ \t]*$"
 )
 
 # 合法的 rebuild 保留句：防过度删除。
 KEEP_SUBSTRINGS: tuple[tuple[Path, tuple[str, ...]], ...] = (
-    (
-        _p("packages", "kimi-plugin", "skills", "jfox-manage", "SKILL.md"),
-        (
-            "切换后向量维度可能变化，建议随后运行 `jfox index rebuild` 重建索引",
-            "jfox index rebuild-bm25",
-        ),
-    ),
     (REPO_ROOT / "README.md", ("prefer `repair` for everyday index inconsistency",)),
     (
         _p("docs", "troubleshooting.md"),
@@ -232,11 +189,4 @@ def test_repair_first_sentences_present() -> None:
     for path, pattern in _COMMAND_COMMENT_PINS:
         if not re.search(pattern, path.read_text(encoding="utf-8"), flags=re.MULTILINE):
             missing.append(f"{path.relative_to(REPO_ROOT)}: 命令与注释未成对匹配 {pattern!r}")
-    using_jfox = _p("packages", "kimi-plugin", "skills", "using-jfox", "SKILL.md").read_text(
-        encoding="utf-8"
-    )
-    if not re.search(_USING_JFOX_SEQUENCE, using_jfox, flags=re.MULTILINE):
-        missing.append(
-            "packages/kimi-plugin/skills/using-jfox/SKILL.md: 速查清单不是 verify → repair → rebuild"
-        )
     assert missing == [], "repair-first 新句或保留句缺失:\n" + "\n".join(missing)
