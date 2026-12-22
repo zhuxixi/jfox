@@ -14,7 +14,7 @@ import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 MOUNT_STATE_FILENAME = "mount_state.json"
 MOUNT_STATE_SCHEMA_VERSION = 1
@@ -26,6 +26,7 @@ class TrackedFile:
 
     note_id: str
     sha256: str
+    note_type: Optional[str] = None
 
 
 @dataclass
@@ -35,19 +36,24 @@ class MountState:
     last_commit: Optional[str] = None
     filter_signature: str = ""
     files: Dict[str, TrackedFile] = field(default_factory=dict)
+    semantic_pending: List[str] = field(default_factory=list)
     last_synced: Optional[str] = None
     schema_version: int = MOUNT_STATE_SCHEMA_VERSION
 
     def to_dict(self) -> dict:
+        serialized_files: Dict[str, dict] = {}
+        for rel, tf in sorted(self.files.items()):
+            item: Dict[str, object] = {"note_id": tf.note_id, "sha256": tf.sha256}
+            if tf.note_type:
+                item["note_type"] = tf.note_type
+            serialized_files[rel] = item
         return {
             "schema_version": self.schema_version,
             "last_commit": self.last_commit,
             "filter_signature": self.filter_signature,
             "last_synced": self.last_synced,
-            "files": {
-                rel: {"note_id": tf.note_id, "sha256": tf.sha256}
-                for rel, tf in sorted(self.files.items())
-            },
+            "semantic_pending": sorted({p for p in self.semantic_pending if p}),
+            "files": serialized_files,
         }
 
     @classmethod
@@ -62,8 +68,15 @@ class MountState:
                     continue
                 nid = item.get("note_id")
                 sha = item.get("sha256")
+                ntype = item.get("note_type")
+                if not isinstance(ntype, str) or not ntype:
+                    ntype = None
                 if isinstance(nid, str) and nid and isinstance(sha, str) and sha:
-                    files[rel] = TrackedFile(note_id=nid, sha256=sha)
+                    files[rel] = TrackedFile(note_id=nid, sha256=sha, note_type=ntype)
+        raw_pending = data.get("semantic_pending", [])
+        semantic_pending: List[str] = []
+        if isinstance(raw_pending, list):
+            semantic_pending = sorted({p for p in raw_pending if isinstance(p, str) and p})
         last_commit = data.get("last_commit")
         if last_commit is not None and not isinstance(last_commit, str):
             last_commit = None
@@ -77,6 +90,7 @@ class MountState:
             last_commit=last_commit,
             filter_signature=filter_sig,
             files=files,
+            semantic_pending=semantic_pending,
             last_synced=last_synced,
             schema_version=MOUNT_STATE_SCHEMA_VERSION,
         )

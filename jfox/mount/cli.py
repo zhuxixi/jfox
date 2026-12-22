@@ -1,6 +1,6 @@
 """`jfox mount` 子命令应用（#536）：只读挂载外部 / Git 知识库管理。
 
-提供 add / list / sync / info / remove 五个子命令，支持 --json 结构化输出。
+提供 add / list / sync / info / remove 五个子命令，支持 --format json / --json 结构化输出。
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from ..global_config import DEFAULT_KB_PATH, KnowledgeBaseEntry, get_global_config_manager
@@ -40,8 +41,18 @@ def _emit_error(message: str, *, json_out: bool, code: Optional[str] = None) -> 
             payload["code"] = code
         _print_json(payload)
     else:
-        _console.print(f"[red]✗[/red] {message}")
+        _console.print(f"[red]✗[/red] {rich_escape(message)}")
     raise typer.Exit(1)
+
+
+def _resolve_json_output(output_format: str, json_output: bool) -> bool:
+    fmt = output_format.lower().strip()
+    if fmt not in ("table", "json"):
+        _emit_error(
+            f"Invalid --format '{output_format}': expected table or json",
+            json_out=json_output,
+        )
+    return json_output or fmt == "json"
 
 
 def _mount_cache_root(name: str, kb_root: Optional[Path] = None) -> Path:
@@ -91,9 +102,11 @@ def mount_add(
     no_default_search: bool = typer.Option(
         False, "--no-default-search", help="设为 searchable=false（不参与 --all-kb 默认跨库检索）"
     ),
-    json_output: bool = typer.Option(False, "--json", help="JSON 输出"),
+    output_format: str = typer.Option("table", "--format", "-f", help="输出格式: table, json"),
+    json_output: bool = typer.Option(False, "--json", help="JSON 输出（等同 --format json）"),
 ) -> None:
     """只读挂载外部目录或 Git 知识库，并在本机独立缓存目录建立增量索引。"""
+    json_out = _resolve_json_output(output_format, json_output)
     clean_name = name.strip()
     if (
         not clean_name
@@ -102,38 +115,36 @@ def mount_add(
         or "\\" in clean_name
         or ".." in clean_name
     ):
-        _emit_error(f"Invalid mount name: '{name}'", json_out=json_output)
+        _emit_error(f"Invalid mount name: '{name}'", json_out=json_out)
 
     if mount_type not in ("auto", "git", "dir"):
-        _emit_error(
-            f"Invalid --type '{mount_type}': expected auto, git, or dir", json_out=json_output
-        )
+        _emit_error(f"Invalid --type '{mount_type}': expected auto, git, or dir", json_out=json_out)
 
     mgr = get_global_config_manager()
     if mgr.kb_exists(clean_name):
-        _emit_error(f"Knowledge base '{clean_name}' already exists", json_out=json_output)
+        _emit_error(f"Knowledge base '{clean_name}' already exists", json_out=json_out)
 
     is_remote = is_remote_git_url(source)
     if is_remote:
         if mount_type == "dir":
-            _emit_error("Remote URL cannot use --type dir", json_out=json_output)
+            _emit_error("Remote URL cannot use --type dir", json_out=json_out)
         resolved_type = "git"
         repo_dir = _mount_cache_root(clean_name) / "repo"
         try:
             git_clone_readonly(source, repo_dir, branch=branch)
         except Exception as exc:  # noqa: BLE001
-            _emit_error(f"Failed to clone '{source}': {exc}", json_out=json_output)
+            _emit_error(f"Failed to clone '{source}': {exc}", json_out=json_out)
         local_path = repo_dir.resolve()
         source_display = source.strip()
     else:
         local_path = Path(source).expanduser().resolve()
         if not local_path.is_dir():
-            _emit_error(f"Source directory does not exist: {local_path}", json_out=json_output)
+            _emit_error(f"Source directory does not exist: {local_path}", json_out=json_out)
         if mount_type == "auto":
             resolved_type = "git" if is_git_repo(local_path) else "dir"
         elif mount_type == "git":
             if not is_git_repo(local_path):
-                _emit_error(f"Source is not a Git repository: {local_path}", json_out=json_output)
+                _emit_error(f"Source is not a Git repository: {local_path}", json_out=json_out)
             resolved_type = "git"
         else:
             resolved_type = "dir"
@@ -155,18 +166,19 @@ def mount_add(
     )
 
     if not mgr.add_mounted_kb(entry):
-        _emit_error(f"Failed to register mounted KB '{clean_name}'", json_out=json_output)
+        _emit_error(f"Failed to register mounted KB '{clean_name}'", json_out=json_out)
 
     sync_report = None
     if not no_sync:
         try:
-            sync_report = execute_mount_sync(entry, no_pull=is_remote)
+            # 远端仓刚完成 clone、本地仓绝不写源仓：add 首次同步统一不触发 pull
+            sync_report = execute_mount_sync(entry, no_pull=True, kb_root=DEFAULT_KB_PATH)
             mgr.update_mount_sync_time(clean_name, sync_report.synced_at)
         except Exception as exc:  # noqa: BLE001
             # 注册成功但首次同步失败：保留注册便于排查后重跑 mount sync，明确返回错误
             _emit_error(
                 f"Mounted '{clean_name}' registered, but initial sync failed: {exc}",
-                json_out=json_output,
+                json_out=json_out,
             )
 
     payload: Dict[str, Any] = {
@@ -176,31 +188,33 @@ def mount_add(
     if sync_report is not None:
         payload["sync"] = sync_report.to_dict()
 
-    if json_output:
+    if json_out:
         _print_json(payload)
     else:
         _console.print(
-            f"[green]✓[/green] Mounted read-only {resolved_type} KB '[bold]{clean_name}[/bold]' "
-            f"from {source_display}"
+            f"[green]✓[/green] Mounted read-only {rich_escape(resolved_type)} KB "
+            f"'[bold]{rich_escape(clean_name)}[/bold]' from {rich_escape(source_display)}"
         )
         if sync_report is not None:
             _console.print(
                 f"  Indexed: +{sync_report.added} added, ~{sync_report.updated} updated, "
-                f"-{sync_report.removed} removed (strategy={sync_report.strategy})"
+                f"-{sync_report.removed} removed (strategy={rich_escape(sync_report.strategy)})"
             )
             for warn in sync_report.warnings:
-                _console.print(f"[yellow]⚠ {warn}[/yellow]")
+                _console.print(f"[yellow]⚠ {rich_escape(warn)}[/yellow]")
 
 
 @mount_app.command("list")
 def mount_list(
-    json_output: bool = typer.Option(False, "--json", help="JSON 输出"),
+    output_format: str = typer.Option("table", "--format", "-f", help="输出格式: table, json"),
+    json_output: bool = typer.Option(False, "--json", help="JSON 输出（等同 --format json）"),
 ) -> None:
     """列出所有已注册的只读挂载知识库。"""
+    json_out = _resolve_json_output(output_format, json_output)
     mgr = get_global_config_manager()
     mounts = [_entry_to_mount_dict(e) for e in mgr.list_knowledge_bases() if e.readonly]
 
-    if json_output:
+    if json_out:
         _print_json({"success": True, "total": len(mounts), "mounts": mounts})
         return
 
@@ -218,13 +232,13 @@ def mount_list(
     table.add_column("Source")
     for m in mounts:
         table.add_row(
-            m["name"],
-            m["mount_type"] or "dir",
+            rich_escape(m["name"]),
+            rich_escape(m["mount_type"] or "dir"),
             str(m["indexed_notes"]),
             "yes" if m["searchable"] else "no",
-            m["owner"] or "-",
-            (m["last_synced"] or "-")[:19],
-            m["mount_source"] or m["path"],
+            rich_escape(m["owner"] or "-"),
+            rich_escape((m["last_synced"] or "-")[:19]),
+            rich_escape(m["mount_source"] or m["path"]),
         )
     _console.print(table)
 
@@ -232,60 +246,69 @@ def mount_list(
 @mount_app.command("info")
 def mount_info(
     name: str = typer.Argument(..., help="挂载知识库名称"),
-    json_output: bool = typer.Option(False, "--json", help="JSON 输出"),
+    output_format: str = typer.Option("table", "--format", "-f", help="输出格式: table, json"),
+    json_output: bool = typer.Option(False, "--json", help="JSON 输出（等同 --format json）"),
 ) -> None:
     """查看单个只读挂载知识库的详细信息与过滤规则。"""
+    json_out = _resolve_json_output(output_format, json_output)
     mgr = get_global_config_manager()
     entry = mgr.get_kb_entry(name)
     if entry is None or not entry.readonly:
-        _emit_error(f"Mounted knowledge base '{name}' not found", json_out=json_output)
+        _emit_error(f"Mounted knowledge base '{name}' not found", json_out=json_out)
 
     info = _entry_to_mount_dict(entry)
-    if json_output:
+    if json_out:
         _print_json({"success": True, "mount": info})
         return
 
-    _console.print(f"[bold]Name:[/bold] {info['name']} [magenta](read-only)[/magenta]")
-    _console.print(f"[bold]Type:[/bold] {info['mount_type'] or 'dir'}")
-    _console.print(f"[bold]Source:[/bold] {info['mount_source'] or info['path']}")
-    _console.print(f"[bold]Local Path:[/bold] {info['path']}")
-    _console.print(f"[bold]Cache Dir:[/bold] {info['cache_dir']}")
+    _console.print(f"[bold]Name:[/bold] {rich_escape(info['name'])} [magenta](read-only)[/magenta]")
+    _console.print(f"[bold]Type:[/bold] {rich_escape(info['mount_type'] or 'dir')}")
+    _console.print(f"[bold]Source:[/bold] {rich_escape(info['mount_source'] or info['path'])}")
+    _console.print(f"[bold]Local Path:[/bold] {rich_escape(info['path'])}")
+    _console.print(f"[bold]Cache Dir:[/bold] {rich_escape(info['cache_dir'])}")
     _console.print(f"[bold]Indexed Notes:[/bold] {info['indexed_notes']}")
     _console.print(f"[bold]Searchable:[/bold] {info['searchable']}")
     if info["owner"]:
-        _console.print(f"[bold]Owner:[/bold] {info['owner']}")
+        _console.print(f"[bold]Owner:[/bold] {rich_escape(info['owner'])}")
     if info["mount_branch"]:
-        _console.print(f"[bold]Branch:[/bold] {info['mount_branch']}")
+        _console.print(f"[bold]Branch:[/bold] {rich_escape(info['mount_branch'])}")
     if info["mount_include"]:
-        _console.print(f"[bold]Include:[/bold] {', '.join(info['mount_include'])}")
+        _console.print(f"[bold]Include:[/bold] {rich_escape(', '.join(info['mount_include']))}")
     if info["mount_exclude"]:
-        _console.print(f"[bold]Exclude:[/bold] {', '.join(info['mount_exclude'])}")
-    _console.print(f"[bold]Last Commit:[/bold] {info['last_commit'] or '-'}")
-    _console.print(f"[bold]Last Synced:[/bold] {info['last_synced'] or '-'}")
+        _console.print(f"[bold]Exclude:[/bold] {rich_escape(', '.join(info['mount_exclude']))}")
+    _console.print(f"[bold]Last Commit:[/bold] {rich_escape(info['last_commit'] or '-')}")
+    _console.print(f"[bold]Last Synced:[/bold] {rich_escape(info['last_synced'] or '-')}")
 
 
 @mount_app.command("sync")
 def mount_sync(
     name: Optional[str] = typer.Argument(None, help="挂载知识库名称（不传时需配 --all）"),
     all_mounts: bool = typer.Option(False, "--all", help="同步所有已注册的只读挂载库"),
+    pull: bool = typer.Option(
+        False, "--pull", help="显式对本地 Git 源仓执行 git pull --ff-only（默认仅拉取远端托管克隆）"
+    ),
     no_pull: bool = typer.Option(
-        False, "--no-pull", help="跳过 git pull，仅基于当前磁盘状态增量索引"
+        False, "--no-pull", help="跳过 git pull（含远端托管克隆），仅基于当前磁盘状态增量索引"
     ),
     force_full: bool = typer.Option(False, "--full", help="强制全量重建本机缓存索引"),
-    json_output: bool = typer.Option(False, "--json", help="JSON 输出"),
+    output_format: str = typer.Option("table", "--format", "-f", help="输出格式: table, json"),
+    json_output: bool = typer.Option(False, "--json", help="JSON 输出（等同 --format json）"),
 ) -> None:
     """增量同步一个或多个只读挂载库（优先 git diff，自动兜底 content-hash）。"""
+    json_out = _resolve_json_output(output_format, json_output)
     if name and all_mounts:
-        _emit_error("Cannot specify both a mount name and --all", json_out=json_output)
+        _emit_error("Cannot specify both a mount name and --all", json_out=json_out)
     if not name and not all_mounts:
-        _emit_error("Specify a mount name or pass --all", json_out=json_output)
+        _emit_error("Specify a mount name or pass --all", json_out=json_out)
+    if pull and no_pull:
+        _emit_error("Cannot specify both --pull and --no-pull", json_out=json_out)
 
     mgr = get_global_config_manager()
     targets: List[KnowledgeBaseEntry] = []
     if all_mounts:
         targets = [e for e in mgr.list_knowledge_bases() if e.readonly]
         if not targets:
-            if json_output:
+            if json_out:
                 _print_json({"success": True, "synced": [], "errors": {}})
             else:
                 _console.print("No mounted knowledge bases to sync.")
@@ -294,14 +317,20 @@ def mount_sync(
         assert name is not None
         entry = mgr.get_kb_entry(name)
         if entry is None or not entry.readonly:
-            _emit_error(f"Mounted knowledge base '{name}' not found", json_out=json_output)
+            _emit_error(f"Mounted knowledge base '{name}' not found", json_out=json_out)
         targets = [entry]
 
     reports: List[Dict[str, Any]] = []
     errors: Dict[str, str] = {}
     for entry in targets:
         try:
-            rep = execute_mount_sync(entry, no_pull=no_pull, force_full=force_full)
+            rep = execute_mount_sync(
+                entry,
+                pull=True if pull else None,
+                no_pull=no_pull,
+                force_full=force_full,
+                kb_root=DEFAULT_KB_PATH,
+            )
             mgr.update_mount_sync_time(entry.name, rep.synced_at)
             reports.append(rep.to_dict())
         except Exception as exc:  # noqa: BLE001
@@ -309,12 +338,13 @@ def mount_sync(
 
     if errors and not reports:
         detail = "; ".join(f"{k}: {v}" for k, v in errors.items())
-        _emit_error(f"Mount sync failed: {detail}", json_out=json_output)
+        _emit_error(f"Mount sync failed: {detail}", json_out=json_out)
 
-    if json_output:
+    if json_out:
         payload: Dict[str, Any] = {"success": len(errors) == 0, "synced": reports}
         if errors:
             payload["errors"] = errors
+            payload["error"] = "; ".join(f"{k}: {v}" for k, v in errors.items())
         _print_json(payload)
         if errors:
             raise typer.Exit(1)
@@ -322,16 +352,16 @@ def mount_sync(
 
     for rep in reports:
         _console.print(
-            f"[green]✓[/green] Synced '[bold]{rep['name']}[/bold]' "
-            f"({rep['strategy']}): +{rep['added']} ~{rep['updated']} "
+            f"[green]✓[/green] Synced '[bold]{rich_escape(rep['name'])}[/bold]' "
+            f"({rich_escape(rep['strategy'])}): +{rep['added']} ~{rep['updated']} "
             f"-{rep['removed']} ⇄{rep['relocated']} ={rep['unchanged']}"
         )
         for warn in rep.get("warnings", []):
-            _console.print(f"[yellow]⚠ {warn}[/yellow]")
+            _console.print(f"[yellow]⚠ {rich_escape(warn)}[/yellow]")
         for err in rep.get("errors", []):
-            _console.print(f"[yellow]⚠ {err}[/yellow]")
+            _console.print(f"[yellow]⚠ {rich_escape(err)}[/yellow]")
     for k, v in errors.items():
-        _console.print(f"[red]✗[/red] Failed to sync '{k}': {v}")
+        _console.print(f"[red]✗[/red] Failed to sync '{rich_escape(k)}': {rich_escape(v)}")
     if errors:
         raise typer.Exit(1)
 
@@ -339,16 +369,18 @@ def mount_sync(
 @mount_app.command("remove")
 def mount_remove(
     name: str = typer.Argument(..., help="要卸载的挂载知识库名称"),
-    json_output: bool = typer.Option(False, "--json", help="JSON 输出"),
+    output_format: str = typer.Option("table", "--format", "-f", help="输出格式: table, json"),
+    json_output: bool = typer.Option(False, "--json", help="JSON 输出（等同 --format json）"),
 ) -> None:
     """卸载只读挂载库并清理本机缓存索引（绝不删除外部本地源目录）。"""
+    json_out = _resolve_json_output(output_format, json_output)
     mgr = get_global_config_manager()
     entry = mgr.get_kb_entry(name)
     if entry is None or not entry.readonly:
-        _emit_error(f"Mounted knowledge base '{name}' not found", json_out=json_output)
+        _emit_error(f"Mounted knowledge base '{name}' not found", json_out=json_out)
 
     if not mgr.remove_knowledge_base(name):
-        _emit_error(f"Failed to unregister mounted KB '{name}'", json_out=json_output)
+        _emit_error(f"Failed to unregister mounted KB '{name}'", json_out=json_out)
 
     # 仅清理受管本机缓存目录 ~/.zettelkasten/.mounts/<name>/（含远端 URL 克隆副本）
     # 绝不触碰用户本地外部源目录
@@ -358,7 +390,7 @@ def mount_remove(
         shutil.rmtree(cache_root, ignore_errors=True)
         cache_removed = True
 
-    if json_output:
+    if json_out:
         _print_json(
             {
                 "success": True,
@@ -369,5 +401,6 @@ def mount_remove(
         )
     else:
         _console.print(
-            f"[green]✓[/green] Unmounted '{name}' (local cache cleaned; external source untouched)"
+            f"[green]✓[/green] Unmounted '{rich_escape(name)}' "
+            "(local cache cleaned; external source untouched)"
         )

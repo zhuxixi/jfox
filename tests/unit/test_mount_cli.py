@@ -245,3 +245,119 @@ def test_daemon_pool_resolves_mounted_kb_to_isolated_cache_cfg(tmp_path, monkeyp
         assert captured_cfgs[0].zk_dir == kb_root / ".mounts" / "peer_ro" / ".zk"
     finally:
         search_holder.reset_for_tests()
+
+
+def test_mount_cli_format_json_rich_escape_and_partial_error(tmp_path):
+    """覆盖 --format json 等价路由、Rich 闭合标签转义、sync --all 部分失败顶层 error 与 kb stats 缓存计数。"""
+    cfg_path = tmp_path / "zk_config.json"
+    kb_root = tmp_path / "kbs"
+    (kb_root / "default" / "notes" / "permanent").mkdir(parents=True)
+    (kb_root / "default" / ".zk").mkdir(parents=True)
+
+    dir_ok = tmp_path / "dir_ok"
+    _write_note_md(dir_ok / "notes" / "n1.md", "7001", "Note One", "body one")
+    dir_bad = tmp_path / "dir_bad"
+    _write_note_md(dir_bad / "notes" / "n2.md", "7002", "Note Two", "body two")
+
+    # 1. --format json 与含 Rich 闭合标签的 --owner（表格/文本模式不抛 MarkupError）
+    p_add_tbl = _run_cli(
+        [
+            "mount",
+            "add",
+            "ok_ro",
+            str(dir_ok),
+            "--owner",
+            "team[/b]",
+            "--include",
+            "notes/**",
+        ],
+        cfg_path=cfg_path,
+        kb_root=kb_root,
+    )
+    assert p_add_tbl.returncode == 0, p_add_tbl.stderr + p_add_tbl.stdout
+
+    p_info_tbl = _run_cli(["mount", "info", "ok_ro"], cfg_path=cfg_path, kb_root=kb_root)
+    assert p_info_tbl.returncode == 0, p_info_tbl.stderr + p_info_tbl.stdout
+    assert "team[/b]" in p_info_tbl.stdout
+
+    p_list_fmt = _run_cli(["mount", "list", "--format", "json"], cfg_path=cfg_path, kb_root=kb_root)
+    assert p_list_fmt.returncode == 0, p_list_fmt.stderr
+    assert json.loads(p_list_fmt.stdout)["total"] == 1
+
+    p_info_fmt = _run_cli(
+        ["mount", "info", "ok_ro", "--format", "json"], cfg_path=cfg_path, kb_root=kb_root
+    )
+    assert p_info_fmt.returncode == 0, p_info_fmt.stderr
+    assert json.loads(p_info_fmt.stdout)["mount"]["owner"] == "team[/b]"
+
+    # 2. 注册第二个挂载后删除其源目录，验证 mount sync --all --format json 部分失败带顶层 error
+    p_add2 = _run_cli(
+        ["mount", "add", "bad_ro", str(dir_bad), "--format", "json"],
+        cfg_path=cfg_path,
+        kb_root=kb_root,
+    )
+    assert p_add2.returncode == 0, p_add2.stderr
+    import shutil
+
+    shutil.rmtree(dir_bad)
+
+    p_sync_all = _run_cli(
+        ["mount", "sync", "--all", "--format", "json"], cfg_path=cfg_path, kb_root=kb_root
+    )
+    assert p_sync_all.returncode == 1
+    sync_payload = json.loads(p_sync_all.stdout)
+    assert sync_payload["success"] is False
+    assert isinstance(sync_payload.get("error"), str) and "bad_ro" in sync_payload["error"]
+    assert len(sync_payload["synced"]) == 1
+    assert "bad_ro" in sync_payload["errors"]
+
+    # 3. mount remove --format json 正常退出
+    p_rm = _run_cli(
+        ["mount", "remove", "bad_ro", "--format", "json"], cfg_path=cfg_path, kb_root=kb_root
+    )
+    assert p_rm.returncode == 0, p_rm.stderr
+    assert json.loads(p_rm.stdout)["success"] is True
+
+
+def test_kb_manager_stats_reads_mount_state_without_disk_rebuild(tmp_path, monkeypatch):
+    """_get_kb_stats 优先读取 mount_state.json 计数，不触发 NoteIndex.rebuild() 全量扫盘。"""
+    from jfox.kb_manager import KnowledgeBaseManager
+    from jfox.mount.state import MountState, TrackedFile, save_mount_state
+
+    cfg_file = tmp_path / "zk_config.json"
+    kb_root = tmp_path / "kbs"
+    ext_dir = tmp_path / "ext"
+    ext_dir.mkdir()
+
+    mgr = GlobalConfigManager(config_path=cfg_file)
+    entry = KnowledgeBaseEntry(
+        name="fast_ro",
+        path=str(ext_dir),
+        created="2026-12-22",
+        readonly=True,
+        mount_type="dir",
+    )
+    mgr.add_mounted_kb(entry)
+    monkeypatch.setattr("jfox.global_config.DEFAULT_KB_PATH", kb_root)
+
+    save_mount_state(
+        kb_root / ".mounts" / "fast_ro" / ".zk",
+        MountState(
+            files={
+                "a.md": TrackedFile(note_id="1", sha256="s1", note_type="permanent"),
+                "b.md": TrackedFile(note_id="2", sha256="s2", note_type="fleeting"),
+            }
+        ),
+    )
+
+    def _forbid_rebuild(*args, **kwargs):
+        raise AssertionError("NoteIndex.rebuild should not be called when mount_state exists")
+
+    monkeypatch.setattr("jfox.note_index.NoteIndex.rebuild", _forbid_rebuild)
+
+    kb_mgr = KnowledgeBaseManager()
+    kb_mgr.config_manager = mgr
+    stats = kb_mgr._get_kb_stats(entry)
+    assert stats.total_notes == 2
+    assert stats.by_type["permanent"] == 1
+    assert stats.by_type["fleeting"] == 1

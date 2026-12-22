@@ -152,17 +152,24 @@ def iter_mounted_markdown_files(
     source_root: Path,
     include_patterns: Sequence[str] = (),
     exclude_patterns: Sequence[str] = (),
+    errors_out: Optional[List[str]] = None,
 ) -> List[Tuple[str, Path]]:
     """递归遍历源目录中通过过滤规则的全部 .md 文件，按相对 POSIX 路径排序返回。
 
     不跟随目录符号链接以防循环；遍历中直接剪枝 .git/.zk/bookshelf 提升大仓性能。
+    若提供 errors_out，则通过 os.walk(onerror=...) 收集遍历期间的权限/IO 错误（#622 fail-closed）。
     """
     root = source_root.expanduser().resolve()
     if not root.is_dir():
         return []
 
+    def _on_walk_error(exc: OSError) -> None:
+        if errors_out is not None:
+            target = getattr(exc, "filename", None) or str(root)
+            errors_out.append(f"{target}: {exc}")
+
     matched: List[Tuple[str, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_on_walk_error):
         # 原地剪枝内部目录，避免深入 .git 或 4GB bookshelf
         dirnames[:] = sorted(d for d in dirnames if d not in _ALWAYS_EXCLUDED_DIRS)
         current_dir = Path(dirpath)

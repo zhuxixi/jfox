@@ -75,7 +75,7 @@ else:
 | `mount add <name> <source> --json` | `success, mount{name,path,readonly,mount_type,mount_source,mount_branch,mount_include[],mount_exclude[],searchable,owner,last_synced,last_commit,indexed_notes,cache_dir}` + 可选 `sync{name,strategy,pulled,commit,added,updated,removed,relocated,unchanged,skipped_non_notes,semantic_skipped,warnings[],errors[],synced_at}` | 嵌套 `mount` / `sync` | `{success, error[, code]}` |
 | `mount list --json` | `success, total, mounts[]` | 列表 `mounts` | `{success, error}` |
 | `mount info <name> --json` | `success, mount{...}` | 嵌套 `mount` | `{success, error}` |
-| `mount sync [name\|--all] --json` | `success, synced[]` + 可选 `errors{}` | 列表 `synced` | `{success, error}` / `{success:false, synced[], errors{}}` |
+| `mount sync [name\|--all] --json` | `success, synced[]` + 可选 `errors{}` | 列表 `synced` | `{success, error}` / `{success:false, error, synced[], errors{}}` |
 | `mount remove <name> --json` | `success, removed, cache_removed, source_preserved` | 平铺 | `{success, error}` |
 
 ### template

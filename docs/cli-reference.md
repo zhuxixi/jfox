@@ -958,6 +958,7 @@ jfox mount add [OPTIONS] NAME SOURCE
 | `description` | `--desc, -d` | TEXT | no | — | — | no | no |
 | `no_sync` | `--no-sync` | BOOL | no | `false` | — | no | yes |
 | `no_default_search` | `--no-default-search` | BOOL | no | `false` | — | no | yes |
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 
 ## `jfox mount info`
@@ -973,6 +974,7 @@ jfox mount info [OPTIONS] NAME
 | Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
 |---|---|---|---|---|---|---|---|
 | `name` | `NAME` | TEXT | yes | — | — | no | no |
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 
 ## `jfox mount list`
@@ -987,6 +989,7 @@ jfox mount list [OPTIONS]
 
 | Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
 |---|---|---|---|---|---|---|---|
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 
 ## `jfox mount remove`
@@ -1002,6 +1005,7 @@ jfox mount remove [OPTIONS] NAME
 | Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
 |---|---|---|---|---|---|---|---|
 | `name` | `NAME` | TEXT | yes | — | — | no | no |
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 
 ## `jfox mount sync`
@@ -1018,8 +1022,10 @@ jfox mount sync [OPTIONS] [NAME]
 |---|---|---|---|---|---|---|---|
 | `name` | `NAME` | TEXT | no | — | — | no | no |
 | `all_mounts` | `--all` | BOOL | no | `false` | — | no | yes |
+| `pull` | `--pull` | BOOL | no | `false` | — | no | yes |
 | `no_pull` | `--no-pull` | BOOL | no | `false` | — | no | yes |
 | `force_full` | `--full` | BOOL | no | `false` | — | no | yes |
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 
 ## `jfox perf`

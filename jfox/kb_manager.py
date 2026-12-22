@@ -289,10 +289,18 @@ class KnowledgeBaseManager:
         by_type = {"fleeting": 0, "literature": 0, "permanent": 0, "session": 0}
 
         if entry.readonly:
-            from .note_index import NoteIndex
+            from .mount.state import load_mount_state
 
             cfg = ZKConfig.for_entry(entry)
-            if path.exists():
+            state = load_mount_state(cfg.zk_dir)
+            if state is not None:
+                for tf in state.files.values():
+                    if tf.note_type:
+                        by_type[tf.note_type] = by_type.get(tf.note_type, 0) + 1
+                    total += 1
+            elif path.exists():
+                from .note_index import NoteIndex
+
                 idx = NoteIndex(cfg)
                 idx.rebuild()
                 for meta in idx.get_all():

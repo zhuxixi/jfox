@@ -10,7 +10,9 @@ from jfox.global_config import KnowledgeBaseEntry
 from jfox.mount.state import TrackedFile, load_mount_state
 from jfox.mount.sync import (
     GitChange,
+    _run_git,
     execute_mount_sync,
+    is_git_repo,
     parse_git_name_status_z,
     plan_sync_from_git_diff,
 )
@@ -22,9 +24,13 @@ class _RecordingStore:
     def __init__(self):
         self.upserted_ids: list[str] = []
         self.deleted_ids: list[str] = []
+        self.relocated_meta: list[tuple[str, str]] = []
         self.live: dict[str, str] = {}
+        self.fail_ids: set[str] = set()
 
     def add_or_update_note(self, note) -> bool:
+        if note.id in self.fail_ids:
+            return False
         self.upserted_ids.append(note.id)
         self.live[note.id] = note.title
         return True
@@ -33,6 +39,10 @@ class _RecordingStore:
         for nid in note_ids:
             self.deleted_ids.append(nid)
             self.live.pop(nid, None)
+        return True
+
+    def update_note_filepath(self, note_id: str, new_filepath: str) -> bool:
+        self.relocated_meta.append((note_id, new_filepath))
         return True
 
 
@@ -147,6 +157,8 @@ def test_git_incremental_sync_only_reindexes_changed_and_skips_r100(tmp_path):
     # 关键断言：只编码新增 1006 与修改 1002；未改 1001 与纯重命名 1004 绝对 0 次重嵌
     assert sorted(store.upserted_ids) == ["1002", "1006"]
     assert store.deleted_ids == ["1003"]
+    # 纯重命名同步更新了元数据 filepath，避免外泄过期路径
+    assert store.relocated_meta == [("1004", str((repo / "shared" / "moved-clean.md").resolve()))]
     assert _git(repo, "status", "--porcelain") == ""
 
 
@@ -205,3 +217,224 @@ def test_sync_fallback_on_filter_change_and_unreachable_commit(tmp_path):
     assert rep_fp.strategy == "hash_fallback"
     assert store.upserted_ids == []
     assert store.deleted_ids == []
+
+
+def test_git_subdir_treated_as_dir_not_repo_root(tmp_path):
+    """Git 仓库子目录不被 is_git_repo 误判为仓根，按 dir 挂载增量同步正常生效。"""
+    repo = tmp_path / "mono_repo"
+    kb_root = tmp_path / "zk_root"
+    notes_sub = repo / "notes"
+    notes_sub.mkdir(parents=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    _write_md(notes_sub / "a.md", "3001", "A", "body a")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+    assert is_git_repo(repo) is True
+    assert is_git_repo(notes_sub) is False
+
+    entry = KnowledgeBaseEntry(
+        name="sub_mount",
+        path=str(notes_sub),
+        created="2026-12-22",
+        readonly=True,
+        mount_type="dir",
+    )
+    store = _RecordingStore()
+    bm25 = BM25Index(index_dir=kb_root / ".mounts" / "sub_mount" / ".zk")
+
+    rep1 = execute_mount_sync(entry, kb_root=kb_root, vector_store=store, bm25_index=bm25)
+    assert rep1.added == 1
+
+    (notes_sub / "a.md").unlink()
+    _write_md(notes_sub / "b.md", "3002", "B", "body b")
+    rep2 = execute_mount_sync(entry, kb_root=kb_root, vector_store=store, bm25_index=bm25)
+    assert rep2.added == 1
+    assert rep2.removed == 1
+    assert list(store.live.keys()) == ["3002"]
+
+
+def test_local_git_mount_never_pulls_by_default_and_fetch_error_degrades(tmp_path):
+    """本地 Git 源仓默认绝不执行 pull（零写入）；显式 pull=True 可拉取；远端失效降级继续。"""
+    remote = tmp_path / "remote.git"
+    _git(tmp_path, "init", "--bare", str(remote))
+
+    seed = tmp_path / "seed"
+    _git(tmp_path, "clone", str(remote), str(seed))
+    _git(seed, "config", "user.email", "t@e.com")
+    _git(seed, "config", "user.name", "T")
+    _write_md(seed / "a.md", "4001", "A", "v1")
+    _git(seed, "add", ".")
+    _git(seed, "commit", "-m", "v1")
+    _git(seed, "push", "origin", "HEAD")
+
+    local_repo = tmp_path / "user_local_repo"
+    _git(tmp_path, "clone", str(remote), str(local_repo))
+    head_before = _git(local_repo, "rev-parse", "HEAD")
+
+    # 同事推送新提交到远端
+    _write_md(seed / "b.md", "4002", "B", "v2")
+    _git(seed, "add", ".")
+    _git(seed, "commit", "-m", "v2")
+    _git(seed, "push", "origin", "HEAD")
+
+    kb_root = tmp_path / "zk_root"
+    entry = KnowledgeBaseEntry(
+        name="local_git",
+        path=str(local_repo),
+        created="2026-12-22",
+        readonly=True,
+        mount_type="git",
+    )
+    store = _RecordingStore()
+    bm25 = BM25Index(index_dir=kb_root / ".mounts" / "local_git" / ".zk")
+
+    # 默认同步：绝不 pull 用户本地仓，源仓 HEAD 不变
+    rep_default = execute_mount_sync(entry, kb_root=kb_root, vector_store=store, bm25_index=bm25)
+    assert rep_default.pulled is False
+    assert _git(local_repo, "rev-parse", "HEAD") == head_before
+    assert not (local_repo / "b.md").exists()
+
+    # 显式 pull=True：拉取远端新提交并增量索引 b.md
+    rep_pull = execute_mount_sync(
+        entry, pull=True, kb_root=kb_root, vector_store=store, bm25_index=bm25
+    )
+    assert rep_pull.pulled is True
+    assert rep_pull.added == 1
+    assert (local_repo / "b.md").is_file()
+
+    # 远端不可达时：fetch 失败降级为 warning，基于本地 HEAD 正常完成同步
+    import shutil
+
+    shutil.rmtree(remote)
+    rep_offline = execute_mount_sync(
+        entry, pull=True, kb_root=kb_root, vector_store=store, bm25_index=bm25
+    )
+    assert rep_offline.pulled is False
+    assert any("git fetch failed" in w for w in rep_offline.warnings)
+
+
+def test_sync_retries_pending_items_on_failure_and_no_embed_env(tmp_path):
+    """upsert 失败或无 embed 环境跳过的条目记入 pending，下次 sync 自动重试，提示指向 mount sync。"""
+    repo = tmp_path / "peer_repo"
+    kb_root = tmp_path / "zk_root"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "t@e.com")
+    _git(repo, "config", "user.name", "T")
+    _write_md(repo / "shared" / "a.md", "5001", "A", "body a")
+    _write_md(repo / "shared" / "b.md", "5002", "B", "body b")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+    entry = KnowledgeBaseEntry(
+        name="retry_peer",
+        path=str(repo),
+        created="2026-12-22",
+        readonly=True,
+        mount_type="git",
+    )
+    zk_dir = kb_root / ".mounts" / "retry_peer" / ".zk"
+    bm25 = BM25Index(index_dir=zk_dir)
+
+    # 1. 无 embed 环境首次同步：跳过向量并记入 semantic_pending，提示指引 mount sync 而非 index repair
+    rep_skip = execute_mount_sync(
+        entry,
+        no_pull=True,
+        kb_root=kb_root,
+        vector_store=None,
+        bm25_index=bm25,
+        embed_available_fn=lambda: False,
+    )
+    assert rep_skip.semantic_skipped is True
+    assert any("jfox mount sync retry_peer" in w for w in rep_skip.warnings)
+    assert not any("jfox index repair" in w for w in rep_skip.warnings)
+    st_skip = load_mount_state(zk_dir)
+    assert st_skip is not None
+    assert st_skip.semantic_pending == ["shared/a.md", "shared/b.md"]
+
+    # 2. 补装 embed 后再次 sync（HEAD 未变）：自动重试全部 pending，其中 5002 模拟一次失败
+    store = _RecordingStore()
+    store.fail_ids.add("5002")
+    rep_partial = execute_mount_sync(
+        entry, no_pull=True, kb_root=kb_root, vector_store=store, bm25_index=bm25
+    )
+    assert store.upserted_ids == ["5001"]
+    assert any("shared/b.md" in e for e in rep_partial.errors)
+    st_partial = load_mount_state(zk_dir)
+    assert st_partial is not None
+    assert st_partial.semantic_pending == ["shared/b.md"]
+
+    # 3. 故障恢复后再次 sync：仅重试失败项 5002，5001 不重复编码
+    store.fail_ids.clear()
+    store.upserted_ids.clear()
+    rep_ok = execute_mount_sync(
+        entry, no_pull=True, kb_root=kb_root, vector_store=store, bm25_index=bm25
+    )
+    assert rep_ok.errors == []
+    assert store.upserted_ids == ["5002"]
+    st_ok = load_mount_state(zk_dir)
+    assert st_ok is not None
+    assert st_ok.semantic_pending == []
+
+
+def test_dir_sync_fail_closed_when_walk_errors_occur(tmp_path, monkeypatch):
+    """os.walk 遇到子目录权限/IO 错误时 fail-closed 中止删除并写入 warnings（#622）。"""
+    src = tmp_path / "ext_dir"
+    kb_root = tmp_path / "zk_root"
+    _write_md(src / "sub" / "keep.md", "6001", "Keep", "important note")
+
+    entry = KnowledgeBaseEntry(
+        name="dir_fc",
+        path=str(src),
+        created="2026-12-22",
+        readonly=True,
+        mount_type="dir",
+    )
+    store = _RecordingStore()
+    bm25 = BM25Index(index_dir=kb_root / ".mounts" / "dir_fc" / ".zk")
+
+    rep1 = execute_mount_sync(entry, kb_root=kb_root, vector_store=store, bm25_index=bm25)
+    assert rep1.added == 1
+    assert "6001" in store.live
+
+    # 模拟 os.walk 读子目录时触发 PermissionError 且未产出任何文件
+    def fake_walk(top, followlinks=False, onerror=None):
+        if onerror is not None:
+            onerror(PermissionError(13, "Permission denied", str(src / "sub")))
+        yield (str(top), [], [])
+
+    monkeypatch.setattr("jfox.mount.filters.os.walk", fake_walk)
+    rep2 = execute_mount_sync(entry, kb_root=kb_root, vector_store=store, bm25_index=bm25)
+    assert rep2.removed == 0
+    assert "6001" in store.live
+    assert any("deletions aborted" in w for w in rep2.warnings)
+
+
+def test_run_git_sets_noninteractive_env_defaults(monkeypatch, tmp_path):
+    """_run_git 默认注入非交互环境变量，且不覆盖调用方已设置的自定义值。"""
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["env"] = kwargs.get("env", {})
+
+        class _P:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return _P()
+
+    monkeypatch.delenv("GIT_TERMINAL_PROMPT", raising=False)
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    monkeypatch.setattr("jfox.mount.sync.subprocess.run", fake_run)
+
+    _run_git(["status"], cwd=tmp_path)
+    assert captured["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    assert captured["env"]["GIT_SSH_COMMAND"] == "ssh -oBatchMode=yes"
+
+    monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i /custom/key")
+    _run_git(["status"], cwd=tmp_path)
+    assert captured["env"]["GIT_SSH_COMMAND"] == "ssh -i /custom/key"
