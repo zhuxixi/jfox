@@ -10,7 +10,8 @@ description: |
   "启动 daemon", "停止 daemon", "kb status", "create knowledge base", "init",
   "kb management", "health check", "knowledge base decay", "jfox 命令参考",
   "jfox CRUD", "embedding daemon", "switch kb", "list kb", "remove kb",
-  "add note", "edit note", "delete note", "list notes".
+  "add note", "edit note", "delete note", "list notes",
+  "挂载知识库", "只读挂载", "同步挂载", "卸载知识库", "mount kb", "jfox mount".
 ---
 
 # JFox 知识库管理、命令参考与健康检查
@@ -38,6 +39,8 @@ jfox --version
 | `jfox init --name research` | research | `~/.zettelkasten/research/` |
 
 自定义路径须在 `~/.zettelkasten/` 下（CLI 强制限制）。
+
+> **只读挂载知识库（`jfox mount`，#536）**：外部本地目录或 Git 仓库通过 `jfox mount add` 只读接入，源目录保持在原路径（绝不写入源仓），本机缓存与索引隔离存放在 `~/.zettelkasten/.mounts/<name>/.zk/`（远端 Git URL 克隆副本位于 `~/.zettelkasten/.mounts/<name>/repo/`）。
 
 ## 3. 知识库生命周期
 
@@ -107,6 +110,38 @@ jfox kb remove <name> --force       # 删除知识库（含笔记文件，不可
 ```bash
 jfox status --json                  # 当前知识库状态
 ```
+
+### 3.7 只读挂载外部 / Git 知识库（`jfox mount`）
+
+适用于多机协作（如笔记本与台式机互挂）或接入他人/团队只读 Git 知识库。挂载库保持独立知识网络与只读边界，参与 `jfox search --all-kb` / `--kb` 跨库检索，且对外部源仓**绝对零写入**。
+
+```bash
+# 挂载本地目录、本地 Git 仓库或远端 Git URL（--type auto 自动识别 git / dir）
+jfox mount add <name> <source> --json
+jfox mount add laptop git@github.com:me/laptop-kb.git --branch main --owner laptop --json
+jfox mount add peer /path/to/repo --include "shared/**" --exclude "hosts/desktop/**" --json
+
+# 可选参数：--no-sync（仅注册不首次同步）、--no-default-search（设 searchable=false，不进 --all-kb）
+jfox mount list --json              # 列出所有只读挂载库（含 indexed_notes / last_commit）
+jfox mount info <name> --json       # 查看挂载详情、过滤规则与缓存路径
+
+# 增量同步（优先 git diff，R100 纯重命名零重嵌；非 Git/规则变更/force-push 自动降级 sha256 差量）
+jfox mount sync <name> --json       # 远端托管克隆默认 pull；本地外部 Git 仓默认零写入不 pull
+jfox mount sync <name> --pull --json      # 显式允许对本地 Git 源仓执行 git pull --ff-only
+jfox mount sync <name> --no-pull --json   # 跳过 pull（含远端克隆），仅按磁盘现状增量索引
+jfox mount sync <name> --full --json      # 强制全量重建本机缓存索引
+jfox mount sync --all --json              # 同步全部已注册挂载库
+
+# 卸载挂载库（仅清理 ~/.zettelkasten/.mounts/<name>/，绝不删除外部本地源目录）
+jfox mount remove <name> --json
+```
+
+**只读边界与同步注意事项：**
+
+- **严禁写入与切换**：对只读挂载库执行 `add` / `edit` / `delete` / `archive` / `unarchive` / `index repair` / `index rebuild` / `ingest-log` / `bulk-import` / `redirect` 等写操作会返回 `code: "kb_readonly"`（exit 1）；`kb switch` 与 `moc create/update/add-member/remove-member` 同样被拒绝（exit 1，`error` 含 `"mounted read-only"`，无 `code` 字段）。
+- **跨库只读查阅**：查看挂载库笔记使用 `jfox show <id_or_title> --kb <mount>`；不要从本地笔记用 `[[...]]` 跨库链接挂载库笔记。
+- **索引补建与刷新**：挂载库不走 `jfox index repair`；在无 embed 环境跳过语义索引或部分向量写入失败后，待补装语义组件/恢复 daemon，重新运行 `jfox mount sync <name>` 会自动补建 `semantic_pending` 条目（必要时用 `--full`）。
+- **过滤与解析**：`--exclude` 黑名单优先级高于 `--include` 白名单，`.git` / `.zk` / `bookshelf` 固定排除；仅索引带合法 jfox YAML frontmatter（含非空 `id`）的 `.md` 文件，普通 `README.md` 自动跳过。
 
 ## 4. Canonical 笔记 CRUD 参考
 
@@ -364,7 +399,7 @@ jfox daemon status                              # 查看 PID、端口、模型�
 
 ```bash
 jfox init --name <name> --desc "<desc>"     # 创建知识库
-jfox kb list --json                         # 列出所有知识库
+jfox kb list --json                         # 列出所有知识库（含只读挂载库）
 jfox kb switch <name>                       # 切换知识库
 jfox kb info <name> --json                  # 查看知识库详情
 jfox kb current --json                      # 当前知识库
@@ -372,6 +407,17 @@ jfox kb rename <old> <new>                  # 重命名
 jfox kb remove <name>                       # 注销（保留文件）
 jfox kb remove <name> --force               # 删除（含文件，不可恢复）
 jfox status --json                          # 知识库状态
+```
+
+### 只读挂载（mount）
+
+```bash
+jfox mount add <name> <source> [--include ...] [--exclude ...] --json  # 只读挂载外部目录或 Git 仓
+jfox mount list --json                                                 # 列出全部挂载库
+jfox mount info <name> --json                                          # 查看挂载详情与过滤规则
+jfox mount sync <name> [--pull|--no-pull] [--full] --json              # 增量同步单个挂载库
+jfox mount sync --all --json                                           # 增量同步全部挂载库
+jfox mount remove <name> --json                                        # 卸载并清理本机缓存（保留源目录）
 ```
 
 ### 笔记 CRUD
@@ -428,4 +474,5 @@ jfox daemon status                           # 查看状态
 | verify 通过但检索结果陈旧 | verify 看不到原因（只对账 ID、不比对内容）：若内容在 CLI 之外被改过而 ID 未变，`jfox edit <id> --content-file <笔记路径>` 重新保存该笔记，批量则 `jfox index rebuild`；若只有关键词结果陈旧，见下一行 |
 | 仅 BM25 关键词索引漂移 | `jfox index bm25-status` 查看，`jfox index rebuild-bm25` 重建 |
 | 需要 `jfox index rebuild` 的场景 | 切换 embedding 模型；repair 报 `vector_dimension_warning`（先确认 embedding 模型一致）；ChromaDB 报 `Error finding id` |
+| `code: "kb_readonly"` 或 `error` 含 `"mounted read-only"` | 目标知识库为只读挂载库，禁止写入、切换或运行 `index repair/rebuild`；阅读用 `jfox show <id> --kb <mount>`，刷新或补建索引用 `jfox mount sync <name>`（或 `--full`） |
 | `ingest-log` 报 "Not a git repository" | 提供正确的 Git 仓库路径（详见 `/skill:jfox-ingest`） |

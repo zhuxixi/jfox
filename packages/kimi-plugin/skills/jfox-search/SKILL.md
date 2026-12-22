@@ -1,6 +1,6 @@
 ---
 name: jfox-search
-description: Use when user wants to search notes, find information, look up knowledge in their Zettelkasten. Triggers on "搜索", "查找", "找一下", "查一下", "搜一下", "帮我找", "有没有关于", "search notes", "look up", "find", "find related notes", "search knowledge base", "notes about".
+description: Use when user wants to search notes, find information, look up knowledge in their Zettelkasten (including cross-KB and mounted read-only KBs). Triggers on "搜索", "查找", "找一下", "查一下", "搜一下", "帮我找", "有没有关于", "跨库搜索", "全库搜索", "搜索挂载库", "search notes", "look up", "find", "find related notes", "search knowledge base", "notes about", "cross-kb search", "all-kb".
 ---
 
 # JFox Knowledge Base Search
@@ -104,15 +104,20 @@ jfox refs --search "<title>" --json
 jfox refs --note "<note-id>" --json
 ```
 
-## Multi-KB Search
+## Multi-KB & Read-Only Mount Search
 
-All search commands support `--kb <name>` to target a specific knowledge base. `jfox search` additionally supports cross-KB search (RRF fused, with top-level `kbs` and per-result `kb` in JSON output):
+All search commands support `--kb <name>` to target a specific knowledge base. `jfox search` additionally supports cross-KB search (RRF fused across local and mounted read-only KBs, with top-level `kbs` and per-result `kb` in JSON output; mounted hits include `"readonly": true` in JSON and `[<kb>:ro]` in table output):
 
 ```bash
 jfox search "<query>" --kb work --json
 jfox search "<query>" --kb default,private --json
 jfox search "<query>" --all-kb --json
 ```
+
+- **Default cross-KB scope**: To make plain `jfox search` query every `searchable: true` KB (local + mounted) without passing `--all-kb` each time, set `"search": {"default_scope": "all"}` in `~/.zk_config.json`.
+- **Viewing cross-KB / mounted hits**: Always pass `--kb <hit.kb>` when reading a hit from a non-default or mounted KB (`jfox show <note_id> --kb <hit.kb>`), because different KBs can share identical note IDs.
+- **Read-only boundary**: Hits with `"readonly": true` belong to mounted read-only KBs — never attempt `edit`, `delete`, `archive` (CLI rejects with `code: "kb_readonly"`), or `moc` writes (CLI rejects with `error` containing `"mounted read-only"`, without a `code` field), and never insert cross-KB `[[...]]` links from local notes into a mounted KB.
+- **Refreshing stale mounted hits**: Mounted KBs do not accept `jfox index repair`; refresh or backfill their local index with `jfox mount sync <name>` (or `jfox mount sync --all`).
 
 ## Error Handling
 
