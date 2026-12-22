@@ -172,7 +172,7 @@ Four jobs in `.github/workflows/integration-test.yml`:
 
 | 轨道 | skill | helper | 发版方式 |
 |------|-------|--------|----------|
-| jfox CLI | `jfox-release`（`.claude/skills/release/`） | `release_helper.py` | bump `pyproject.toml` + `jfox/__init__.py` + `uv.lock` + `CHANGELOG.md` → PR → tag `v*` + GitHub Release（触发 PyPI publish） |
+| jfox CLI | `jfox-release`（`skills-recommend/pi/jfox-release/`） | `.claude/skills/release/release_helper.py` | bump `pyproject.toml` + `jfox/__init__.py` + `uv.lock` + `CHANGELOG.md` → PR → tag `v*` + GitHub Release（触发 PyPI publish） |
 
 - `release_helper.py verify`（#333）：创建 jfox GitHub Release 前核对 `last_tag..HEAD` 功能 commit 的 PR 号是否都进 CHANGELOG 顶段，防 bump 后被外部 PR 抢先合入致漏项（v1.1.0/v1.5.0 踩过）。
 - CHANGELOG 条目格式受 markdownlint 约束（MD022/MD032：标题/列表前后空行）：`release_helper.py` 的 `generate_changelog` 已合规（#431），发版后手补条目（verify 兜底，如 #432/#433）同样须守，否则 CI lint job 挂。

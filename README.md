@@ -134,7 +134,7 @@ For dense topic clusters, a structure note acts as a Map of Content: it gives a 
 
 ### Record prompts and judge them on demand
 
-JFox captures every Claude Code user prompt verbatim and lets you classify them manually with an external judge (no background synthesis loop):
+JFox captures every user prompt from the supported agent integrations (pi extension, Antigravity plugin) verbatim and lets you classify them manually with an external judge (no background synthesis loop):
 
 ```text
 user prompts (spool → daemon → user_prompts table)

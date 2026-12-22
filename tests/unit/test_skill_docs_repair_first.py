@@ -80,24 +80,12 @@ _MANAGE_ZH = (
     "| 仅 BM25 关键词索引漂移 | `jfox index bm25-status` 查看，`jfox index rebuild-bm25` 重建 |",
     "| 需要 `jfox index rebuild` 的场景 | 切换 embedding 模型；repair 报 `vector_dimension_warning`（先确认 embedding 模型一致）",
 )
-_MANAGE_EN = (
-    "- Signal: `jfox index verify` reports missing entries or orphans",
-    "- Fix: `jfox index repair` fixes only the verify-reported gaps/orphans (preferred). "
-    "repair cannot help in three cases:",
-    "| Verify passes but results are stale | Verify cannot tell why (it compares IDs, not content)",
-    "| BM25-only drift | Inspect with `jfox index bm25-status`, rebuild with `jfox index rebuild-bm25` |",
-    "| When `jfox index rebuild` is needed | Switching the embedding model; repair reporting "
-    "`vector_dimension_warning` (confirm the embedding model is consistent first)",
-)
 _SEARCH_EN = (
     "If `jfox index verify` reports missing entries or orphans, run `jfox index repair` first "
     "(it fixes only those). Verify compares IDs, not content, and cannot tell why results are stale: "
     "if notes were changed outside the CLI with their IDs unchanged",
     "Run `jfox index repair` to backfill the missing vector index entries; for BM25-only drift run "
     "`jfox index rebuild-bm25`; see Prerequisites for the remaining `rebuild` cases",
-)
-_USING_JFOX_ROW = (
-    "| `Index not found` / 索引异常 | `jfox index repair` 补齐缺失的向量索引条目（只修 verify 报出的漏索引/孤儿）；",
 )
 _BACKFILL = (
     "run `jfox index repair` to backfill the missing semantic index entries; "
