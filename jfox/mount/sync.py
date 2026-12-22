@@ -498,6 +498,7 @@ def execute_mount_sync(
     delete_path_set = set(plan.to_delete_paths)
     pending_set.difference_update(delete_path_set)
 
+    pending_retry_paths: set[str] = set()
     if pending_set:
         remaining_relocated: List[Tuple[str, str]] = []
         upsert_set = set(plan.to_upsert)
@@ -520,6 +521,7 @@ def execute_mount_sync(
                 if p not in upsert_set and p not in delete_path_set:
                     plan.to_upsert.append(p)
                     upsert_set.add(p)
+                    pending_retry_paths.add(p)
 
     report = MountSyncReport(
         name=entry.name,
@@ -549,7 +551,11 @@ def execute_mount_sync(
                     and hasattr(vector_store, "update_note_filepath")
                 ):
                     try:
-                        vector_store.update_note_filepath(tracked.note_id, str(new_path))
+                        meta_ok = vector_store.update_note_filepath(tracked.note_id, str(new_path))
+                        if not meta_ok:
+                            report.warnings.append(
+                                f"failed to update vector filepath metadata for {new_rel}"
+                            )
                     except Exception as exc:  # noqa: BLE001
                         report.warnings.append(
                             f"failed to update vector filepath metadata for {new_rel}: {exc}"
@@ -627,7 +633,10 @@ def execute_mount_sync(
             note_type=note.type.value if note.type else None,
         )
         upserted_rel_paths.append(rel_path)
-        if was_tracked:
+        if rel_path in pending_retry_paths:
+            # 纯语义补算重试（源文件内容未变），不误报为内容 updated，归入 unchanged
+            pass
+        elif was_tracked:
             report.updated += 1
         else:
             report.added += 1

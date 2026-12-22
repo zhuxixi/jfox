@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import stat
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -366,6 +369,28 @@ def mount_sync(
         raise typer.Exit(1)
 
 
+def _remove_cache_tree(cache_root: Path) -> bool:
+    """安全删除本机受管缓存目录（兼容 Windows 下 .git/objects 只读文件清理）。"""
+    if not cache_root.exists():
+        return False
+
+    def _clear_readonly_and_retry(func: Any, path: str, _exc: Any) -> None:
+        try:
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+        except OSError:
+            pass
+
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(cache_root, onexc=_clear_readonly_and_retry)
+        else:
+            shutil.rmtree(cache_root, onerror=_clear_readonly_and_retry)
+    except OSError:
+        pass
+    return not cache_root.exists()
+
+
 @mount_app.command("remove")
 def mount_remove(
     name: str = typer.Argument(..., help="要卸载的挂载知识库名称"),
@@ -385,10 +410,7 @@ def mount_remove(
     # 仅清理受管本机缓存目录 ~/.zettelkasten/.mounts/<name>/（含远端 URL 克隆副本）
     # 绝不触碰用户本地外部源目录
     cache_root = _mount_cache_root(name)
-    cache_removed = False
-    if cache_root.exists():
-        shutil.rmtree(cache_root, ignore_errors=True)
-        cache_removed = True
+    cache_removed = _remove_cache_tree(cache_root)
 
     if json_out:
         _print_json(

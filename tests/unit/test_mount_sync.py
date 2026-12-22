@@ -306,9 +306,8 @@ def test_local_git_mount_never_pulls_by_default_and_fetch_error_degrades(tmp_pat
     assert (local_repo / "b.md").is_file()
 
     # 远端不可达时：fetch 失败降级为 warning，基于本地 HEAD 正常完成同步
-    import shutil
-
-    shutil.rmtree(remote)
+    # 使用 remote set-url 指向不存在目录而非 rmtree(remote)，避免 Windows 上 .git/objects 只读文件报错
+    _git(local_repo, "remote", "set-url", "origin", str(tmp_path / "nonexistent-remote.git"))
     rep_offline = execute_mount_sync(
         entry, pull=True, kb_root=kb_root, vector_store=store, bm25_index=bm25
     )
@@ -367,13 +366,15 @@ def test_sync_retries_pending_items_on_failure_and_no_embed_env(tmp_path):
     assert st_partial is not None
     assert st_partial.semantic_pending == ["shared/b.md"]
 
-    # 3. 故障恢复后再次 sync：仅重试失败项 5002，5001 不重复编码
+    # 3. 故障恢复后再次 sync：仅重试失败项 5002，5001 不重复编码；源内容未改，updated 为 0
     store.fail_ids.clear()
     store.upserted_ids.clear()
     rep_ok = execute_mount_sync(
         entry, no_pull=True, kb_root=kb_root, vector_store=store, bm25_index=bm25
     )
     assert rep_ok.errors == []
+    assert rep_ok.updated == 0
+    assert rep_ok.unchanged == 2
     assert store.upserted_ids == ["5002"]
     st_ok = load_mount_state(zk_dir)
     assert st_ok is not None
