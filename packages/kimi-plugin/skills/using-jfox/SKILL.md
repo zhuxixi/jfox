@@ -27,7 +27,8 @@ uv tool install jfox-cli
 | 用户说的 | 对应操作 / Skill |
 |----------|------------------|
 | 创建知识库、初始化 | `/skill:jfox-manage` §3 |
-| 搜索笔记、查找知识 | `/skill:jfox-search` |
+| 挂载外部/Git 知识库、同步挂载、卸载挂载 | `/skill:jfox-manage` §3.7 |
+| 搜索笔记、跨库检索、查找知识 | `/skill:jfox-search` |
 | 导入仓库、git log、PR、Issues | `/skill:jfox-ingest` |
 | 整理知识库、提炼笔记、清理 inbox | `/skill:jfox-organize` |
 | 保存会话、总结到知识库 | `/skill:jfox-session-summary` |
@@ -44,11 +45,15 @@ uv tool install jfox-cli
 ## 常用命令速查
 
 ```bash
-# 知识库
+# 知识库与只读挂载
 jfox init --name <name> --desc "<描述>"
 jfox kb list --json
 jfox kb switch <name>
 jfox status --json
+jfox mount add <name> <source> --json
+jfox mount list --json
+jfox mount sync --all --json
+jfox mount remove <name> --json
 
 # 笔记 CRUD
 jfox add "内容" --title "标题" --type permanent --tag <tag>
@@ -60,6 +65,7 @@ jfox list --json --limit 50
 
 # 搜索与图谱
 jfox search "<query>" --mode hybrid --json
+jfox search "<query>" --all-kb --json
 jfox query "<topic>" --depth 2 --json
 jfox suggest-links "<内容>" --json
 jfox refs --search "<标题>" --json
@@ -100,4 +106,5 @@ jfox daemon status
 | `Knowledge base not found` | 调用 `/skill:jfox-manage` 创建知识库 |
 | `Knowledge base already exists` | `jfox kb switch <name>` 或换名称 |
 | `Index not found` / 索引异常 | `jfox index repair` 补齐缺失的向量索引条目（只修 verify 报出的漏索引/孤儿）；verify 通过但检索陈旧时 verify 看不到原因（只对账 ID）：内容在 CLI 之外被改过而 ID 未变则 `jfox edit <id> --content-file <笔记路径>` 重存或 `jfox index rebuild`，仅 BM25 漂移用 `jfox index rebuild-bm25` |
+| `code: "kb_readonly"` | 目标为只读挂载库，禁止写入/切换/`index repair`；阅读用 `jfox show <id> --kb <mount>`，刷新索引用 `jfox mount sync <name>` |
 | 内容过长导致 shell 解析失败 | 改用 `--content-file` |

@@ -3,7 +3,7 @@ name: jfox-common
 description: |
   Manage and maintain Zettelkasten knowledge bases through jfox CLI.
   Use when user wants to create a knowledge base, switch between knowledge bases, check knowledge base status, run health checks, diagnose problems, or perform any knowledge base management operations.
-  Triggers on: "创建知识库", "初始化", "知识库管理", "检查知识库", "知识库健康", "知识库体检", "health check", "create knowledge base", "init", "kb management", "知识库诊断", "switch kb", "list kb", "remove kb".
+  Triggers on: "创建知识库", "初始化", "知识库管理", "检查知识库", "知识库健康", "知识库体检", "health check", "create knowledge base", "init", "kb management", "知识库诊断", "switch kb", "list kb", "remove kb", "挂载知识库", "只读挂载", "同步挂载", "卸载知识库", "mount kb", "jfox mount".
 ---
 
 # JFox Knowledge Base Management & Health Check
@@ -31,6 +31,8 @@ All knowledge bases live under `~/.zettelkasten/`:
 | `jfox init --name research` | research | `~/.zettelkasten/research/` |
 
 Custom paths must be under `~/.zettelkasten/` (enforced by CLI).
+
+> **Read-only mounted KBs (`jfox mount`, #536)**: External local directories or Git repositories mounted via `jfox mount add` keep their external source path untouched (zero writes to the source) and store isolated local cache/indexes under `~/.zettelkasten/.mounts/<name>/.zk/` (remote Git URL clones live under `~/.zettelkasten/.mounts/<name>/repo/`).
 
 ## Knowledge Base Management
 
@@ -89,6 +91,38 @@ jfox kb rename <old> <new>          # Rename
 jfox kb remove <name>               # Unregister (keep files)
 jfox kb remove <name> --force       # Delete (irreversible)
 ```
+
+### Read-Only External / Git KB Mount (`jfox mount`)
+
+Mount external directories or Git repositories (e.g., cross-machine laptop/desktop sync or shared team KBs) in strict read-only mode with zero source writes and incremental local indexing:
+
+```bash
+# Mount a local dir, local Git repo, or remote Git URL (--type auto detects git vs dir)
+jfox mount add <name> <source> --json
+jfox mount add laptop git@github.com:me/laptop-kb.git --branch main --owner laptop --json
+jfox mount add peer /path/to/repo --include "shared/**" --exclude "hosts/desktop/**" --json
+
+# Optional flags: --no-sync (register only), --no-default-search (searchable=false, excluded from --all-kb)
+jfox mount list --json              # List mounted read-only KBs (with indexed_notes / last_commit)
+jfox mount info <name> --json       # Inspect mount metadata, filter rules, and cache path
+
+# Incremental sync (prefers git diff with zero re-embed on R100 renames; falls back to sha256 scan)
+jfox mount sync <name> --json             # Managed remote clones pull by default; local Git sources never pull unless --pull
+jfox mount sync <name> --pull --json      # Explicitly opt-in to git pull --ff-only on a local Git source
+jfox mount sync <name> --no-pull --json   # Skip pull (even for remote clones), index disk state only
+jfox mount sync <name> --full --json      # Force full local cache rebuild
+jfox mount sync --all --json              # Sync all registered mounts
+
+# Unmount (cleans ~/.zettelkasten/.mounts/<name>/ only; never deletes external local source dir)
+jfox mount remove <name> --json
+```
+
+**Read-only boundary & sync rules:**
+
+- **No writes or switching**: `add`, `edit`, `delete`, `archive`, `unarchive`, `kb switch`, `index repair/rebuild`, and `moc` write commands reject mounted KBs with `code: "kb_readonly"`.
+- **Cross-KB read-only access**: View mounted notes via `jfox show <id_or_title> --kb <mount>`; never link local notes to mounted KBs with `[[...]]`.
+- **Index backfill & refresh**: Do not run `jfox index repair` on mounted KBs; run `jfox mount sync <name>` (automatically retries `semantic_pending` entries once embeddings are available, or `--full` for a full rebuild).
+- **Filtering & frontmatter**: `--exclude` overrides `--include`; `.git`, `.zk`, and `bookshelf` are always excluded; only `.md` files with valid jfox YAML frontmatter (`id`) are indexed (plain `README.md` files are skipped).
 
 ## Note CRUD
 
@@ -313,6 +347,14 @@ jfox kb remove <name>
 jfox kb remove <name> --force
 jfox status --format json
 
+# Read-Only Mounts
+jfox mount add <name> <source> [--include ...] [--exclude ...] --format json
+jfox mount list --format json
+jfox mount info <name> --format json
+jfox mount sync <name> [--pull|--no-pull] [--full] --format json
+jfox mount sync --all --format json
+jfox mount remove <name> --format json
+
 # Note CRUD
 jfox add "<content>" --title "<title>" --type <type> --tag <tags>
 jfox add --content-file <path> --title "<title>"
@@ -357,4 +399,5 @@ All commands support `--kb <name>` and `--format json` (or `--json`).
 | Verify passes but results are stale | Verify cannot tell why (it compares IDs, not content): if the content changed outside the CLI with the ID unchanged, re-save the note with `jfox edit <id> --content-file <note path>`, or run `jfox index rebuild` for many notes; if only keyword results are stale, see the next row |
 | BM25-only drift | Inspect with `jfox index bm25-status`, rebuild with `jfox index rebuild-bm25` |
 | When `jfox index rebuild` is needed | Switching the embedding model; repair reporting `vector_dimension_warning` (confirm the embedding model is consistent first); ChromaDB reporting `Error finding id` |
+| `code: "kb_readonly"` | Target KB is a read-only mount; writes, switching, and `index repair/rebuild` are blocked — inspect with `jfox show <id> --kb <mount>` and refresh indexes with `jfox mount sync <name>` (or `--full`) |
 | `ingest-log` "Not a git repository" | Provide correct Git repository path |

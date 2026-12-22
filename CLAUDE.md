@@ -205,6 +205,7 @@ JFox ships as a Claude Code plugin. Two-tier structure:
 **session-to-permanent S2 闸门已切 similarity check**（#586）：去重判定用 `jfox similarity check --title --content-file --json` 的 verdict（new/gray/covered/unavailable），不再用 `search --mode semantic` 原始 cosine 阈值；skill 文案被 `tests/unit/test_session_dedup_skill_docs.py` 静态锁定（必须含四 verdict token 与 similarity check 引用、不得残留 `--mode semantic`/`0.5–0.65`），改 S2 段落须过该测试
 **session-summary skill 文案静态锁定**（#578/#639）: 四平台 session-summary skill 与参数清单（manage/jfox-common）须含 `--agent`/`--session-path`/`--agent-model` 说明，由 `tests/unit/test_session_summary_skill_docs.py` 断言；#639 加锁宿主解耦——bash 示例禁硬编码 `--agent pi-coding-agent`/`$PI_SESSION_FILE`、禁 `/skill:` 斜杠引用，session-to-permanent 须含 `ask_question`/`is_multi_select` 宿主自适应交互；改这些 skill 文案须过该测试
 **skill 索引排障 repair-first 口径静态锁定**（#621）: 9 份 SKILL.md（manage/jfox-common + search 系列）与 README/installation/troubleshooting 的索引排障指引统一「verify 报漏索引/孤儿 → 首选 `jfox index repair`；`rebuild` 仅限切换 embedding 模型、repair 报 `vector_dimension_warning`、ChromaDB `Error finding id`、CLI 之外改动过多」口径，`tests/unit/test_skill_docs_repair_first.py` 双向钉死——旧「索引过时 → rebuild」措辞回潮或 repair-first 新句缺失都挂，改这些文案须过该测试
+**skill 只读挂载与跨库边界静态锁定**（#685）: 11 份 SKILL.md（四端 manage/jfox-common + 四端 search/jfox-search + 三端 using-jfox/jfox-overview）同步覆盖 `jfox mount` 生命周期、本地仓零写入（`--pull` opt-in）、`kb_readonly` 只读护栏与 `jfox show <note_id> --kb <hit.kb>` 查阅契约，由 `tests/unit/test_mount_skill_docs.py` 静态锁定，改这些文案须过该测试
 
 ## Branch Rules
 
