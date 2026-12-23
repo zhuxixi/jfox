@@ -1,8 +1,8 @@
 {
   "name": "jfox",
-  "displayName": "JFox Prompt Capture",
-  "version": "0.1.0",
-  "description": "Capture Google Antigravity user prompts into the JFox prompt recording layer (#399/#651).",
+  "displayName": "JFox Agent Plugin",
+  "version": "0.2.0",
+  "description": "Antigravity native plugin for JFox: user prompt capture hook (#651) and static global knowledge-first / multi-KB routing rules (#695).",
   "author": {
     "name": "zhuxixi",
     "url": "https://github.com/zhuxixi"

@@ -294,8 +294,8 @@ The architecture description is intentionally conceptual. The complete implement
 JFox can be used directly from the CLI or through agent-specific integrations:
 
 - **pi coding agent & Antigravity (Skills)** — Recommended Agent Skills are maintained under [`skills-recommend/pi/`](skills-recommend/pi/) (shared by both Pi and Antigravity) for knowledge-base management, search, ingest, organization, MOCs, prompt judgment, promotion, bookshelf operations, CI, and CLI releases.
-- **pi coding agent (Prompt Capture)** — The extension in [`packages/pi-plugin/`](packages/pi-plugin/) captures interactive user prompts into JFox's spool and daemon API.
-- **Antigravity (Prompt Capture)** — The native plugin in [`packages/antigravity-plugin/`](packages/antigravity-plugin/) hooks `PreInvocation` to capture user prompts with offline spool fallback.
+- **pi coding agent (Rules & Prompt Capture)** — [`packages/pi-plugin/`](packages/pi-plugin/) provides `jfox-rules.ts` (auto-exposed via root `package.json` to inject prefix-cache-safe static global rules from the single canonical file) and `jfox-prompt-capture.ts` (opt-in interactive prompt capture into JFox's spool and daemon API).
+- **Antigravity (Rules & Prompt Capture)** — The native plugin in [`packages/antigravity-plugin/`](packages/antigravity-plugin/) bundles the canonical static rules (`rules/AGENTS.md`) and hooks `PreInvocation` to capture user prompts with offline spool fallback.
 
 The integration packages are adapters around the JFox CLI. Their installation and supported capabilities can evolve independently from the core command-line application.
 

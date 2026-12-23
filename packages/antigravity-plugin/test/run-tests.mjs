@@ -2,7 +2,7 @@
 // Run: node packages/antigravity-plugin/test/run-tests.mjs
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -48,6 +48,25 @@ await test("plugin.json and hooks.json follow Antigravity native plugin layout",
   assert.ok(Array.isArray(preInv) && preInv.length === 1, "PreInvocation must be a flat handler list");
   assert.equal(preInv[0].type, "command");
   assert.match(preInv[0].command, /jfox-prompt-capture\.mjs/);
+});
+
+// ---- Static global rules verification (#695) ----
+await test("rules/AGENTS.md is a regular static file within Antigravity 24KB budget and covers core policies", async () => {
+  const rulesPath = join(PLUGIN_ROOT, "rules", "AGENTS.md");
+  const st = await lstat(rulesPath);
+  assert.equal(st.isFile(), true, "rules/AGENTS.md must be a regular file (not a symlink)");
+
+  const rawBytes = await readFile(rulesPath);
+  assert.ok(rawBytes.length > 0, "rules/AGENTS.md must not be empty");
+  assert.ok(rawBytes.length <= 24000, `rules/AGENTS.md (${rawBytes.length}B) exceeds 24,000B Antigravity per-file cap`);
+
+  const text = rawBytes.toString("utf8");
+  assert.doesNotMatch(text, /\{\{[^}]+\}\}|\$\{[^}]+\}/, "rules must stay static without template variables");
+  assert.match(text, /--all-kb/);
+  assert.match(text, /jfox show .*--kb/);
+  assert.match(text, /jfox kb list --json/);
+  assert.match(text, /jfox kb switch/);
+  assert.match(text, /"readonly": true/);
 });
 
 // ---- shouldCapture ----
