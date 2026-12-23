@@ -1,6 +1,9 @@
-# JFox Antigravity Prompt Capture Plugin
+# JFox Antigravity Plugin
 
-Google Antigravity（App 2.0 与 `agy` CLI 共用 `~/.gemini/config/plugins/`）的原生 prompt 采集插件（#651）。通过 `PreInvocation` 生命周期 Hook 记录每次用户输入到 JFox prompt 记录层（`POST /api/prompt` + `user_prompts` 表，标记 `source: "antigravity"`）。
+Google Antigravity（App 2.0 与 `agy` CLI 共用 `~/.gemini/config/plugins/`）的原生插件，提供两项能力：
+
+- **Prompt 采集 Hook（#651）**：通过 `PreInvocation` 生命周期 Hook 记录每次用户输入到 JFox prompt 记录层（`POST /api/prompt` + `user_prompts` 表，标记 `source: "antigravity"`）。
+- **静态全局规则（#695）**：通过 `rules/AGENTS.md` 自动向活跃规则集注入 JFox 知识优先检索（`--all-kb`）、按命中库查看（`jfox show --kb <hit.kb>`）、显式 `--kb` 写入路由（禁止 `jfox kb switch`）与只读挂载库禁写约束；启用插件即生效、禁用即卸载，完全不触碰用户个人 `~/.gemini/config/AGENTS.md`。该文件同时是 Pi 侧 `packages/pi-plugin/extensions/jfox-rules.ts` 的唯一静态规则源文件。
 
 ## 设计要点
 
@@ -23,6 +26,12 @@ ln -s "$(pwd)/packages/antigravity-plugin" ~/.gemini/config/plugins/jfox
 mkdir -p ~/.gemini/config/plugins/jfox
 cp -r packages/antigravity-plugin/. ~/.gemini/config/plugins/jfox/
 ```
+
+安装并启用后，可执行 `agy plugin list` 确认 `jfox` 插件包含 `1 hook, 1 rule`。
+
+## 从个人全局 `AGENTS.md` 迁移
+
+如果你此前在 `~/.gemini/config/AGENTS.md` 中手写过「知识优先：先查 JFox 永久笔记」段落，启用本插件后建议删除个人 `AGENTS.md` 中的重复 JFox 段落，保留你的其他个人规则，避免同一会话内重复注入。本插件不会自动修改你的个人全局 `AGENTS.md`。
 
 ## 环境变量
 

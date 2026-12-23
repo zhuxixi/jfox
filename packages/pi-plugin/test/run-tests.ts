@@ -2,11 +2,15 @@
 // 运行：node --experimental-strip-types packages/pi-plugin/test/run-tests.ts
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ext = await import("../extensions/jfox-prompt-capture.ts");
+const rulesExt = await import("../extensions/jfox-rules.ts");
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const CANONICAL_RULES_PATH = resolve(TEST_DIR, "..", "..", "antigravity-plugin", "rules", "AGENTS.md");
 
 let passed = 0;
 const failures: string[] = [];
@@ -303,6 +307,179 @@ await test("A4 (#557) factory wiring skips print/json mode and captures tui mode
     if (prevUrl === undefined) delete process.env.JFOX_DAEMON_URL;
     else process.env.JFOX_DAEMON_URL = prevUrl;
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- #695: jfox-rules static global rules extension ----
+await test("R1 (#695) loadStaticRules reads canonical Antigravity rules/AGENTS.md identically", async () => {
+  assert.equal(typeof rulesExt.default, "function");
+  const expected = rulesExt.normalizeRulesText(await readFile(CANONICAL_RULES_PATH, "utf8"));
+  assert.ok(expected && expected.length > 0, "canonical rules/AGENTS.md must be non-empty");
+  const loaded = rulesExt.loadStaticRules({ env: {} });
+  assert.equal(loaded, expected);
+});
+
+await test("R2 (#695) resolveDefaultRulesPath follows symlinked extension installs", async () => {
+  const linkDir = await mkdtemp(join(tmpdir(), "jfox-rules-symlink-"));
+  const targetExt = resolve(TEST_DIR, "..", "extensions", "jfox-rules.ts");
+  const linkedExt = join(linkDir, "jfox-rules.ts");
+  try {
+    try {
+      await symlink(targetExt, linkedExt, "file");
+    } catch (err) {
+      if (process.platform === "win32" && (err as NodeJS.ErrnoException)?.code === "EPERM") {
+        return;
+      }
+      throw err;
+    }
+    const resolvedPath = rulesExt.resolveDefaultRulesPath(pathToFileURL(linkedExt).href);
+    assert.equal(resolvedPath, CANONICAL_RULES_PATH);
+  } finally {
+    await rm(linkDir, { recursive: true, force: true });
+  }
+});
+
+await test("R3 (#695) normalizeRulesText normalizes CRLF to LF and rejects empty strings", () => {
+  assert.equal(rulesExt.normalizeRulesText("  line1\r\nline2\rline3  \r\n"), "line1\nline2\nline3");
+  assert.equal(rulesExt.normalizeRulesText("   \r\n\t  "), null);
+  assert.ok(!rulesExt.expandHomePath("~/rules/AGENTS.md").startsWith("~"));
+  assert.equal(rulesExt.expandHomePath("/abs/path/AGENTS.md"), "/abs/path/AGENTS.md");
+});
+
+await test("R4 (#695) shouldInjectRules respects internal sentinels and JFOX_RULES_DISABLE", () => {
+  for (const s of ["auto-summary", "gem-synth", "prompt-judge"]) {
+    assert.equal(rulesExt.shouldInjectRules({ JFOX_INTERNAL_SESSION: s }), false, s);
+  }
+  assert.equal(rulesExt.shouldInjectRules({ JFOX_INTERNAL_SESSION: "other" }), true);
+  for (const v of ["1", "true", "TRUE", " true "]) {
+    assert.equal(rulesExt.shouldInjectRules({ JFOX_RULES_DISABLE: v }), false, v);
+  }
+  for (const v of ["0", "false", "", undefined]) {
+    assert.equal(rulesExt.shouldInjectRules({ JFOX_RULES_DISABLE: v }), true, String(v));
+  }
+});
+
+await test("R5 (#695) applyStaticRules prefers structured sections without forcing systemPrompt", () => {
+  const event = {
+    systemPrompt: "base prompt",
+    systemPromptOptions: {
+      sections: { existing: "keep me" } as Record<string, string>,
+    },
+  };
+  const result = rulesExt.applyStaticRules(event, "STATIC RULE BODY", {});
+  assert.equal(result, undefined, "structured path must not return forceSystemPrompt override");
+  assert.equal(event.systemPromptOptions.sections.existing, "keep me");
+  assert.equal(event.systemPromptOptions.sections[rulesExt.RULES_SECTION_NAME], "STATIC RULE BODY");
+  assert.equal((event.systemPromptOptions as { forceSystemPrompt?: string }).forceSystemPrompt, undefined);
+});
+
+await test("R6 (#695) applyStaticRules falls back idempotently on legacy Pi or upstream forceSystemPrompt", () => {
+  const staticBody = "STATIC RULE BODY";
+  const expectedBlock = rulesExt.formatFallbackBlock(staticBody);
+
+  // Legacy Pi without systemPromptOptions
+  const legacyEvent = { systemPrompt: "legacy prompt" };
+  const r1 = rulesExt.applyStaticRules(legacyEvent, staticBody, {});
+  assert.deepEqual(r1, { systemPrompt: `legacy prompt\n\n${expectedBlock}` });
+  // Idempotent when already appended
+  const r1Again = rulesExt.applyStaticRules({ systemPrompt: r1!.systemPrompt }, staticBody, {});
+  assert.equal(r1Again, undefined);
+
+  // Upstream extension already set forceSystemPrompt -> must use fallback instead of ignored sections
+  const forcedEvent = {
+    systemPrompt: "forced prompt",
+    systemPromptOptions: {
+      forceSystemPrompt: "forced prompt",
+      sections: {} as Record<string, string>,
+    },
+  };
+  const r2 = rulesExt.applyStaticRules(forcedEvent, staticBody, {});
+  assert.deepEqual(r2, { systemPrompt: `forced prompt\n\n${expectedBlock}` });
+  assert.equal(forcedEvent.systemPromptOptions.sections[rulesExt.RULES_SECTION_NAME], undefined);
+});
+
+await test("R7 (#695) prefix-cache invariant: factory caches rules once and emits byte-identical output across turns even after disk mutation/deletion", async () => {
+  type BeforeStartHandler = (event: {
+    systemPrompt?: string;
+    systemPromptOptions?: { forceSystemPrompt?: string; sections?: Record<string, string> };
+  }) => { systemPrompt?: string } | undefined;
+
+  const dir = await mkdtemp(join(tmpdir(), "jfox-rules-cache-"));
+  const tempRuleFile = join(dir, "AGENTS.md");
+  const initialContent = "# Static Rule Snapshot\n\nUse --all-kb.";
+  await writeFile(tempRuleFile, `${initialContent}\r\n`, "utf8");
+
+  const prevRulesFile = process.env.JFOX_RULES_FILE;
+  const prevDisable = process.env.JFOX_RULES_DISABLE;
+  const prevInternal = process.env.JFOX_INTERNAL_SESSION;
+  process.env.JFOX_RULES_FILE = tempRuleFile;
+  delete process.env.JFOX_RULES_DISABLE;
+  delete process.env.JFOX_INTERNAL_SESSION;
+
+  try {
+    let registered: BeforeStartHandler | null = null;
+    const fakePi = {
+      on(eventName: string, handler: BeforeStartHandler) {
+        if (eventName === "before_agent_start") registered = handler;
+      },
+    };
+
+    rulesExt.default(fakePi as never);
+    assert.ok(registered, "before_agent_start handler must be registered");
+
+    // Mutate and then delete the source file AFTER startup to prove zero per-turn disk reads.
+    await writeFile(tempRuleFile, "# MUTATED AFTER LOAD", "utf8");
+    const turn1Sections: Record<string, string> = {};
+    registered({ systemPrompt: "base", systemPromptOptions: { sections: turn1Sections } });
+
+    await unlink(tempRuleFile);
+    const turn2Sections: Record<string, string> = {};
+    registered({ systemPrompt: "base", systemPromptOptions: { sections: turn2Sections } });
+    const turn3Sections: Record<string, string> = {};
+    registered({ systemPrompt: "base", systemPromptOptions: { sections: turn3Sections } });
+
+    assert.equal(turn1Sections[rulesExt.RULES_SECTION_NAME], initialContent);
+    assert.equal(turn2Sections[rulesExt.RULES_SECTION_NAME], turn1Sections[rulesExt.RULES_SECTION_NAME]);
+    assert.equal(turn3Sections[rulesExt.RULES_SECTION_NAME], turn1Sections[rulesExt.RULES_SECTION_NAME]);
+
+    // Legacy fallback path is also byte-identical across 3 consecutive turns.
+    const l1 = registered({ systemPrompt: "base" });
+    const l2 = registered({ systemPrompt: "base" });
+    const l3 = registered({ systemPrompt: "base" });
+    assert.ok(l1?.systemPrompt);
+    assert.equal(l2?.systemPrompt, l1?.systemPrompt);
+    assert.equal(l3?.systemPrompt, l1?.systemPrompt);
+  } finally {
+    if (prevRulesFile === undefined) delete process.env.JFOX_RULES_FILE;
+    else process.env.JFOX_RULES_FILE = prevRulesFile;
+    if (prevDisable === undefined) delete process.env.JFOX_RULES_DISABLE;
+    else process.env.JFOX_RULES_DISABLE = prevDisable;
+    if (prevInternal === undefined) delete process.env.JFOX_INTERNAL_SESSION;
+    else process.env.JFOX_INTERNAL_SESSION = prevInternal;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+await test("R8 (#695) fail-open when rules file is missing at startup", () => {
+  const prevRulesFile = process.env.JFOX_RULES_FILE;
+  process.env.JFOX_RULES_FILE = join(tmpdir(), `jfox-nonexistent-${Date.now()}.md`);
+  try {
+    let registered: ((event: Record<string, unknown>) => unknown) | null = null;
+    const fakePi = {
+      on(eventName: string, handler: (event: Record<string, unknown>) => unknown) {
+        if (eventName === "before_agent_start") registered = handler;
+      },
+    };
+    rulesExt.default(fakePi as never);
+    assert.ok(registered);
+
+    const sections: Record<string, string> = {};
+    assert.equal(registered({ systemPrompt: "base", systemPromptOptions: { sections } }), undefined);
+    assert.deepEqual(sections, {});
+    assert.equal(registered({ systemPrompt: "base" }), undefined);
+  } finally {
+    if (prevRulesFile === undefined) delete process.env.JFOX_RULES_FILE;
+    else process.env.JFOX_RULES_FILE = prevRulesFile;
   }
 });
 
