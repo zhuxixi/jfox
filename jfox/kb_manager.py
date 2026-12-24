@@ -288,12 +288,16 @@ class KnowledgeBaseManager:
         total = 0
         by_type = {"fleeting": 0, "literature": 0, "permanent": 0, "session": 0}
 
+        resolved_last_synced = entry.last_synced
+
         if entry.readonly:
             from .mount.state import load_mount_state
 
             cfg = ZKConfig.for_entry(entry)
             state = load_mount_state(cfg.zk_dir)
             if state is not None:
+                if state.last_synced:
+                    resolved_last_synced = state.last_synced
                 for tf in state.files.values():
                     if tf.note_type:
                         by_type[tf.note_type] = by_type.get(tf.note_type, 0) + 1
@@ -330,7 +334,7 @@ class KnowledgeBaseManager:
             readonly=entry.readonly,
             mount_type=entry.mount_type,
             mount_source=entry.mount_source,
-            last_synced=entry.last_synced,
+            last_synced=resolved_last_synced,
             owner=entry.owner,
         )
 

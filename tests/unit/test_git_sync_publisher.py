@@ -124,6 +124,7 @@ class TestPublisherPure:
             (["other/file.md"], {"other/file.md": 10}, 1024, "forbidden_staged_path"),
             (["notes/big.bin"], {"notes/big.bin": 2048}, 1024, "file_too_large"),
         ],
+        ids=["ok", "zk", "bookshelf", "db", "env", "key", "outside", "oversize"],
     )
     def test_pure_check_forbidden_staged_paths(self, staged, sizes, limit, expected_code):
         code, violations = check_forbidden_staged_paths(staged, ["notes"], sizes, limit)

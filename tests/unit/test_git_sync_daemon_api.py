@@ -16,7 +16,7 @@ from jfox.global_config import GlobalConfigManager
 pytestmark = [pytest.mark.unit, pytest.mark.fast]
 
 
-def test_daemon_git_sync_status_and_search_invalidate_endpoints(tmp_path, monkeypatch):
+def test_daemon_git_sync_status_and_invalidate_endpoints(tmp_path, monkeypatch):
     search_holder.reset_for_tests()
     try:
         cfg_path = tmp_path / "zk_config.json"

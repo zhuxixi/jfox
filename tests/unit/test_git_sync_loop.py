@@ -112,7 +112,7 @@ def test_tick_once_isolates_single_repo_failure_and_hot_reloads(tmp_path, monkey
     assert seen == []
 
 
-def test_tick_once_runs_phase2_mount_with_search_holder_and_isolates_error(tmp_path, monkeypatch):
+def test_tick_once_runs_phase2_mount_with_holder_and_isolates_error(tmp_path, monkeypatch):
     kb_root = tmp_path / "zk"
     m1_repo = kb_root / ".mounts" / "m1" / "repo"
     m2_repo = kb_root / ".mounts" / "m2" / "repo"

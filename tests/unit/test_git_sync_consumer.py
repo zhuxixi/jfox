@@ -186,7 +186,7 @@ def test_consumer_incremental_sync_does_not_touch_zk_config(tmp_path):
     assert fake_cfg.read_bytes() == before
 
 
-def test_consumer_search_holder_reuse_and_invalidation(tmp_path):
+def test_consumer_holder_reuse_and_invalidation(tmp_path):
     search_holder.reset_for_tests()
     try:
         kb_root, _bare, pub, entry = _setup_managed_mount(tmp_path)
@@ -257,7 +257,7 @@ def test_consumer_search_holder_reuse_and_invalidation(tmp_path):
         search_holder.reset_for_tests()
 
 
-def test_consumer_search_holder_hybrid_engine_sees_new_note_via_note_index_invalidation(
+def test_consumer_holder_hybrid_engine_sees_new_note_via_note_index_invalidation(
     tmp_path, monkeypatch
 ):
     """CR Blocking #1 回归：daemon 进程内已热缓存 NoteIndex 后，挂载同步新笔记立即可经 HybridSearchEngine 检索。"""
