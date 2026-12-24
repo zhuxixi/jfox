@@ -161,7 +161,7 @@ Judge execution is explicit: it runs only when you invoke `jfox prompts judge`. 
 
 Use `jfox archive` and `jfox unarchive` when a note should leave or return to the active workflow without being permanently deleted. Use multiple knowledge bases to keep unrelated contexts separate.
 
-The backup system can create, verify, and restore rolling snapshots of your knowledge-base data. Use `jfox backup restore SNAPSHOT` to restore a knowledge-base state from a snapshot. The embedding daemon keeps the local model available between commands, while optional auto-summary can turn finished Claude Code / Kimi Code / pi sessions into `session` notes.
+The backup system can create, verify, and restore rolling snapshots of your knowledge-base data. Use `jfox backup restore SNAPSHOT` to restore a knowledge-base state from a snapshot. The embedding daemon keeps the local model available between commands, while optional auto-summary can turn finished Claude Code / Kimi Code / pi sessions into `session` notes, and optional `jfox git-sync` automates periodic `commit & push` for opted-in Git-backed KBs as well as periodic incremental `mount sync` for read-only mounted KBs.
 
 These operational features are opt-in or explicit actions. Review [Privacy](#privacy) before enabling auto-summary, and review [Installation and Development](#installation-and-development) for troubleshooting and model-download details.
 
@@ -252,7 +252,7 @@ This is a curated overview, not an exhaustive command reference. Use it to find 
 | Search and navigate | `jfox search`, `jfox query`, `jfox refs`, `jfox graph`, `jfox moc` |
 | Capture and review refinement | `jfox prompts`, `jfox candidates`, `jfox fragments` |
 | Manage books and indexes | `jfox bookshelf`, `jfox index` |
-| Run local services and safeguards | `jfox daemon`, `jfox backup`, `jfox auto-summary` |
+| Run local services and safeguards | `jfox daemon`, `jfox backup`, `jfox auto-summary`, `jfox git-sync` |
 | Maintain the installation | `jfox model`, `jfox check`, `jfox update` |
 
 For the complete current command and option list, run:

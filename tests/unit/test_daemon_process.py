@@ -376,6 +376,7 @@ class TestGetDaemonStatus:
             "device": "cuda",
             "started_at": "t0",
             "search_engine": None,
+            "git_sync": None,
         }
         assert removed == []
 

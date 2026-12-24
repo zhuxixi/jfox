@@ -653,6 +653,135 @@ jfox fragments show FRAGMENT_ID
 |---|---|---|---|---|---|---|---|
 | `fragment_id` | `FRAGMENT_ID` | INTEGER | yes | — | — | no | no |
 
+## `jfox git-sync`
+
+Manage daemon periodic Git auto-sync for local KBs and read-only mounts.
+
+**Usage**:
+
+```text
+jfox git-sync COMMAND [ARGS]...
+```
+
+## `jfox git-sync disable`
+
+Disable automatic Git commit/push for a knowledge base or globally.
+
+**Usage**:
+
+```text
+jfox git-sync disable [OPTIONS] [KB]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `kb` | `KB` | TEXT | no | — | — | no | no |
+| `all_repos` | `--all` | BOOL | no | `false` | — | no | yes |
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `jfox git-sync enable`
+
+Opt a local Git-backed knowledge base into periodic automatic commit and push.
+
+**Usage**:
+
+```text
+jfox git-sync enable [OPTIONS] KB
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `kb` | `KB` | TEXT | yes | — | — | no | no |
+| `interval` | `--interval` | INTEGER | no | `15` | — | no | no |
+| `debounce` | `--debounce` | INTEGER | no | `300` | — | no | no |
+| `remote` | `--remote` | TEXT | no | `origin` | — | no | no |
+| `branch` | `--branch, -b` | TEXT | no | — | — | no | no |
+| `paths` | `--path` | TEXT | no | — | — | yes | no |
+| `max_size_mb` | `--max-size-mb` | INTEGER | no | `5` | — | no | no |
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `jfox git-sync mount`
+
+Manage periodic incremental auto-sync for mounted read-only knowledge bases.
+
+**Usage**:
+
+```text
+jfox git-sync mount COMMAND [ARGS]...
+```
+
+## `jfox git-sync mount disable`
+
+Disable periodic auto-sync globally or exclude a specific mounted knowledge base.
+
+**Usage**:
+
+```text
+jfox git-sync mount disable [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `name` | `--name, -n` | TEXT | no | — | — | no | no |
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `jfox git-sync mount enable`
+
+Enable periodic incremental auto-sync for mounted read-only knowledge bases or set a per-mount override.
+
+**Usage**:
+
+```text
+jfox git-sync mount enable [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `interval` | `--interval` | INTEGER | no | — | — | no | no |
+| `include_local` | `--include-local / --no-include-local` | BOOL | no | — | — | no | yes |
+| `name` | `--name, -n` | TEXT | no | — | — | no | no |
+| `pull` | `--pull` | BOOL | no | `false` | — | no | yes |
+| `no_pull` | `--no-pull` | BOOL | no | `false` | — | no | yes |
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `jfox git-sync run`
+
+Manually trigger an immediate publish-side Git sync or mount auto-sync pass.
+
+**Usage**:
+
+```text
+jfox git-sync run [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
+| `mounts` | `--mounts` | BOOL | no | `false` | — | no | yes |
+| `all_targets` | `--all` | BOOL | no | `false` | — | no | yes |
+| `respect_debounce` | `--respect-debounce` | BOOL | no | `false` | — | no | yes |
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `jfox git-sync status`
+
+Show publish-side and mount-side periodic Git sync configuration and health status.
+
+**Usage**:
+
+```text
+jfox git-sync status [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
 ## `jfox graph`
 
 Analyze and explore the knowledge graph built from note links.

@@ -667,6 +667,291 @@ class SearchConfig:
         return cls(default_scope=data.get("default_scope", "default"))
 
 
+@dataclass
+class GitSyncRepoConfig:
+    """发布侧单库定时 Git 自动同步配置（#702，显式按库 opt-in）。
+
+    凭据零落盘约束：绝不存储 token、密码或 SSH 私钥，仅复用本机 Git 凭据助手/SSH Agent。
+    """
+
+    enabled: bool = True
+    interval_minutes: int = 15
+    debounce_seconds: int = 300
+    remote: str = "origin"
+    branch: Optional[str] = None
+    allowed_paths: List[str] = field(default_factory=lambda: ["notes"])
+    max_file_size_mb: int = 5
+    commit_message_prefix: str = "chore(jfox): auto-sync"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            self.enabled = bool(self.enabled)
+        if (
+            not isinstance(self.interval_minutes, int)
+            or isinstance(self.interval_minutes, bool)
+            or self.interval_minutes < 1
+        ):
+            self.interval_minutes = 15
+        if (
+            not isinstance(self.debounce_seconds, int)
+            or isinstance(self.debounce_seconds, bool)
+            or self.debounce_seconds < 0
+        ):
+            self.debounce_seconds = 300
+        if (
+            not isinstance(self.remote, str)
+            or not self.remote.strip()
+            or self.remote.strip().startswith("-")
+        ):
+            self.remote = "origin"
+        else:
+            self.remote = self.remote.strip()
+        if isinstance(self.branch, str) and self.branch.strip():
+            self.branch = self.branch.strip()
+        else:
+            self.branch = None
+        if not isinstance(self.allowed_paths, list):
+            self.allowed_paths = ["notes"]
+        else:
+            from pathlib import PureWindowsPath
+
+            cleaned: List[str] = []
+            seen: set[str] = set()
+            for item in self.allowed_paths:
+                if not isinstance(item, str) or PureWindowsPath(item).is_absolute():
+                    continue
+                p = item.replace("\\", "/").strip()
+                while p.startswith("./"):
+                    p = p[2:]
+                p = p.rstrip("/")
+                if (
+                    not p
+                    or p in (".", "..")
+                    or p.startswith("/")
+                    or ".." in p.split("/")
+                    or ":" in p.split("/")[0]
+                ):
+                    continue
+                if p not in seen:
+                    seen.add(p)
+                    cleaned.append(p)
+            self.allowed_paths = cleaned if cleaned else ["notes"]
+        if (
+            not isinstance(self.max_file_size_mb, int)
+            or isinstance(self.max_file_size_mb, bool)
+            or self.max_file_size_mb < 1
+        ):
+            self.max_file_size_mb = 5
+        if (
+            not isinstance(self.commit_message_prefix, str)
+            or not self.commit_message_prefix.strip()
+        ):
+            self.commit_message_prefix = "chore(jfox): auto-sync"
+        else:
+            self.commit_message_prefix = self.commit_message_prefix.strip()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "GitSyncRepoConfig":
+        if not isinstance(data, dict):
+            return cls()
+
+        def _safe_int(key: str, default: int) -> int:
+            raw = data.get(key, default)
+            if isinstance(raw, bool):
+                return default
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return default
+
+        raw_enabled = data.get("enabled", True)
+        if isinstance(raw_enabled, str):
+            enabled = raw_enabled.strip().lower() not in ("false", "0", "no", "off", "")
+        else:
+            enabled = bool(raw_enabled)
+
+        return cls(
+            enabled=enabled,
+            interval_minutes=_safe_int("interval_minutes", 15),
+            debounce_seconds=_safe_int("debounce_seconds", 300),
+            remote=data.get("remote") if isinstance(data.get("remote"), str) else "origin",
+            branch=data.get("branch") if isinstance(data.get("branch"), str) else None,
+            allowed_paths=(
+                list(data["allowed_paths"])
+                if isinstance(data.get("allowed_paths"), list)
+                else ["notes"]
+            ),
+            max_file_size_mb=_safe_int("max_file_size_mb", 5),
+            commit_message_prefix=(
+                data.get("commit_message_prefix")
+                if isinstance(data.get("commit_message_prefix"), str)
+                else "chore(jfox): auto-sync"
+            ),
+        )
+
+
+@dataclass
+class MountSyncOverride:
+    """消费侧单个只读挂载库的自动同步覆盖项（#702）。"""
+
+    enabled: bool = True
+    pull: Optional[bool] = None  # None=沿用 #536 默认 | True=强制 pull | False=--no-pull
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        if self.pull is not None and not isinstance(self.pull, bool):
+            self.pull = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "MountSyncOverride":
+        if isinstance(data, bool):
+            return cls(enabled=data, pull=None)
+        if not isinstance(data, dict):
+            return cls()
+        raw_pull = data.get("pull")
+        pull = raw_pull if isinstance(raw_pull, bool) else None
+        raw_enabled = data.get("enabled", True)
+        if isinstance(raw_enabled, str):
+            enabled = raw_enabled.strip().lower() not in ("false", "0", "no", "off", "")
+        else:
+            enabled = bool(raw_enabled)
+        return cls(enabled=enabled, pull=pull)
+
+
+@dataclass
+class MountAutoSyncConfig:
+    """Phase 2 消费侧只读挂载定时同步配置（#702，默认关闭）。"""
+
+    enabled: bool = False
+    interval_minutes: int = 15
+    include_local_mounts: bool = False
+    overrides: Dict[str, MountSyncOverride] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        if (
+            not isinstance(self.interval_minutes, int)
+            or isinstance(self.interval_minutes, bool)
+            or self.interval_minutes < 1
+        ):
+            self.interval_minutes = 15
+        self.include_local_mounts = bool(self.include_local_mounts)
+        if not isinstance(self.overrides, dict):
+            self.overrides = {}
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "interval_minutes": self.interval_minutes,
+            "include_local_mounts": self.include_local_mounts,
+            "overrides": {k: v.to_dict() for k, v in sorted(self.overrides.items())},
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "MountAutoSyncConfig":
+        if not isinstance(data, dict):
+            return cls()
+        raw_enabled = data.get("enabled", False)
+        if isinstance(raw_enabled, str):
+            enabled = raw_enabled.strip().lower() not in ("false", "0", "no", "off", "")
+        else:
+            enabled = bool(raw_enabled)
+        raw_interval = data.get("interval_minutes", 15)
+        if isinstance(raw_interval, bool):
+            interval_minutes = 15
+        else:
+            try:
+                interval_minutes = int(raw_interval)
+            except (TypeError, ValueError):
+                interval_minutes = 15
+        overrides: Dict[str, MountSyncOverride] = {}
+        raw_overrides = data.get("overrides")
+        if isinstance(raw_overrides, dict):
+            for name, ov in raw_overrides.items():
+                if isinstance(name, str) and name.strip():
+                    overrides[name.strip()] = MountSyncOverride.from_dict(ov)
+        raw_include_local = data.get("include_local_mounts", False)
+        if isinstance(raw_include_local, str):
+            include_local = raw_include_local.strip().lower() not in ("false", "0", "no", "off", "")
+        else:
+            include_local = bool(raw_include_local)
+        return cls(
+            enabled=enabled,
+            interval_minutes=interval_minutes,
+            include_local_mounts=include_local,
+            overrides=overrides,
+        )
+
+
+@dataclass
+class GitSyncConfig:
+    """Daemon 定时 Git 自动同步与只读挂载自动拉取配置（#702，默认全关闭）。"""
+
+    enabled: bool = False
+    tick_seconds: int = 60
+    repos: Dict[str, GitSyncRepoConfig] = field(default_factory=dict)
+    mount_sync: MountAutoSyncConfig = field(default_factory=MountAutoSyncConfig)
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        if not isinstance(self.tick_seconds, int) or isinstance(self.tick_seconds, bool):
+            self.tick_seconds = 60
+        elif self.tick_seconds < 15:
+            self.tick_seconds = 15
+        elif self.tick_seconds > 3600:
+            self.tick_seconds = 3600
+        if not isinstance(self.repos, dict):
+            self.repos = {}
+        if not isinstance(self.mount_sync, MountAutoSyncConfig):
+            self.mount_sync = MountAutoSyncConfig()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "tick_seconds": self.tick_seconds,
+            "repos": {k: v.to_dict() for k, v in sorted(self.repos.items())},
+            "mount_sync": self.mount_sync.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "GitSyncConfig":
+        # 非 dict 值安全回默认，绝不因手改脏配置导致清空注册表（#481）
+        if not isinstance(data, dict):
+            return cls()
+        raw_enabled = data.get("enabled", False)
+        if isinstance(raw_enabled, str):
+            enabled = raw_enabled.strip().lower() not in ("false", "0", "no", "off", "")
+        else:
+            enabled = bool(raw_enabled)
+        raw_tick = data.get("tick_seconds", 60)
+        if isinstance(raw_tick, bool):
+            tick_seconds = 60
+        else:
+            try:
+                tick_seconds = int(raw_tick)
+            except (TypeError, ValueError):
+                tick_seconds = 60
+        repos: Dict[str, GitSyncRepoConfig] = {}
+        raw_repos = data.get("repos")
+        if isinstance(raw_repos, dict):
+            for kb_name, repo_data in raw_repos.items():
+                if isinstance(kb_name, str) and kb_name.strip():
+                    repos[kb_name.strip()] = GitSyncRepoConfig.from_dict(repo_data)
+        mount_sync = MountAutoSyncConfig.from_dict(data.get("mount_sync"))
+        return cls(
+            enabled=enabled,
+            tick_seconds=tick_seconds,
+            repos=repos,
+            mount_sync=mount_sync,
+        )
+
+
 # GlobalConfig 已知顶层键集合与已知子节键集合（#294：未知键前向兼容保留）
 _SECTION_CONFIG_KEYS: Tuple[str, ...] = (
     "auto_summary",
@@ -676,6 +961,7 @@ _SECTION_CONFIG_KEYS: Tuple[str, ...] = (
     "prompt_capture",
     "prompt_judge",
     "search",
+    "git_sync",
 )
 _KNOWN_GLOBAL_CONFIG_KEYS = frozenset(("default", "knowledge_bases", *_SECTION_CONFIG_KEYS))
 
@@ -693,6 +979,7 @@ class GlobalConfig:
     prompt_capture: PromptCaptureConfig = field(default_factory=PromptCaptureConfig)
     prompt_judge: PromptJudgeConfig = field(default_factory=PromptJudgeConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
+    git_sync: GitSyncConfig = field(default_factory=GitSyncConfig)
     # 保留加载时遇到的未知顶层键与各已知子节内的未知键，to_dict() 回写以实现前向兼容（#294）
     _extra_fields: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     _extra_section_fields: Dict[str, Dict[str, Any]] = field(
@@ -757,6 +1044,7 @@ class GlobalConfig:
         )
         prompt_judge = PromptJudgeConfig.from_dict(data.get("prompt_judge"))
         search = SearchConfig.from_dict(data.get("search"))
+        git_sync = GitSyncConfig.from_dict(data.get("git_sync"))
 
         section_objs = {
             "auto_summary": auto_summary,
@@ -766,6 +1054,7 @@ class GlobalConfig:
             "prompt_capture": prompt_capture,
             "prompt_judge": prompt_judge,
             "search": search,
+            "git_sync": git_sync,
         }
         extra_fields = {
             k: copy.deepcopy(v) for k, v in data.items() if k not in _KNOWN_GLOBAL_CONFIG_KEYS
@@ -791,6 +1080,7 @@ class GlobalConfig:
             prompt_capture=prompt_capture,
             prompt_judge=prompt_judge,
             search=search,
+            git_sync=git_sync,
             _extra_fields=extra_fields,
             _extra_section_fields=extra_section_fields,
         )
@@ -1273,6 +1563,19 @@ class GlobalConfigManager:
         current = config.search.to_dict()
         current.update({k: v for k, v in changes.items() if k in current})
         config.search = SearchConfig.from_dict(current)
+        self._config = config
+        return self._save()
+
+    def get_git_sync_config(self) -> GitSyncConfig:
+        """获取 daemon 定时 Git 同步配置（#702）"""
+        return self._load().git_sync
+
+    def update_git_sync_config(self, **changes: Any) -> bool:
+        """更新 daemon 定时 Git 同步配置（#702），未传入字段保持原样。"""
+        config = self._load()
+        current = config.git_sync.to_dict()
+        current.update({k: v for k, v in changes.items() if k in current})
+        config.git_sync = GitSyncConfig.from_dict(current)
         self._config = config
         return self._save()
 

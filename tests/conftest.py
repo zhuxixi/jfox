@@ -52,6 +52,8 @@ os.environ["JFOX_CLAUDE_PROJECTS_DIR"] = str(_TEST_ROOT / "claude_projects_test"
 # 测试进程与集成测试拉起的子进程 daemon 绝不能触碰开发机真实 ~/.zettelkasten/prompt-spool/。
 # 无条件赋值，同 JFOX_FRAGMENTS_DB。
 os.environ["JFOX_PROMPT_SPOOL_DIR"] = str(_TEST_ROOT / "prompt_spool_test")
+# 隔离真实 git-sync 状态与锁目录（#702）：防测试读写开发机真实 ~/.jfox-git-sync/。
+os.environ["JFOX_GIT_SYNC_DIR"] = str(_TEST_ROOT / "git_sync_test")
 
 import pytest
 
