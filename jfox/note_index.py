@@ -758,3 +758,23 @@ def reset_note_index():
         _index_cfg_path = None
         if not in_daemon:
             _index_caches.clear()
+
+
+def invalidate_note_index(base_dir: Path) -> bool:
+    """精准失效指定知识库目录对应的 NoteIndex 内存缓存（#702：挂载库同步后立即可见）。"""
+    global _index_cache, _index_cfg_path
+    norm_key = _normalize_kb_key(Path(base_dir))
+    removed = False
+    with _cache_lock:
+        if norm_key in _index_caches:
+            _index_caches.pop(norm_key, None)
+            removed = True
+        if _index_cfg_path is not None:
+            try:
+                if _normalize_kb_key(Path(_index_cfg_path)) == norm_key:
+                    _index_cache = None
+                    _index_cfg_path = None
+                    removed = True
+            except OSError:
+                pass
+    return removed

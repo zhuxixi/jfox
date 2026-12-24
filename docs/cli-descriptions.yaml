@@ -79,6 +79,22 @@ commands:
     description: "List captured session fragments, newest first."
   "jfox fragments show":
     description: "Show a fragment together with its complete original event."
+  "jfox git-sync":
+    description: "Manage daemon periodic Git auto-sync for local KBs and read-only mounts."
+  "jfox git-sync disable":
+    description: "Disable automatic Git commit/push for a knowledge base or globally."
+  "jfox git-sync enable":
+    description: "Opt a local Git-backed knowledge base into periodic automatic commit and push."
+  "jfox git-sync mount":
+    description: "Manage periodic incremental auto-sync for mounted read-only knowledge bases."
+  "jfox git-sync mount disable":
+    description: "Disable periodic auto-sync globally or exclude a specific mounted knowledge base."
+  "jfox git-sync mount enable":
+    description: "Enable periodic incremental auto-sync for mounted read-only knowledge bases or set a per-mount override."
+  "jfox git-sync run":
+    description: "Manually trigger an immediate publish-side Git sync or mount auto-sync pass."
+  "jfox git-sync status":
+    description: "Show publish-side and mount-side periodic Git sync configuration and health status."
   "jfox graph":
     description: "Analyze and explore the knowledge graph built from note links."
   "jfox inbox":

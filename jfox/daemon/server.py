@@ -34,6 +34,10 @@ _auto_summary_stop_event: Optional[threading.Event] = None
 _backup_task: Optional[asyncio.Task] = None
 _backup_stop_event: Optional[threading.Event] = None
 
+# git-sync 后台 task 与停止信号（#702）
+_git_sync_task: Optional[asyncio.Task] = None
+_git_sync_stop_event: Optional[threading.Event] = None
+
 # 启动期一次性恢复任务（共用调度：#594 prompt spool drain + #625 索引巡检修复）
 _startup_recovery_task: Optional[asyncio.Task] = None
 _startup_recovery_stop_event: Optional[threading.Event] = None
@@ -216,6 +220,53 @@ async def _maybe_stop_backup() -> None:
                 pass
     _backup_task = None
     _backup_stop_event = None
+
+
+def _maybe_start_git_sync() -> None:
+    """如果用户启用了发布侧或挂载侧定时同步，启动 git-sync 后台循环 task（#702）。"""
+    global _git_sync_task, _git_sync_stop_event
+    try:
+        from ..git_sync.loop import git_sync_loop
+        from ..global_config import get_global_config_manager
+
+        cfg = get_global_config_manager().get_git_sync_config()
+        if not cfg.enabled and not cfg.mount_sync.enabled:
+            logger.info("Daemon: git-sync 未启用（publish 与 mount_sync 均关闭）")
+            return
+        _git_sync_stop_event = threading.Event()
+        _git_sync_task = asyncio.create_task(git_sync_loop(_git_sync_stop_event))
+        logger.info(
+            "Daemon: git-sync 后台循环已启动 (publish=%s, repos=%d, mount_sync=%s, tick=%ds)",
+            cfg.enabled,
+            len(cfg.repos),
+            cfg.mount_sync.enabled,
+            cfg.tick_seconds,
+        )
+    except Exception as e:
+        logger.exception("Daemon: 启动 git-sync 后台循环失败: %s", e)
+
+
+async def _maybe_stop_git_sync() -> None:
+    """关闭 git-sync 后台循环（lifespan shutdown 阶段调用，#702）。"""
+    global _git_sync_task, _git_sync_stop_event
+    if _git_sync_stop_event is not None:
+        _git_sync_stop_event.set()
+    if _git_sync_task is not None:
+        try:
+            await asyncio.wait_for(_git_sync_task, timeout=15)
+        except asyncio.TimeoutError:
+            logger.warning("Daemon: git-sync task 15s 内未退出，取消之")
+            _git_sync_task.cancel()
+            await asyncio.gather(_git_sync_task, return_exceptions=True)
+        except Exception as e:
+            logger.warning("Daemon: 等待 git-sync 退出时异常: %s", e)
+            _git_sync_task.cancel()
+            try:
+                await asyncio.gather(_git_sync_task, return_exceptions=True)
+            except Exception:
+                pass
+    _git_sync_task = None
+    _git_sync_stop_event = None
 
 
 def _run_startup_spool_drain(
@@ -512,11 +563,13 @@ async def lifespan(app):
     _maybe_init_search()
     _maybe_start_auto_summary()
     _maybe_start_backup()
+    _maybe_start_git_sync()
     _maybe_start_startup_recovery()
     try:
         yield
     finally:
         await _maybe_stop_startup_recovery()
+        await _maybe_stop_git_sync()
         await _maybe_stop_backup()
         await _maybe_stop_auto_summary()
         from . import search_holder
@@ -555,6 +608,12 @@ class SearchRequest(BaseModel):
     note_type: Optional[str] = None
     tags: Optional[List[str]] = None
     include_archived: bool = False
+    kb: str
+
+
+class SearchInvalidateRequest(BaseModel):
+    """POST /search/invalidate 请求体（#702）。"""
+
     kb: str
 
 
@@ -849,6 +908,32 @@ def search_status():
         "dimension": _backend.dimension if _backend is not None else None,
         "requests_served": served,
     }
+
+
+@app.post("/search/invalidate")
+def search_invalidate(req: SearchInvalidateRequest):
+    """精准失效指定非主库的常驻检索引擎与 NoteIndex 缓存（#702：挂载库同步后即时可见）。"""
+    from ..note_index import invalidate_note_index
+    from . import search_holder
+
+    kb_name = (req.kb or "").strip()
+    if not kb_name:
+        raise HTTPException(status_code=422, detail="kb must be non-empty")
+    invalidated = search_holder.invalidate_daemon_search_kb(kb_name)
+    kb_path = _resolve_registered_kb_path(kb_name)
+    if kb_path is not None and kb_name != search_holder.get_daemon_search_kb():
+        if invalidate_note_index(kb_path):
+            invalidated = True
+    return {"status": "ok", "kb": kb_name, "invalidated": invalidated}
+
+
+@app.get("/git_sync/status")
+def git_sync_status():
+    """返回 git-sync 后台循环的配置、运行态与每库/每挂载健康状态（#702）。"""
+    from ..git_sync.loop import build_git_sync_status_payload
+
+    running = _git_sync_task is not None and not _git_sync_task.done()
+    return build_git_sync_status_payload(task_running=running)
 
 
 @app.get("/auto_summary/status")

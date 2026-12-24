@@ -80,7 +80,7 @@ def _entry_to_mount_dict(entry: KnowledgeBaseEntry) -> Dict[str, Any]:
         "description": entry.description,
         "created": entry.created,
         "last_used": entry.last_used,
-        "last_synced": entry.last_synced or (state.last_synced if state else None),
+        "last_synced": (state.last_synced if state and state.last_synced else entry.last_synced),
         "last_commit": state.last_commit if state else None,
         "indexed_notes": len(state.files) if state else 0,
         "cache_dir": str(_mount_cache_root(entry.name)),
@@ -335,6 +335,13 @@ def mount_sync(
                 kb_root=DEFAULT_KB_PATH,
             )
             mgr.update_mount_sync_time(entry.name, rep.synced_at)
+            # 跨进程通知 daemon 精准失效该挂载库常驻检索句柄（best-effort，不阻断 CLI 同步）
+            try:
+                from ..git_sync.consumer import notify_daemon_invalidate_kb
+
+                notify_daemon_invalidate_kb(entry.name)
+            except Exception:  # noqa: BLE001
+                pass
             reports.append(rep.to_dict())
         except Exception as exc:  # noqa: BLE001
             errors[entry.name] = str(exc)

@@ -164,6 +164,33 @@ def list_cached_kbs() -> List[str]:
         return list(_engines.keys())
 
 
+def invalidate_daemon_search_kb(kb: str) -> bool:
+    """安全移除指定非主库的常驻检索引擎缓存（#702）。
+
+    先获取该库专属初始化锁 `_kb_init_locks[kb]` 再从 `_engines` 摘除，
+    防止与 `get_or_init_daemon_search()` 的并发懒加载发生 TOCTOU 装回旧句柄。
+    不关闭在途请求持有的底层句柄，由 GC 自然回收。主默认库永不在此处摘除。
+    """
+    init_lock = _get_kb_init_lock(kb)
+    with init_lock:
+        with _lock:
+            if kb == _primary_kb:
+                return False
+            removed = _engines.pop(kb, None)
+    if removed is not None:
+        cfg = getattr(removed, "_cfg", None)
+        if cfg is not None and getattr(cfg, "base_dir", None) is not None:
+            try:
+                from ..note_index import invalidate_note_index
+
+                invalidate_note_index(cfg.base_dir)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Daemon: 失效 NoteIndex 缓存失败 (kb=%s): %s", kb, exc)
+        logger.info("Daemon: 已失效常驻检索引擎缓存 (kb=%s)", kb)
+        return True
+    return False
+
+
 def note_request_served() -> int:
     """递增已服务计数；测试用它证明请求确实到达了 daemon。"""
     global _requests_served

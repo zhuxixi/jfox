@@ -156,6 +156,11 @@ from .mount.cli import mount_app  # noqa: E402
 
 app.add_typer(mount_app, name="mount", help="只读挂载外部 / Git 知识库管理")
 
+# Git-Sync 子命令组（#702 定时 Git 自动 commit/push 与挂载自动拉取）
+from .git_sync.cli import git_sync_app  # noqa: E402
+
+app.add_typer(git_sync_app, name="git-sync", help="Git 托管知识库定时自动同步与只读挂载自动拉取")
+
 console = Console(legacy_windows=False)
 
 
@@ -4714,6 +4719,7 @@ def daemon(
                     "running": info is not None,
                     "daemon": info,
                     "search_engine": (info or {}).get("search_engine"),
+                    "git_sync": (info or {}).get("git_sync"),
                 }
                 print(OutputFormatter.to_json(payload))
             else:
@@ -4737,6 +4743,29 @@ def daemon(
                         )
                     else:
                         table.add_row("检索栈", "[dim]未就绪[/dim]")
+                    git_sync_info = info.get("git_sync")
+                    if isinstance(git_sync_info, dict):
+                        gs_running = git_sync_info.get("task_running")
+                        gs_repos = len(git_sync_info.get("repos") or {})
+                        gs_mounts = sum(
+                            1
+                            for m in (git_sync_info.get("mounts") or {}).values()
+                            if isinstance(m, dict) and m.get("enabled")
+                        )
+                        if gs_running:
+                            table.add_row(
+                                "Git 同步",
+                                f"[green]运行中[/green] (repos={gs_repos}, mounts={gs_mounts})",
+                            )
+                        elif git_sync_info.get("enabled") or git_sync_info.get(
+                            "mount_sync_enabled"
+                        ):
+                            table.add_row(
+                                "Git 同步",
+                                f"[yellow]已配置未运行[/yellow] (repos={gs_repos}, mounts={gs_mounts})",
+                            )
+                        else:
+                            table.add_row("Git 同步", "[dim]未启用[/dim]")
                     console.print(table)
                 else:
                     console.print("[dim]Daemon 未运行[/dim]")

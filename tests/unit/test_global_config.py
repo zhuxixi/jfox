@@ -28,6 +28,7 @@ from jfox.global_config import (
     AutoSummaryConfig,
     BackupConfig,
     FragmentCaptureConfig,
+    GitSyncConfig,
     GlobalConfig,
     GlobalConfigManager,
     KnowledgeBaseEntry,
@@ -1052,6 +1053,7 @@ SECTION_CLASSES = {
     "backup": BackupConfig,
     "prompt_capture": PromptCaptureConfig,
     "prompt_judge": PromptJudgeConfig,
+    "git_sync": GitSyncConfig,
 }
 
 GOOD_PAYLOAD = {

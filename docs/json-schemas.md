@@ -63,7 +63,7 @@ else:
 | `redirect` | `success, old_id, keep_id, files_changed, frontmatter_links_updated, body_links_updated, backlinks_updated, conflicts[], unreadable_files[], errors[], verification_passed[, dry_run]` | 平铺计数 + 列表 | `{success, error, errors[], conflicts[], unreadable_files[], verification_passed}`（`error` 为首条错误 / 冲突或不可读文件计数摘要 / 验证未通过提示） |
 | `config` | 无 JSON 输出（console） | — | — |
 | `perf` | 无 JSON 输出（console） | — | — |
-| `daemon <action>` | `status`（`--json` / `--format json`，#609）：`success, running, daemon{pid,host,port,model,dimension,device,started_at,search_engine}, search_engine{ready,kb,cached_kbs[],bm25_docs,chroma_count,model,dimension,requests_served}`（`cached_kbs` 为多库常驻池当前已加载库列表，#534；`search_engine` 顶层与 `daemon` 内同值；daemon 未运行时 `running:false`、`daemon` 为 `null`、`search_engine` 为 `null`；旧版 daemon 无 `/search/status` 路由时 `search_engine` 亦为 `null`）；`start`/`stop`/`restart`：无 JSON 输出（console） | 嵌套两层 | 意外异常为 console 文本 + 退出码 1（无 JSON error 分支） |
+| `daemon <action>` | `status`（`--json` / `--format json`，#609 / #702）：`success, running, daemon{pid,host,port,model,dimension,device,started_at,search_engine,git_sync}, search_engine{ready,kb,cached_kbs[],bm25_docs,chroma_count,model,dimension,requests_served}, git_sync{enabled,mount_sync_enabled,include_local_mounts,mount_interval_minutes,tick_seconds,task_running,repos{},mounts{}}`（`cached_kbs` 为多库常驻池当前已加载库列表，#534；`search_engine` 与 `git_sync` 顶层与 `daemon` 内同值；daemon 未运行时 `running:false`、`daemon`/`search_engine`/`git_sync` 均为 `null`；旧版 daemon 无对应路由时亦降级为 `null`）；`start`/`stop`/`restart`：无 JSON 输出（console） | 嵌套两层 | 意外异常为 console 文本 + 退出码 1（无 JSON error 分支） |
 | `model download` | `model, success, cache_dir, instructions` | 平铺 | `{success:false, error}`（意外异常也保证 JSON） |
 
 ## 子应用命令 schema
@@ -77,6 +77,16 @@ else:
 | `mount info <name> --json` | `success, mount{...}` | 嵌套 `mount` | `{success, error}` |
 | `mount sync [name\|--all] --json` | `success, synced[]` + 可选 `errors{}` | 列表 `synced` | `{success, error}` / `{success:false, error, synced[], errors{}}` |
 | `mount remove <name> --json` | `success, removed, cache_removed, source_preserved` | 平铺 | `{success, error}` |
+
+### git-sync（#702）
+
+| 命令 | 成功顶层字段 | 实体位置 | 失败形状 |
+|------|--------------|----------|----------|
+| `git-sync status --json` | `success, enabled, mount_sync_enabled, include_local_mounts, mount_interval_minutes, tick_seconds, task_running, repos{<kb>{enabled,interval_minutes,debounce_seconds,remote,branch,allowed_paths[],max_file_size_mb,last_sync_at,last_attempt_at,last_ok,last_error,error_code,last_commit,last_action,consecutive_failures}}, mounts{<name>{enabled,override,interval_minutes,pull,last_sync_at,last_attempt_at,last_ok,last_error,last_commit,last_action,strategy,added,updated,removed,warnings[],consecutive_failures}}` | 嵌套 `repos` / `mounts` | `{success, error}` |
+| `git-sync enable <kb> --json` | `success, kb, enabled, repo{...}, restart_hint` | 嵌套 `repo` | `{success, error[, code]}` |
+| `git-sync disable [kb\|--all] --json` | 单库：`success, kb, enabled`；全局：`success, enabled, scope` | 平铺 | `{success, error}` |
+| `git-sync run [--kb <kb>\|--mounts\|--all] --json` | `success, publish[], mounts[]` | 列表 `publish` / `mounts` | `{success:false, error, publish[], mounts[]}` / `{success:false, error[, code]}` |
+| `git-sync mount enable/disable --json` | `success, mount_sync{enabled,interval_minutes,include_local_mounts,overrides{}}`（enable 另含 `restart_hint`） | 嵌套 `mount_sync` | `{success, error}` |
 
 ### template
 

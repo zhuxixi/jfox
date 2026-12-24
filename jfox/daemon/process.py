@@ -485,6 +485,19 @@ def get_daemon_status() -> Optional[dict]:
     except Exception:  # noqa: BLE001 - old daemon without /search must not break status
         search_engine = None
 
+    # 定时 Git 同步状态（#702）：GET /git_sync/status。
+    # 校验响应含 "enabled" 键，既兼容老 daemon 无该路由，也避免全局 mock urlopen 串读。
+    git_sync = None
+    try:
+        import urllib.request
+
+        with urllib.request.urlopen(f"http://{host}:{port}/git_sync/status", timeout=1.0) as resp:
+            parsed_gs = json.loads(resp.read().decode("utf-8"))
+            if isinstance(parsed_gs, dict) and "enabled" in parsed_gs:
+                git_sync = parsed_gs
+    except Exception:  # noqa: BLE001 - old daemon without /git_sync/status must not break status
+        git_sync = None
+
     return {
         "pid": health.get("pid", 0),
         "host": host,
@@ -494,4 +507,5 @@ def get_daemon_status() -> Optional[dict]:
         "device": health.get("device", "unknown"),
         "started_at": pid_data.get("started_at") if pid_data else None,
         "search_engine": search_engine,
+        "git_sync": git_sync,
     }
