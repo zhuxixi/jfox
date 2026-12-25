@@ -1,10 +1,9 @@
-"""Static anti-drift contracts for the jfox-split skill and its registry (#701).
+"""jfox-split 技能文档与技能目录登记的静态防漂移测试（#701）。
 
-Naming discipline: tests/conftest.py auto-marks pytest nodeids containing
-search/suggest/query as slow, vector/semantic/embedding as embedding+very_slow,
-and bulk/batch/large/many as slow+bulk. Keep this module name, test function
-names, and parametrize IDs completely free of those substrings so Fast CI
-(`-m "not embedding and not slow"`) selects 100% of tests here.
+命名纪律：tests/conftest.py 按 pytest nodeid 小写子串自动打标
+（search/suggest/query → slow；vector/semantic/embedding → embedding+very_slow；
+bulk/batch/large/many → slow+bulk）。本文件的文件名、测试函数名与参数化 ID
+均须避开这些子串，确保 Fast CI（`-m "not embedding and not slow"`）100% 选中。
 """
 
 from __future__ import annotations
@@ -23,8 +22,9 @@ SKILLS_PI_DIR = REPO_ROOT / "skills-recommend" / "pi"
 SPLIT_SKILL_PATH = SKILLS_PI_DIR / "jfox-split" / "SKILL.md"
 OVERVIEW_SKILL_PATH = SKILLS_PI_DIR / "jfox-overview" / "SKILL.md"
 SKILLS_README_PATH = REPO_ROOT / "skills-recommend" / "README.md"
+CLAUDE_MD_PATH = REPO_ROOT / "CLAUDE.md"
 
-# Open-source hygiene patterns that must never appear in skills-recommend/pi/jfox-split/SKILL.md.
+# 开源净化检查模式：skills-recommend/pi/jfox-split/SKILL.md 不得包含私有路径或特定标识。
 FORBIDDEN_PRIVATE_PATTERNS: tuple[str, ...] = (
     r"/home/elling\b",
     r"/Users/elling\b",
@@ -37,7 +37,7 @@ FORBIDDEN_PRIVATE_PATTERNS: tuple[str, ...] = (
 
 
 def parse_skill_frontmatter(text: str) -> dict[str, str]:
-    """Parse YAML frontmatter at the top of a SKILL.md document (pure helper)."""
+    """解析 SKILL.md 顶部的 YAML frontmatter（纯函数，无磁盘 I/O）。"""
     match = re.match(r"^---\n(.*?)\n---\n", text, flags=re.DOTALL)
     if match is None:
         raise ValueError("Missing YAML frontmatter block")
@@ -48,7 +48,7 @@ def parse_skill_frontmatter(text: str) -> dict[str, str]:
 
 
 def extract_markdown_section(text: str, heading: str) -> str:
-    """Extract a markdown section from `heading` up to the next same-level heading (pure helper)."""
+    """按标题截取从 `heading` 到下一个同级标题之前的章节内容（纯函数）。"""
     level = heading.split(" ", 1)[0]
     if not level or set(level) != {"#"}:
         raise ValueError(f"Heading must start with markdown hashes: {heading!r}")
@@ -62,7 +62,7 @@ def extract_markdown_section(text: str, heading: str) -> str:
 
 
 def find_private_leaks(text: str, patterns: Sequence[str]) -> list[str]:
-    """Return all regex patterns matched case-insensitively inside `text` (pure helper)."""
+    """忽略大小写扫描 `text`，返回全部命中的正则模式列表（纯函数）。"""
     hits: list[str] = []
     for pattern in patterns:
         if re.search(pattern, text, flags=re.IGNORECASE):
@@ -71,7 +71,7 @@ def find_private_leaks(text: str, patterns: Sequence[str]) -> list[str]:
 
 
 def test_frontmatter_parser_is_pure() -> None:
-    """Frontmatter parser decodes valid blocks and rejects malformed ones."""
+    """验证 frontmatter 解析器能正常解码有效块并拒绝畸形输入。"""
     sample = "---\nname: demo-skill\ndescription: |\n  Hello world\n---\n\n# Body\n"
     parsed = parse_skill_frontmatter(sample)
     assert parsed["name"] == "demo-skill"
@@ -85,7 +85,7 @@ def test_frontmatter_parser_is_pure() -> None:
 
 
 def test_section_extractor_is_pure() -> None:
-    """Section extractor isolates exact heading boundaries without bleeding into siblings."""
+    """验证章节截取器能准确切分同级标题边界且不跨节泄漏。"""
     doc = (
         "# Title\n\n"
         "## Stage A\n\n"
@@ -109,24 +109,24 @@ def test_section_extractor_is_pure() -> None:
 
 
 def test_private_leak_scanner_is_pure() -> None:
-    """Leak scanner flags forbidden patterns case-insensitively and passes clean text."""
+    """验证私有词扫描器忽略大小写检出命中项且放行干净文本。"""
     patterns = (r"/home/alice\b", r"\bCorpInternal\b")
     assert find_private_leaks("use ~/.zettelkasten/<target>", patterns) == []
     assert find_private_leaks("see /home/alice/notes and corpinternal", patterns) == list(patterns)
 
 
 def test_split_skill_frontmatter_and_triggers() -> None:
-    """SKILL.md must declare name `jfox-split` and bilingual trigger keywords."""
+    """校验 jfox-split frontmatter 的名称与中英文触发词完整。"""
     text = SPLIT_SKILL_PATH.read_text(encoding="utf-8")
     fm = parse_skill_frontmatter(text)
     assert fm["name"] == "jfox-split"
     desc = fm["description"]
     for token in ("拆分知识库", "拆库", "split kb", "L0 L1 MOC", "jfox-split"):
-        assert token in desc, f"Missing trigger/description token: {token!r}"
+        assert token in desc, f"缺少触发词或描述 token: {token!r}"
 
 
 def test_split_skill_covers_stage_zero_and_zero_write_gate() -> None:
-    """Stage 0 inventory and Stage 1 zero-write boundary audit contracts must be present."""
+    """校验阶段 0 盘点指标与阶段 1 零写入边界审计及只读挂载前置检查。"""
     text = SPLIT_SKILL_PATH.read_text(encoding="utf-8")
 
     stage0 = extract_markdown_section(text, "## 阶段 0｜")
@@ -137,11 +137,13 @@ def test_split_skill_covers_stage_zero_and_zero_write_gate() -> None:
         "> 60%",
         "< 40%",
     ):
-        assert token in stage0, f"Stage 0 missing {token!r}"
+        assert token in stage0, f"阶段 0 缺少 {token!r}"
 
     stage1 = extract_markdown_section(text, "## 阶段 1｜")
     for token in (
         "零写入门禁",
+        '"readonly": false',
+        "readonly: true",
         "permanent",
         "structure",
         "session",
@@ -154,39 +156,52 @@ def test_split_skill_covers_stage_zero_and_zero_write_gate() -> None:
         "隐私与敏感项强制拦截排除",
         "明确确认",
     ):
-        assert token in stage1, f"Stage 1 missing {token!r}"
+        assert token in stage1, f"阶段 1 缺少 {token!r}"
 
 
 def test_split_skill_covers_backup_migration_and_diff_index_repair() -> None:
-    """Stage 2 must require tar.gz backup, sha256 log, no kb switch, diff index ops, and restart."""
+    """校验阶段 2 备份、只读校验、建目录、CLI 退场、差异化修索引与无副作用 daemon 重启。"""
     text = SPLIT_SKILL_PATH.read_text(encoding="utf-8")
     stage2 = extract_markdown_section(text, "## 阶段 2｜")
     for token in (
         "tar.gz",
         "~/.zk_config.json",
         "sha256",
+        '"readonly": false',
         "jfox init --name <target>",
         "--no-default",
         "jfox kb current --json",
         "jfox kb switch",
+        "mkdir -p ~/.zettelkasten/<target>/notes/{permanent,structure}",
+        "jfox delete <id> --force --allow-dangling --kb <source> --json",
+        "synthesis_log.db",
+        "jfox kb remove <old_kb> --json",
+        "jfox kb remove <old_kb> --force --json",
         "jfox index rebuild --backlinks --kb <target>",
         "jfox index repair --kb <source>",
-        "jfox daemon restart --no-auto-summary",
+        "jfox daemon restart",
         "Error finding id",
         "jfox index verify --kb <target>",
         "jfox index verify --kb <source>",
     ):
-        assert token in stage2, f"Stage 2 missing {token!r}"
+        assert token in stage2, f"阶段 2 缺少 {token!r}"
+    # 不得直接把 --no-auto-summary 当作标准重启命令（会持久化关闭用户已启用的 auto-summary）。
+    assert "jfox daemon restart --no-auto-summary" not in text
 
 
 def test_split_skill_covers_hygiene_pitfalls_and_l0_l1_moc() -> None:
-    """Stage 3 must cover pre-push secret rescan, link checks, 3 pitfalls, and 1 L0 + N L1 MOC."""
+    """校验阶段 3 强化脱敏复扫、断链去重、三项防坑与 1 L0 + N L1 地图重构口径。"""
     text = SPLIT_SKILL_PATH.read_text(encoding="utf-8")
     stage3 = extract_markdown_section(text, "## 阶段 3｜")
     for token in (
+        "--no-ignore --hidden",
+        "密码|口令|密钥",
+        "192\\.168\\.",
         "复扫",
         "jfox check --links",
         "0.88",
+        "jfox similarity check --title",
+        "--content-file",
         "jfox redirect",
         "jfox archive <old_id>",
         "jfox delete <old_id> --force --kb <target>",
@@ -197,12 +212,13 @@ def test_split_skill_covers_hygiene_pitfalls_and_l0_l1_moc() -> None:
         "100%",
         "0 孤儿节点",
         "单一连通分量",
+        "不过滤 `archived: true`",
     ):
-        assert token in stage3, f"Stage 3 missing {token!r}"
+        assert token in stage3, f"阶段 3 缺少 {token!r}"
 
 
 def test_split_skill_covers_git_publish_mount_and_git_sync() -> None:
-    """Stage 4 must cover .gitignore guard, mount handoff, jfox git-sync loop, and final reminders."""
+    """校验阶段 4 顺序（先 README 再 git add）、fail-closed 门禁、mount 与 git-sync 语义。"""
     text = SPLIT_SKILL_PATH.read_text(encoding="utf-8")
     stage4 = extract_markdown_section(text, "## 阶段 4｜")
     for token in (
@@ -212,13 +228,19 @@ def test_split_skill_covers_git_publish_mount_and_git_sync() -> None:
         "notes/session/",
         "notes/fleeting/",
         "notes/candidate/",
-        "git diff --cached",
+        "notes/literature/",
         "README.md",
+        'test -n "$staged"',
+        "git -c core.quotepath=false diff --cached --name-only",
+        "xargs -0 rg --no-ignore --hidden",
         "jfox mount add",
         "jfox mount sync",
+        "jfox kb remove <target> --json",
         "jfox git-sync enable <target>",
-        "jfox git-sync mount enable",
-        "jfox daemon restart --no-auto-summary",
+        "jfox git-sync mount enable --interval 15 --json",
+        "全局周期",
+        "jfox git-sync mount enable --name <mount_name> --pull --json",
+        "jfox daemon restart",
         "jfox git-sync status --json",
         "jfox git-sync run",
         'default_scope: "all"',
@@ -227,18 +249,22 @@ def test_split_skill_covers_git_publish_mount_and_git_sync() -> None:
         "删除",
         "护栏",
     ):
-        assert token in stage4, f"Stage 4 missing {token!r}"
+        assert token in stage4, f"阶段 4 缺少 {token!r}"
+    # 阶段 4 中 README.md 的编写小节必须位于 git add 之前，避免首推 pathspec 失败。
+    assert stage4.index("### 4.1 先写 `.gitignore` 与 `README.md`") < stage4.index(
+        "git add .gitignore README.md"
+    )
 
 
 def test_split_skill_has_no_private_or_host_specific_leaks() -> None:
-    """The published skill must remain open-source generic without private paths or identifiers."""
+    """校验公开发布的技能文档保持开源通用，不含本机或私有标识。"""
     text = SPLIT_SKILL_PATH.read_text(encoding="utf-8")
     leaks = find_private_leaks(text, FORBIDDEN_PRIVATE_PATTERNS)
-    assert leaks == [], f"Found private/host-specific patterns in jfox-split SKILL.md: {leaks}"
+    assert leaks == [], f"jfox-split SKILL.md 存在私有或本机特定词汇: {leaks}"
 
 
 def test_overview_and_readme_register_split_skill_with_exact_count() -> None:
-    """jfox-overview and skills-recommend/README.md must list jfox-split and match disk count."""
+    """校验 jfox-overview、skills-recommend/README.md 与 CLAUDE.md 的技能登记与磁盘数量一致。"""
     actual_skills = sorted(p.parent.name for p in SKILLS_PI_DIR.glob("*/SKILL.md"))
     expected_count = len(actual_skills)
     assert "jfox-split" in actual_skills
@@ -247,16 +273,19 @@ def test_overview_and_readme_register_split_skill_with_exact_count() -> None:
     assert "`jfox-split`" in overview_text
     assert "**jfox-split**" in overview_text
     assert f"{expected_count} 个 skill 一句话职责：" in overview_text
-    # jfox-overview itself is the router, so the other (N - 1) skills must appear in its bullets.
+    # jfox-overview 自身作为路由入口，其余 N - 1 个技能均须出现在职责清单中。
     for skill_name in actual_skills:
         if skill_name == "jfox-overview":
             continue
-        assert f"**{skill_name}**" in overview_text, f"jfox-overview missing {skill_name}"
+        assert f"**{skill_name}**" in overview_text, f"jfox-overview 缺少 {skill_name}"
 
     readme_text = SKILLS_README_PATH.read_text(encoding="utf-8")
     assert f"（{expected_count} 个 skill）" in readme_text
     assert "jfox-split/" in readme_text
     assert "**jfox-split**" in readme_text
     for skill_name in actual_skills:
-        assert f"{skill_name}/" in readme_text, f"README tree missing {skill_name}/"
-        assert f"**{skill_name}**" in readme_text, f"README list missing {skill_name}"
+        assert f"{skill_name}/" in readme_text, f"README 目录树缺少 {skill_name}/"
+        assert f"**{skill_name}**" in readme_text, f"README 技能清单缺少 {skill_name}"
+
+    claude_text = CLAUDE_MD_PATH.read_text(encoding="utf-8")
+    assert f"`skills-recommend/pi/` 下的 {expected_count} 个 SKILL.md" in claude_text

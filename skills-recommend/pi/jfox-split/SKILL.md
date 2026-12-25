@@ -13,7 +13,7 @@ description: |
 
 将数千篇规模的综合知识库按领域安全拆分为独立专题知识库，覆盖全库盘点选型、零写入边界审计、备份与 `sha256` 校验迁移、差异化修索引、推仓前脱敏净身、`1 L0 + N L1` 知识地图重构，以及可选的 Git 共享仓发布、`jfox mount` 只读挂载与 `jfox git-sync` 自动同步闭环。
 
-> 复用 `/skill:jfox-common` §4.1 共享约定（`--kb` / `--json`，等价于 `--format json`）。
+> 复用 `jfox-common` §4.1 共享约定（`--kb` / `--json`，等价于 `--format json`）。
 
 ## 适用场景与核心铁律
 
@@ -21,10 +21,10 @@ description: |
 
 **五条核心铁律**：
 
-1. **零写入门禁**：阶段 0 与阶段 1 只读盘点与审计；未拿到用户对《边界确认清单》的明确确认，禁止创建目标库或移动任何笔记。
+1. **零写入门禁与只读挂载禁写**：阶段 0 与阶段 1 只读盘点与审计；未拿到用户对《边界确认清单》的明确确认，且未核验 `<source>` / `<old_kb>` / `<target>` 均非 `readonly: true` 只读挂载库前，禁止创建目标库或改动任何笔记文件。
 2. **全程显式 `--kb`、禁调 `jfox kb switch`**：严禁通过切换全局默认库来迁移或修索引，防止污染并行会话或劫持用户的日常写入路由。
-3. **差异化修索引**：小体量新子库用 `jfox index rebuild --backlinks --kb <target>`，大体量源库走 `jfox index repair --kb <source>` 秒级修复，大变动后统一重启 daemon。
-4. **推仓前脱敏归零**：任何拟推送至 Git 共享仓的子库，必须全量正则扫描凭据/隐私并复扫归零，且提交前核验 `.zk/` 暂存数为 0。
+3. **安全退场与差异化修索引**：源库移出经 `jfox delete --force --allow-dangling --kb <source> --json` 走完整生命周期（同步清理反链与 `synthesis_log.db` 去重记录），小体量新子库用 `jfox index rebuild --backlinks --kb <target>`，大体量源库走 `jfox index repair --kb <source>` 秒级兜底，大变动后统一 `jfox daemon restart`。
+4. **推仓前脱敏归零**：任何拟推送至 Git 共享仓的子库，必须对实际待提交文件集合（含 `notes/` 与 `README.md`）全量正则扫描凭据/隐私并复扫归零，且提交前执行非空与零 `.zk/` 暂存门禁。
 5. **共享仓收口配自动同步**：发布 Git 共享仓并建立只读挂载后，按需开启发布侧 `jfox git-sync enable <target>` 与消费侧 `jfox git-sync mount enable`（`jfox >= 1.23.0`），避免长期手工同步。
 
 ## 阶段 0｜全库盘点与拆库选型（可选）
@@ -34,7 +34,7 @@ description: |
 ### 0.1 采集多库现状与检索范围
 
 ```bash
-# 1. 盘点全部已注册本地库与只读挂载库
+# 1. 盘点全部已注册本地库与只读挂载库（重点确认每个库的 readonly 字段）
 jfox kb list --json
 
 # 2. 查看 ~/.zk_config.json 中的 search.default_scope 与各库 searchable 开关（只读查看）
@@ -53,17 +53,18 @@ jfox list --type structure --limit 50 --kb <source> --json
 | **板块体量** | 已挂该板块 MOC 的 `permanent` 数 + 关键词检索估算未挂存量 | 活跃 `permanent` 建议 ≥ 30 篇再单独拆库，避免过碎 |
 | **近期活跃度** | 近 30 / 60 天内 `created` 或 `updated` 笔记占比 | 高活跃或明确独立演进的板块优先拆出，冷数据可归档降噪 |
 | **跨板块图谱内聚度** | 板块内部边 /（板块内部边 + 指向板块外的跨边） | **`> 60%` 适合独立拆库**；**`< 40%` 属于公共底座，不建议单拆** |
-| **历史旧库合并机会** | 检查 `jfox kb list --json` 中是否已有同领域零散旧库 | 同领域历史旧库可顺手并入新 `<target>`，旧库 `session` 迁回源库留底 |
+| **历史旧库合并机会** | 检查 `jfox kb list --json` 中是否已有同领域可写旧库（须排除 `readonly: true`） | 同领域历史可写旧库可顺手并入新 `<target>`，旧库 `session` 迁回源库留底 |
 
 ## 阶段 1｜边界审计与确认清单（零写入门禁）
 
 本阶段严格只读，唯一目标是把「哪些迁、哪些留、哪些合、哪些拦」逐项说清楚并拿到用户签字，绝不提前改盘。
 
-### 1.1 默认迁移类型边界
+### 1.1 默认迁移类型边界与可写性前置
 
+- **可写库硬性前置**：核对 `jfox kb list --json`，确认 `<source>`、待合并旧库 `<old_kb>`（如有）以及 `<target>`（若复用已有库）均满足 `"readonly": false`。**严禁对 `readonly: true` 的只读挂载库执行拆分、删除或同名复用**（若目标名与现有挂载库冲突，必须另起新名）。
 - **默认迁入 `<target>`**：目标领域的活跃 `permanent` 笔记与领域专属 `structure`（MOC）笔记。
-- **默认留在 `<source>`**：`session`、`fleeting`、`candidate`、`literature` 全部留在源库，避免把过程日志、未提炼草稿或待过审候选带入专题库。
-- **合并历史旧库时的 `session` 处置**：若顺手把某个历史旧库 `<old_kb>` 合并进 `<target>`，旧库中的 `session` 笔记迁回 `<source>` 留底，不混入共享专题库。
+- **默认留在 `<source>`**：`session`、`fleeting`、`candidate`、`literature` 全部留在源库，避免把过程日志、未提炼草稿、待过审候选或外部摘录带入专题库。
+- **合并历史旧库时的 `session` 处置**：若顺手把某个可写历史旧库 `<old_kb>` 合并进 `<target>`，旧库中的 `session` 笔记迁回 `<source>` 留底，不混入共享专题库。
 
 ### 1.2 四类必审项
 
@@ -80,10 +81,10 @@ jfox list --type structure --limit 50 --kb <source> --json
 
 ```text
 📋 拆库边界确认清单
-- 源库 (<source>) → 目标库 (<target>)，目标路径：~/.zettelkasten/<target>/
+- 源库 (<source>, readonly=false) → 目标库 (<target>, 新建或 readonly=false)，目标路径：~/.zettelkasten/<target>/
 - 检索开关：searchable = true / false（说明是否参与 --all-kb 默认跨库检索）
 - 拟迁出：permanent X 篇 + structure Y 篇（含补漏 Z 篇）
-- 拟合并旧库（可选）：<old_kb> 中 permanent A 篇入 <target>，session B 篇回 <source>
+- 拟合并旧库（可选）：<old_kb> (readonly=false) 中 permanent A 篇入 <target>，session B 篇回 <source>
 - 强制留源库 / 拦截排除：跨领域 MOC M 篇、跨板块重叠留源 N 篇、隐私敏感拦截 K 篇
 - 边缘裁决明细：<逐条列出重叠/疑难条目 ID、标题与建议归属>
 ```
@@ -109,9 +110,12 @@ tar -tzf ~/.jfox-backup/pre-split-${TS}.tar.gz | head -n 20
 
 同时准备一份迁移日志文件（如 `~/.jfox-backup/split-<target>-${TS}.tsv`），记录每篇迁移文件的 `sha256`、`源路径`、`目标路径` 与 `迁移时间`，用于搬运后逐篇核对与事后审计。
 
-### 2.2 创建目标库且不改用户原默认库
+### 2.2 核验可写边界并初始化目标库（不改默认库）
 
-先确认 `<target>` 不在 `jfox kb list --json` 中（若已存在则先向用户确认复用或改名），再用 `--no-default` 创建：
+先对照 `jfox kb list --json` 再次确认三项前提：
+
+- `<source>` 与 `<old_kb>`（如有）均存在且 `"readonly": false`；
+- `<target>` 若尚未注册，使用 `--no-default` 创建；若已注册，必须确认其 `"readonly": false` 且经用户同意复用，**绝不复用任何 `readonly: true` 挂载库名（挂载库一律另起新名）**。
 
 ```bash
 jfox init --name <target> --desc "<专题领域描述>" --no-default --json
@@ -120,35 +124,48 @@ jfox kb current --json   # 核验原默认库指针未被改动
 
 > **红线**：创建后全程在每条命令显式传入 `--kb <target>` 或 `--kb <source>`，**严禁调用 `jfox kb switch`**。
 
-### 2.3 先复制校验 `sha256`，再删源侧文件
+### 2.3 建目录、校验 `sha256` 并走 CLI 生命周期移除源侧笔记
 
-按确认清单把文件复制到 `~/.zettelkasten/<target>/notes/permanent/` 与 `notes/structure/`（合并旧库的 `session` 复制到 `~/.zettelkasten/<source>/notes/session/`）：
+`jfox init` 仅默认创建 `fleeting`/`literature`/`permanent`/`session` 四个子目录，不会预先创建 `notes/structure/`。复制前先建齐目录：
 
-1. 复制前检查目标目录是否存在同名文件或重复 `id`（防静默覆盖）；
-2. 复制后逐篇比对源、目标文件的 `sha256sum`，全部一致并落盘写入迁移日志后，再删除源侧对应原文件；
-3. 若 `<old_kb>` 合并完毕且确认不再保留，待双库校验通过并经用户确认后再执行 `jfox kb remove <old_kb>`。
+```bash
+mkdir -p ~/.zettelkasten/<target>/notes/{permanent,structure}
+```
 
-### 2.4 差异化修索引
+然后按确认清单执行搬运：
 
-按两库体量选择不同索引命令，避免在数千篇大库上触发漫长的全量重算：
+1. **先复制并防覆写**：检查目标目录无同名文件与重复 `id` 后，将迁出文件复制到 `~/.zettelkasten/<target>/notes/{permanent,structure}/`（若有合并旧库的 `session`，先复制到 `~/.zettelkasten/<source>/notes/session/`）；
+2. **逐篇核验 `sha256sum` 并落日志**：比对源、目标文件 `sha256sum` 完全一致并写入迁移日志后，再移除源侧原文件；
+3. **源侧通过 `jfox delete` 移除而非直接 `rm`**：逐条执行 `jfox delete <id> --force --allow-dangling --kb <source> --json`（合并旧库同理传入 `--kb <old_kb>`）。走 `jfox delete` 会触发完整 `delete_note` 生命周期——自动清理源库留存笔记的 `backlinks`、删向量/BM25/NoteIndex，并广播 `post_delete` 清除 `synthesis_log.db` 中的 `dedup_embeddings` 残留（防止日后 `jfox add --type permanent` 被已迁走笔记误判重复）；
+4. **旧库注销/清理（非交互写法）**：待阶段 2.5 双库校验通过并经用户确认后，若仅注销注册表并保留磁盘目录，运行 `jfox kb remove <old_kb> --json`；若确认连同数据目录永久删除（不可恢复，前提已验证 2.1 `tar.gz` 备份），运行 `jfox kb remove <old_kb> --force --json`（不要裸跑 `jfox kb remove <old_kb>`，无 `--json`/`--force` 时会触发交互 `input()` 阻塞或报 EOF）。
+
+### 2.4 清理子库跨库 `links` 与差异化修索引
+
+`jfox index rebuild --backlinks` 对 frontmatter `links` 采用合并保留策略（不会自动删去已存在的旧 ID）。因此在新子库重建反链前，先清理迁入笔记 frontmatter `links` 中指向仍留在 `<source>` 的跨库 ID（只保留目标存在或库内有效的 ID，与 §3.2「不做跨库直连」保持一致；注意同时遵守 §3.3 引号规范）。
+
+随后按两库体量差异化修索引，避免在数千篇大库上触发漫长的全量重算：
 
 ```bash
 # 小体量新子库：一次性重建向量、BM25 与反向链接
 jfox index rebuild --backlinks --kb <target> --json
 
-# 大体量源库：禁止全量 rebuild，走 repair 按 verify 差集秒级清理孤儿索引并重建 BM25
+# 大体量源库：禁止全量 rebuild，走 repair 按 verify 差集秒级兜底补录新增/清理残留并重建 BM25
 jfox index repair --kb <source> --json
 ```
+
+> 源库留存笔记中若存在正文 `[[...]]` 指向已迁出 ID，属预期跨库断开，后续可按需通过 `jfox check --links --kb <source> --json` 审阅，无需对大体量源库跑全量 `rebuild --backlinks`。
 
 ### 2.5 重启 daemon 与双库健康校验
 
 大批文件增删和索引重建后，长驻 daemon 进程持有的 ChromaDB 句柄可能失效并报 `Error finding id`（导致 `hybrid` 检索静默退化为纯关键词）。必须先重启 daemon，再做双库校验：
 
 ```bash
-jfox daemon restart --no-auto-summary
+jfox daemon restart
 jfox index verify --kb <target> --json
 jfox index verify --kb <source> --json
 ```
+
+> **注意**：`jfox daemon restart` 本身无交互询问，**不要顺手附加 `--no-auto-summary`**——该参数会在重启成功后把 `auto_summary.enabled=false` 持久化写入 `~/.zk_config.json`，静默关闭已启用该功能的全局设置（如确实要临时关闭，事后需用 `jfox auto-summary enable` 恢复）。
 
 两库均返回 `"healthy": true`（`duplicate_ids`、`missing_from_index`、`orphaned_in_index` 全部为空）后，方可进入阶段 3。
 
@@ -158,15 +175,15 @@ jfox index verify --kb <source> --json
 
 ### 3.1 推仓前敏感信息扫描与复扫归零
 
-对 `~/.zettelkasten/<target>/notes/` 全量执行正则扫描，覆盖常见凭据与隐私泄露模式：
+对 `~/.zettelkasten/<target>/notes/`（以及阶段 4 编写 `README.md` 后对实际待提交文件集合）执行全量正则扫描，启用 `--no-ignore --hidden` 防止隐藏文件或规则忽略项漏检，同时覆盖引号包裹的 JSON/YAML 键、中文键与全角冒号、常见凭据前缀、连接串、私网段/内网域名及跨平台本机用户路径：
 
 ```bash
-rg -n -i \
-  '(AKIA[0-9A-Z]{16}|LTAI[0-9A-Za-z]{12,}|ghp_[0-9A-Za-z]{36}|github_pat_|sk-[0-9A-Za-z]{20,}|BEGIN [A-Z ]*PRIVATE KEY|Bearer [0-9A-Za-z._-]{20,}|password\s*[:=]|secret\s*[:=]|token\s*[:=]|/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|C:\\Users\\)' \
+rg --no-ignore --hidden -n -i \
+  '(["'\'']?(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|密码|口令|密钥|秘钥|私钥|令牌)["'\'']?\s*[:=：]|AKIA[0-9A-Z]{16}|AKID[0-9A-Za-z]{16,}|LTAI[0-9A-Za-z]{12,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]+|xox[baprs]-[0-9A-Za-z-]+|sk-[0-9A-Za-z]{20,}|sk_(live|test)_[0-9A-Za-z]{16,}|eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}|BEGIN [A-Z ]*PRIVATE KEY|Bearer [0-9A-Za-z._-]{20,}|[?&](key|token|secret|api_key)=|[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@|\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b|\b[a-z0-9-]+\.(internal|local|corp|lan)\b|/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\)' \
   ~/.zettelkasten/<target>/notes/
 ```
 
-发现命中后逐条核实：凭据/AK/Token/私钥立即脱敏占位或将整篇退回私有源库；本机路径改为 `~` 或通用占位符。**处理完毕后必须重跑同一扫描命令，确认命中归零。**
+发现命中后逐条核实：凭据/AK/Token/私钥/连接串/内网地址立即脱敏占位或将整篇退回私有源库；本机路径改为 `~` 或通用占位符；同时结合人工抽检 §1.2 中无固定正则特征的隐私内容（个人 OKR、绩效评语等）。**处理完毕后必须重跑同一扫描命令，确认命中归零。**
 
 ### 3.2 断链修复与冗余去重
 
@@ -175,7 +192,7 @@ rg -n -i \
    - **指向留在源库笔记的跨库正文 `[[...]]`**：默认保持自然断开，不做跨库直连，也不要为凑零断链把无关笔记强行拉入子库。
 2. **三类冗余扫描（列清单经用户确认后再动手）**：
    - **同名重复笔记**：按 `title` 分组统计重复项；
-   - **高相似冗余对**：对子库永久笔记做两两向量余弦相似度排查（阈值 `>= 0.88`，或结合 `jfox similarity stats --kb <target> --json` 与 `jfox similarity check --kb <target>` 辅助核查）；
+   - **高相似冗余对**：基于子库永久笔记向量做两两余弦相似度排查（阈值 `>= 0.88`）；可辅以 `jfox similarity stats --kb <target> --json` 查看全库最近邻分位基线，或对单篇疑似重复笔记运行 `jfox similarity check --title "<标题>" --content-file <笔记路径> --kb <target> --json` 核查其与全库的最近邻（注意 `similarity check` 必须传入 `--content-file` 或 `--content` 之一）；
    - **过时临时快照**：识别已失效的阶段快照、重复草稿或误迁入的边缘笔记（退回源库时按需在关联笔记补来源/路径说明）。
 
 ### 3.3 三项关键防坑铁律
@@ -188,7 +205,7 @@ rg -n -i \
 
 ### 3.4 `1 L0 + N L1` 知识地图重构（按需）
 
-当子库旧 MOC 存在篇幅臃肿、主题混杂或夹杂「自动聚类/补录」倾倒小节时，将地图层重整为 **1 张 L0 入口总览 + N 张正交 L1 专题地图**（日常单 MOC 增删见 `/skill:jfox-moc`）：
+当子库旧 MOC 存在篇幅臃肿、主题混杂或夹杂「自动聚类/补录」倾倒小节时，将地图层重整为 **1 张 L0 入口总览 + N 张正交 L1 专题地图**（日常单 MOC 增删见 `jfox-moc` 技能）：
 
 - **层级职责**：L0 只做总览入口与 N 张 L1 地图导航（可附核心阅读路线），不堆砌全部叶子笔记；每张 L1 负责一个互斥子专题，收纳该专题下全部活跃 `permanent` 笔记。
 - **ID 复用与旧 MOC 退场**：优先复用原有最核心老 MOC 的 ID 作为 L0（或对应主 L1）以保持既有引用不断；被拆并的薄旧 MOC 先重定向入链，再按 3.3 规则归档（本地私有库）或退役删除（Git 共享库）。
@@ -200,15 +217,19 @@ jfox graph --stats --kb <target> --json
 jfox graph --orphans --kb <target> --json
 ```
 
-目标收敛指标：**100% 活跃 `permanent` 覆盖、0 跨 L1 成员重叠、0 孤儿节点、单一连通分量**（`isolated_nodes == 0` 且全库活跃节点经 L0↔L1↔叶子笔记连通）。
+目标收敛指标：**100% 活跃 `permanent` 覆盖、0 跨 L1 成员重叠、0 孤儿节点、单一连通分量**。
+
+> **验收口径提示**：`jfox graph` 扫描 `notes/` 下全部 `*.md` 文件且**不过滤 `archived: true` 笔记**。在 Git 发布型子库中（废稿已按 3.3 硬删），`jfox graph --stats` 可直接验收 `isolated_nodes == 0`；在保留原地 `archived: true` 笔记的本地私有子库中，应排除已归档节点后按活跃非归档集合核算覆盖度、孤儿数与单一连通分量（或备份后将归档废稿移出 `notes/`）。
 
 ## 阶段 4｜Git 共享仓发布、只读挂载与自动同步切换（可选）
 
 若拆出的 `<target>` 需要跨设备同步、团队只读共享或向协作者交接主写权，按以下四步收口；纯本机私有子库跳过 4.1–4.3，直接核对 4.4 两项收尾提醒即可。
 
-### 4.1 `.gitignore` 规则与首推门禁
+### 4.1 先写 `.gitignore` 与 `README.md` 导览
 
-在 `~/.zettelkasten/<target>/.gitignore` 中至少排除以下本机索引与非永久目录：
+在执行 `git init` 与 `git add` 之前，先在 `~/.zettelkasten/<target>/` 根目录备好 `.gitignore` 与 `README.md`：
+
+**`.gitignore` 规则**：至少排除本机索引与阶段 1.1 约定不入共享专题库的全部非永久目录（若某共享库确需跟踪 `literature`，可显式删去对应行）：
 
 ```gitignore
 .zk/
@@ -216,24 +237,10 @@ jfox graph --orphans --kb <target> --json
 notes/session/
 notes/fleeting/
 notes/candidate/
+notes/literature/
 ```
 
-初始化仓库并暂存后，**提交前必须执行 `.zk/` 零暂存门禁**，确认没有任何索引或数据库二进制混入提交：
-
-```bash
-cd ~/.zettelkasten/<target>
-git init -b main
-git add .gitignore README.md notes/permanent notes/structure
-
-# 门禁：必须无任何输出（.zk/ 命中数为 0）
-git diff --cached --name-only | grep -E '(^|/)\.zk/' || echo "OK: zero .zk files staged"
-```
-
-确认无误后再提交并推送到远端私有/共享 Git 仓库。
-
-### 4.2 `README.md` 导览、只读挂载与主写权交接
-
-在仓库根目录编写 `README.md`，至少包含三块内容：
+**`README.md` 导览**：至少包含三块内容：
 
 - **`1 L0 + N L1` 知识地图导览**：列出 L0 总览与各 L1 专题地图的职责与对应文件路径。
 - **消费端只读挂载命令**：给协作者或另一台机器的开箱指令：
@@ -246,7 +253,29 @@ jfox mount add <mount_name> <git_url> --branch main --json
 jfox mount sync <mount_name> --json
 ```
 
-- **主写权交接步骤**（如需将 `<target>` 交由他人主写）：原主写端推送最终提交 → 移交远端仓库写权限 → 确认本地已有阶段 2 备份后用 `jfox kb remove <target>` 注销原可写副本 → 在本机改用 `jfox mount add <target> <git_url> --branch main --json` 切回只读挂载。
+- **主写权交接步骤**（如需将 `<target>` 交由他人主写）：原主写端推送最终提交 → 移交远端仓库写权限 → 确认已有阶段 2 备份后，在原机器用 `jfox kb remove <target> --json` 仅注销注册表（或确认永久移除本地副本时用 `jfox kb remove <target> --force --json`）→ 改用 `jfox mount add <target> <git_url> --branch main --json` 切回只读挂载。
+
+### 4.2 初始化 Git、非空与零 `.zk/` 暂存门禁及首推
+
+确认 `.gitignore` 与 `README.md` 已就位后初始化仓库、暂存，并**同时通过两道首推门禁**（① 暂存区非空且零 `.zk/`；② 对全部实际待提交文件含 `README.md` 复扫敏感信息归零）：
+
+```bash
+cd ~/.zettelkasten/<target>
+git init -b main
+git add .gitignore README.md notes/permanent notes/structure
+
+# 门禁 1：fail-closed，暂存区为空或含任何 .zk/ 路径均失败
+staged=$(git -c core.quotepath=false diff --cached --name-only)
+test -n "$staged" && ! printf '%s\n' "$staged" | grep -qE '(^|/)\.zk/' \
+  && echo "OK: staged non-empty and zero .zk files"
+
+# 门禁 2：对全部待提交文件（含 README.md，-z + xargs -0 兼容中文名与空格）重跑 3.1 脱敏正则复扫
+# 退出码 1 且无任何输出表示 0 命中通过；退出码 0 表示检出敏感内容须立即脱敏再重扫
+git -c core.quotepath=false diff --cached --name-only -z | xargs -0 rg --no-ignore --hidden -n -i \
+  '(["'\'']?(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|密码|口令|密钥|秘钥|私钥|令牌)["'\'']?\s*[:=：]|AKIA[0-9A-Z]{16}|AKID[0-9A-Za-z]{16,}|LTAI[0-9A-Za-z]{12,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]+|xox[baprs]-[0-9A-Za-z-]+|sk-[0-9A-Za-z]{20,}|sk_(live|test)_[0-9A-Za-z]{16,}|eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}|BEGIN [A-Z ]*PRIVATE KEY|Bearer [0-9A-Za-z._-]{20,}|[?&](key|token|secret|api_key)=|[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@|\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b|\b[a-z0-9-]+\.(internal|local|corp|lan)\b|/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\)'
+```
+
+两道门禁均通过后（门禁 1 打印 OK 且 exit 0，门禁 2 无命中），再执行首次 commit 与推送至远端 Git 仓库。
 
 ### 4.3 自动同步闭环（`jfox git-sync`，需 `jfox >= 1.23.0`）
 
@@ -258,12 +287,13 @@ jfox mount sync <mount_name> --json
 jfox git-sync enable <target> --json
 
 # 2. 消费侧（辅机 / 协作者 / 交接后切只读挂载的本机）：开启只读挂载定时自动 mount sync
-jfox git-sync mount enable --json
-# 若需为单个挂载单独配置周期或 pull 策略：
-# jfox git-sync mount enable --name <mount_name> --interval 15 --json
+#    --interval 设置的是全部挂载共享的全局周期（mount_sync.interval_minutes），非单挂载周期
+jfox git-sync mount enable --interval 15 --json
+#    单挂载覆盖（--name）仅支持覆写开关与 --pull/--no-pull（不带 --pull/--no-pull 会重置该挂载的 pull 覆盖为默认）：
+# jfox git-sync mount enable --name <mount_name> --pull --json
 
-# 3. 首次开启任一侧自动同步时，必须重启 daemon 激活后台同步循环
-jfox daemon restart --no-auto-summary
+# 3. 首次开启任一侧自动同步时，必须重启 daemon 激活后台同步循环（勿加 --no-auto-summary）
+jfox daemon restart
 
 # 4. 验收同步循环状态并可选跑一次即时同步验证
 jfox git-sync status --json
@@ -280,7 +310,7 @@ jfox git-sync run --mounts --json           # 消费侧即时验证（按需）
 
 ## 与其他 JFox 技能的分工
 
-- **`/skill:jfox-common`**：单库生命周期、笔记 CRUD 权威参考、`jfox mount` 命令速查、单库健康检查与 daemon 基础运维。
-- **`/skill:jfox-moc`**：单库主题簇密度诊断（Louvain）与日常 MOC 建图/维护（`moc create` / `moc update` / `moc add-member` / `moc remove-member`）。
-- **`/skill:jfox-organize`**：收件箱 `fleeting -> permanent` 提炼、日常单条补链与图谱整理。
-- **`/skill:jfox-split`（本技能）**：千篇级大库领域切分、零写入边界审计、跨库安全迁移与差异化修索引、推仓脱敏、`1 L0 + N L1` 专题地图重构，以及 Git 共享仓与 `jfox git-sync` 自动同步切换。
+- **`jfox-common`**：单库生命周期、笔记 CRUD 权威参考、`jfox mount` 命令速查、单库健康检查与 daemon 基础运维。
+- **`jfox-moc`**：单库主题簇密度诊断（Louvain）与日常 MOC 建图/维护（`moc create` / `moc update` / `moc add-member` / `moc remove-member`）。
+- **`jfox-organize`**：收件箱 `fleeting -> permanent` 提炼、日常单条补链与图谱整理。
+- **`jfox-split`（本技能）**：千篇级大库领域切分、零写入边界审计、跨库安全迁移与差异化修索引、推仓脱敏、`1 L0 + N L1` 专题地图重构，以及 Git 共享仓与 `jfox git-sync` 自动同步切换。
