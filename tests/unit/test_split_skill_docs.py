@@ -142,8 +142,8 @@ def test_split_skill_covers_stage_zero_and_zero_write_gate() -> None:
     stage1 = extract_markdown_section(text, "## 阶段 1｜")
     for token in (
         "零写入门禁",
-        '"readonly": false',
-        "readonly: true",
+        '不含 `"readonly": true`',
+        "无 `readonly` 字段",
         "permanent",
         "structure",
         "session",
@@ -157,6 +157,8 @@ def test_split_skill_covers_stage_zero_and_zero_write_gate() -> None:
         "明确确认",
     ):
         assert token in stage1, f"阶段 1 缺少 {token!r}"
+    # jfox kb list --json 的可写库条目省略 readonly 键，不得误导检查 `"readonly": false`。
+    assert '"readonly": false' not in text
 
 
 def test_split_skill_covers_backup_migration_and_diff_index_repair() -> None:
@@ -167,7 +169,7 @@ def test_split_skill_covers_backup_migration_and_diff_index_repair() -> None:
         "tar.gz",
         "~/.zk_config.json",
         "sha256",
-        '"readonly": false',
+        '不含 `"readonly": true`',
         "jfox init --name <target>",
         "--no-default",
         "jfox kb current --json",
@@ -196,12 +198,16 @@ def test_split_skill_covers_hygiene_pitfalls_and_l0_l1_moc() -> None:
     for token in (
         "--no-ignore --hidden",
         "密码|口令|密钥",
+        "(^|[^0-9.])(10\\.",
         "192\\.168\\.",
+        "[^/\\s:@]*:[^\\s@]+@",
+        "[A-Za-z]:[/\\\\]Users[/\\\\]",
         "复扫",
         "jfox check --links",
         "0.88",
         "jfox similarity check --title",
         "--content-file",
+        "--exclude-id <该笔记ID>",
         "jfox redirect",
         "jfox archive <old_id>",
         "jfox delete <old_id> --force --kb <target>",
@@ -212,13 +218,17 @@ def test_split_skill_covers_hygiene_pitfalls_and_l0_l1_moc() -> None:
         "100%",
         "0 孤儿节点",
         "单一连通分量",
+        "clusters == 1",
         "不过滤 `archived: true`",
     ):
         assert token in stage3, f"阶段 3 缺少 {token!r}"
+    # 中文笔记中 \b 会因汉字属 \w 导致私网 IP/内网域漏检，禁止回潮。
+    assert "\\b(10\\." not in text
+    assert "\\b[a-z0-9-]+\\.(internal" not in text
 
 
 def test_split_skill_covers_git_publish_mount_and_git_sync() -> None:
-    """校验阶段 4 顺序（先 README 再 git add）、fail-closed 门禁、mount 与 git-sync 语义。"""
+    """校验阶段 4 顺序（先 README 再 git add）、暂存 blob 门禁、交接与 git-sync 语义。"""
     text = SPLIT_SKILL_PATH.read_text(encoding="utf-8")
     stage4 = extract_markdown_section(text, "## 阶段 4｜")
     for token in (
@@ -230,15 +240,19 @@ def test_split_skill_covers_git_publish_mount_and_git_sync() -> None:
         "notes/candidate/",
         "notes/literature/",
         "README.md",
-        'test -n "$staged"',
         "git -c core.quotepath=false diff --cached --name-only",
-        "xargs -0 rg --no-ignore --hidden",
+        'git show ":$p"',
+        'ps=("${PIPESTATUS[@]}")',
+        "禁止加 `-a`",
+        "重新 `git add`",
         "jfox mount add",
         "jfox mount sync",
-        "jfox kb remove <target> --json",
+        "jfox git-sync disable <target> --json",
+        "jfox kb remove <target> --force --json",
         "jfox git-sync enable <target>",
-        "jfox git-sync mount enable --interval 15 --json",
+        "jfox git-sync mount enable --json",
         "全局周期",
+        "# jfox git-sync mount enable --interval 15 --json",
         "jfox git-sync mount enable --name <mount_name> --pull --json",
         "jfox daemon restart",
         "jfox git-sync status --json",

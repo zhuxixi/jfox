@@ -21,7 +21,7 @@ description: |
 
 **五条核心铁律**：
 
-1. **零写入门禁与只读挂载禁写**：阶段 0 与阶段 1 只读盘点与审计；未拿到用户对《边界确认清单》的明确确认，且未核验 `<source>` / `<old_kb>` / `<target>` 均非 `readonly: true` 只读挂载库前，禁止创建目标库或改动任何笔记文件。
+1. **零写入门禁与只读挂载禁写**：阶段 0 与阶段 1 只读盘点与审计；未拿到用户对《边界确认清单》的明确确认，且未核验 `<source>` / `<old_kb>` / `<target>` 在 `jfox kb list --json` 中均不含 `"readonly": true` 前，禁止创建目标库或改动任何笔记文件。
 2. **全程显式 `--kb`、禁调 `jfox kb switch`**：严禁通过切换全局默认库来迁移或修索引，防止污染并行会话或劫持用户的日常写入路由。
 3. **安全退场与差异化修索引**：源库移出经 `jfox delete --force --allow-dangling --kb <source> --json` 走完整生命周期（同步清理反链与 `synthesis_log.db` 去重记录），小体量新子库用 `jfox index rebuild --backlinks --kb <target>`，大体量源库走 `jfox index repair --kb <source>` 秒级兜底，大变动后统一 `jfox daemon restart`。
 4. **推仓前脱敏归零**：任何拟推送至 Git 共享仓的子库，必须对实际待提交文件集合（含 `notes/` 与 `README.md`）全量正则扫描凭据/隐私并复扫归零，且提交前执行非空与零 `.zk/` 暂存门禁。
@@ -61,7 +61,7 @@ jfox list --type structure --limit 50 --kb <source> --json
 
 ### 1.1 默认迁移类型边界与可写性前置
 
-- **可写库硬性前置**：核对 `jfox kb list --json`，确认 `<source>`、待合并旧库 `<old_kb>`（如有）以及 `<target>`（若复用已有库）均满足 `"readonly": false`。**严禁对 `readonly: true` 的只读挂载库执行拆分、删除或同名复用**（若目标名与现有挂载库冲突，必须另起新名）。
+- **可写库硬性前置**：核对 `jfox kb list --json`（可写库条目**无 `readonly` 字段**，仅只读挂载库会输出 `"readonly": true`），确认 `<source>`、待合并旧库 `<old_kb>`（如有）以及 `<target>`（若复用已有库）条目均**不含 `"readonly": true`**。**严禁对 `"readonly": true` 的只读挂载库执行拆分、删除或同名复用**（若目标名与现有挂载库冲突，必须另起新名）。
 - **默认迁入 `<target>`**：目标领域的活跃 `permanent` 笔记与领域专属 `structure`（MOC）笔记。
 - **默认留在 `<source>`**：`session`、`fleeting`、`candidate`、`literature` 全部留在源库，避免把过程日志、未提炼草稿、待过审候选或外部摘录带入专题库。
 - **合并历史旧库时的 `session` 处置**：若顺手把某个可写历史旧库 `<old_kb>` 合并进 `<target>`，旧库中的 `session` 笔记迁回 `<source>` 留底，不混入共享专题库。
@@ -81,10 +81,10 @@ jfox list --type structure --limit 50 --kb <source> --json
 
 ```text
 📋 拆库边界确认清单
-- 源库 (<source>, readonly=false) → 目标库 (<target>, 新建或 readonly=false)，目标路径：~/.zettelkasten/<target>/
+- 源库 (<source>，可写库/不含 readonly: true) → 目标库 (<target>，新建或可写库)，目标路径：~/.zettelkasten/<target>/
 - 检索开关：searchable = true / false（说明是否参与 --all-kb 默认跨库检索）
 - 拟迁出：permanent X 篇 + structure Y 篇（含补漏 Z 篇）
-- 拟合并旧库（可选）：<old_kb> (readonly=false) 中 permanent A 篇入 <target>，session B 篇回 <source>
+- 拟合并旧库（可选）：<old_kb>（可写库/不含 readonly: true）中 permanent A 篇入 <target>，session B 篇回 <source>
 - 强制留源库 / 拦截排除：跨领域 MOC M 篇、跨板块重叠留源 N 篇、隐私敏感拦截 K 篇
 - 边缘裁决明细：<逐条列出重叠/疑难条目 ID、标题与建议归属>
 ```
@@ -112,10 +112,10 @@ tar -tzf ~/.jfox-backup/pre-split-${TS}.tar.gz | head -n 20
 
 ### 2.2 核验可写边界并初始化目标库（不改默认库）
 
-先对照 `jfox kb list --json` 再次确认三项前提：
+先对照 `jfox kb list --json` 再次确认三项前提（可写库条目无 `readonly` 字段，仅只读挂载库含 `"readonly": true`）：
 
-- `<source>` 与 `<old_kb>`（如有）均存在且 `"readonly": false`；
-- `<target>` 若尚未注册，使用 `--no-default` 创建；若已注册，必须确认其 `"readonly": false` 且经用户同意复用，**绝不复用任何 `readonly: true` 挂载库名（挂载库一律另起新名）**。
+- `<source>` 与 `<old_kb>`（如有）均存在且条目不含 `"readonly": true`；
+- `<target>` 若尚未注册，使用 `--no-default` 创建；若已注册，必须确认其条目不含 `"readonly": true` 且经用户同意复用，**绝不复用任何 `"readonly": true` 挂载库名（挂载库一律另起新名）**。
 
 ```bash
 jfox init --name <target> --desc "<专题领域描述>" --no-default --json
@@ -179,7 +179,7 @@ jfox index verify --kb <source> --json
 
 ```bash
 rg --no-ignore --hidden -n -i \
-  '(["'\'']?(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|密码|口令|密钥|秘钥|私钥|令牌)["'\'']?\s*[:=：]|AKIA[0-9A-Z]{16}|AKID[0-9A-Za-z]{16,}|LTAI[0-9A-Za-z]{12,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]+|xox[baprs]-[0-9A-Za-z-]+|sk-[0-9A-Za-z]{20,}|sk_(live|test)_[0-9A-Za-z]{16,}|eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}|BEGIN [A-Z ]*PRIVATE KEY|Bearer [0-9A-Za-z._-]{20,}|[?&](key|token|secret|api_key)=|[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@|\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b|\b[a-z0-9-]+\.(internal|local|corp|lan)\b|/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\)' \
+  '(["'\'']?(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|密码|口令|密钥|秘钥|私钥|令牌)["'\'']?\s*[:=：]|AKIA[0-9A-Z]{16}|AKID[0-9A-Za-z]{16,}|LTAI[0-9A-Za-z]{12,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]+|xox[baprs]-[0-9A-Za-z-]+|sk-[0-9A-Za-z]{20,}|sk_(live|test)_[0-9A-Za-z]{16,}|eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}|BEGIN [A-Z ]*PRIVATE KEY|Bearer [0-9A-Za-z._-]{20,}|[?&](key|token|secret|api_key)=|[a-z][a-z0-9+.-]*://[^/\s:@]*:[^\s@]+@|(^|[^0-9.])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})([^0-9.]|$)|(^|[^A-Za-z0-9-])[a-z0-9-]+\.(internal|local|corp|lan)([^A-Za-z0-9-]|$)|/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:[/\\]Users[/\\])' \
   ~/.zettelkasten/<target>/notes/
 ```
 
@@ -192,7 +192,7 @@ rg --no-ignore --hidden -n -i \
    - **指向留在源库笔记的跨库正文 `[[...]]`**：默认保持自然断开，不做跨库直连，也不要为凑零断链把无关笔记强行拉入子库。
 2. **三类冗余扫描（列清单经用户确认后再动手）**：
    - **同名重复笔记**：按 `title` 分组统计重复项；
-   - **高相似冗余对**：基于子库永久笔记向量做两两余弦相似度排查（阈值 `>= 0.88`）；可辅以 `jfox similarity stats --kb <target> --json` 查看全库最近邻分位基线，或对单篇疑似重复笔记运行 `jfox similarity check --title "<标题>" --content-file <笔记路径> --kb <target> --json` 核查其与全库的最近邻（注意 `similarity check` 必须传入 `--content-file` 或 `--content` 之一）；
+   - **高相似冗余对**：基于子库永久笔记向量做两两余弦相似度排查（阈值 `>= 0.88`）；可辅以 `jfox similarity stats --kb <target> --json` 查看全库最近邻分位基线，或对单篇库内疑似重复笔记运行 `jfox similarity check --title "<标题>" --content-file <笔记路径> --exclude-id <该笔记ID> --kb <target> --json` 核查其与其余笔记的最近邻（必须同时传入 `--content-file`/`--content` 之一与 `--exclude-id <该笔记ID>`，否则会命中自身导致结果恒为 `covered`）；
    - **过时临时快照**：识别已失效的阶段快照、重复草稿或误迁入的边缘笔记（退回源库时按需在关联笔记补来源/路径说明）。
 
 ### 3.3 三项关键防坑铁律
@@ -219,7 +219,7 @@ jfox graph --orphans --kb <target> --json
 
 目标收敛指标：**100% 活跃 `permanent` 覆盖、0 跨 L1 成员重叠、0 孤儿节点、单一连通分量**。
 
-> **验收口径提示**：`jfox graph` 扫描 `notes/` 下全部 `*.md` 文件且**不过滤 `archived: true` 笔记**。在 Git 发布型子库中（废稿已按 3.3 硬删），`jfox graph --stats` 可直接验收 `isolated_nodes == 0`；在保留原地 `archived: true` 笔记的本地私有子库中，应排除已归档节点后按活跃非归档集合核算覆盖度、孤儿数与单一连通分量（或备份后将归档废稿移出 `notes/`）。
+> **验收口径提示**：`jfox graph` 扫描 `notes/` 下全部 `*.md` 文件且**不过滤 `archived: true` 笔记**。在 Git 发布型子库中（废稿已按 3.3 硬删），`jfox graph --stats --kb <target> --json` 须同时验收 `isolated_nodes == 0` 与 `clusters == 1`（单一连通分量，确保全库活跃节点经 L0↔L1↔叶子连通而非分裂成多簇）；在保留原地 `archived: true` 笔记的本地私有子库中，应排除已归档节点后按活跃非归档集合核算覆盖度、孤儿数与单一连通分量（或备份后将归档废稿移出 `notes/`）。
 
 ## 阶段 4｜Git 共享仓发布、只读挂载与自动同步切换（可选）
 
@@ -229,7 +229,7 @@ jfox graph --orphans --kb <target> --json
 
 在执行 `git init` 与 `git add` 之前，先在 `~/.zettelkasten/<target>/` 根目录备好 `.gitignore` 与 `README.md`：
 
-**`.gitignore` 规则**：至少排除本机索引与阶段 1.1 约定不入共享专题库的全部非永久目录（若某共享库确需跟踪 `literature`，可显式删去对应行）：
+**`.gitignore` 规则**：至少排除本机索引与阶段 1.1 约定不入共享专题库的全部非永久目录（若某共享库确需跟踪 `literature`，可显式删去 `notes/literature/` 行，并同时把 `notes/literature` 加入 4.2 的 `git add` 路径列表，使其自动进入门禁 2 暂存扫描）：
 
 ```gitignore
 .zk/
@@ -253,29 +253,60 @@ jfox mount add <mount_name> <git_url> --branch main --json
 jfox mount sync <mount_name> --json
 ```
 
-- **主写权交接步骤**（如需将 `<target>` 交由他人主写）：原主写端推送最终提交 → 移交远端仓库写权限 → 确认已有阶段 2 备份后，在原机器用 `jfox kb remove <target> --json` 仅注销注册表（或确认永久移除本地副本时用 `jfox kb remove <target> --force --json`）→ 改用 `jfox mount add <target> <git_url> --branch main --json` 切回只读挂载。
+- **主写权交接步骤**（如需将 `<target>` 交由他人主写）：
+  1. 原主写端推送最终提交并移交远端仓库写权限；
+  2. 若原机器已按 4.3 开启过发布侧自动同步，先执行 `jfox git-sync disable <target> --json`（防止后续同名只读挂载触发后台循环持续报 `kb_readonly`）；
+  3. 确认已有阶段 2 `tar.gz` 备份后，优先用 `jfox kb remove <target> --force --json` 注销并清理原本地可写目录（若仅执行 `jfox kb remove <target> --json` 注销注册表，须先将旧目录 `~/.zettelkasten/<target>/` 改名移出 `~/.zettelkasten/` 归档，避免残留本地 `.git/` 与旧笔记）；
+  4. 在本机改用 `jfox mount add <target> <git_url> --branch main --json` 切回只读挂载。
 
 ### 4.2 初始化 Git、非空与零 `.zk/` 暂存门禁及首推
 
-确认 `.gitignore` 与 `README.md` 已就位后初始化仓库、暂存，并**同时通过两道首推门禁**（① 暂存区非空且零 `.zk/`；② 对全部实际待提交文件含 `README.md` 复扫敏感信息归零）：
+确认 `.gitignore` 与 `README.md` 已就位后初始化仓库、暂存，并**串行通过两道 fail-closed 暂存门禁**（① 暂存区非空且零 `.zk/`，失败即终止；② 直接读取暂存区 blob `git show ":$p"` 复扫敏感信息，防止改完工作区却忘重新 `git add` 导致旧暂存对象漏网）：
 
 ```bash
 cd ~/.zettelkasten/<target>
 git init -b main
 git add .gitignore README.md notes/permanent notes/structure
 
-# 门禁 1：fail-closed，暂存区为空或含任何 .zk/ 路径均失败
-staged=$(git -c core.quotepath=false diff --cached --name-only)
-test -n "$staged" && ! printf '%s\n' "$staged" | grep -qE '(^|/)\.zk/' \
-  && echo "OK: staged non-empty and zero .zk files"
+SECRET_PATTERN='(["'\'']?(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|密码|口令|密钥|秘钥|私钥|令牌)["'\'']?\s*[:=：]|AKIA[0-9A-Z]{16}|AKID[0-9A-Za-z]{16,}|LTAI[0-9A-Za-z]{12,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]+|xox[baprs]-[0-9A-Za-z-]+|sk-[0-9A-Za-z]{20,}|sk_(live|test)_[0-9A-Za-z]{16,}|eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}|BEGIN [A-Z ]*PRIVATE KEY|Bearer [0-9A-Za-z._-]{20,}|[?&](key|token|secret|api_key)=|[a-z][a-z0-9+.-]*://[^/\s:@]*:[^\s@]+@|(^|[^0-9.])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})([^0-9.]|$)|(^|[^A-Za-z0-9-])[a-z0-9-]+\.(internal|local|corp|lan)([^A-Za-z0-9-]|$)|/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:[/\\]Users[/\\])'
 
-# 门禁 2：对全部待提交文件（含 README.md，-z + xargs -0 兼容中文名与空格）重跑 3.1 脱敏正则复扫
-# 退出码 1 且无任何输出表示 0 命中通过；退出码 0 表示检出敏感内容须立即脱敏再重扫
-git -c core.quotepath=false diff --cached --name-only -z | xargs -0 rg --no-ignore --hidden -n -i \
-  '(["'\'']?(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|密码|口令|密钥|秘钥|私钥|令牌)["'\'']?\s*[:=：]|AKIA[0-9A-Z]{16}|AKID[0-9A-Za-z]{16,}|LTAI[0-9A-Za-z]{12,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]+|xox[baprs]-[0-9A-Za-z-]+|sk-[0-9A-Za-z]{20,}|sk_(live|test)_[0-9A-Za-z]{16,}|eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}|BEGIN [A-Z ]*PRIVATE KEY|Bearer [0-9A-Za-z._-]{20,}|[?&](key|token|secret|api_key)=|[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@|\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b|\b[a-z0-9-]+\.(internal|local|corp|lan)\b|/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\)'
+# 门禁 1 + 门禁 2（bash 串行执行，任一失败返回非 0 并中止）
+check_staged_gates() {
+  local staged hit=0 scanned=0 p git_rc rg_rc
+  local -a ps
+  staged=$(git -c core.quotepath=false diff --cached --name-only)
+  if [ -z "$staged" ] || printf '%s\n' "$staged" | grep -qE '(^|/)\.zk/'; then
+    echo "FAIL: 门禁 1 未通过（暂存区为空或包含 .zk/ 文件）" >&2
+    return 1
+  fi
+  echo "OK: 门禁 1 通过（暂存区非空且零 .zk/）"
+
+  while IFS= read -r -d '' p; do
+    scanned=$((scanned + 1))
+    git show ":$p" | rg -n -i "$SECRET_PATTERN"
+    ps=("${PIPESTATUS[@]}")
+    git_rc=${ps[0]}
+    rg_rc=${ps[1]}
+    if [ "$git_rc" -ne 0 ]; then
+      echo "FAIL: 读取暂存对象失败 ($git_rc) -> $p" >&2; hit=1
+    elif [ "$rg_rc" -eq 0 ]; then
+      echo "FAIL: 暂存区 blob 命中敏感内容 -> $p" >&2; hit=1
+    elif [ "$rg_rc" -ge 2 ]; then
+      echo "FAIL: rg 扫描出错 ($rg_rc) -> $p" >&2; hit=1
+    fi
+  done < <(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR -z)
+
+  if [ "$scanned" -eq 0 ] || [ "$hit" -ne 0 ]; then
+    echo "FAIL: 门禁 2 未通过（脱敏改写后须重新 git add 再重跑门禁）" >&2
+    return 1
+  fi
+  echo "OK: 门禁 2 通过（已扫描 ${scanned} 个暂存区 blob，零敏感命中）"
+}
+
+check_staged_gates
 ```
 
-两道门禁均通过后（门禁 1 打印 OK 且 exit 0，门禁 2 无命中），再执行首次 commit 与推送至远端 Git 仓库。
+两道门禁均通过（`check_staged_gates` 退出码为 0）后再执行 `git commit`（**禁止加 `-a`**，避免把未审工作区变动带入提交）并推送到远端 Git 仓库；若门禁 2 命中敏感内容，脱敏修改工作区文件后**必须重新 `git add` 刷新暂存区**并再次跑通 `check_staged_gates` 后再提交。
 
 ### 4.3 自动同步闭环（`jfox git-sync`，需 `jfox >= 1.23.0`）
 
@@ -286,9 +317,10 @@ git -c core.quotepath=false diff --cached --name-only -z | xargs -0 rg --no-igno
 #    仅提交白名单路径（默认 notes/），绝不扫描其他私密库；根目录 README.md / .gitignore 仍手工提交
 jfox git-sync enable <target> --json
 
-# 2. 消费侧（辅机 / 协作者 / 交接后切只读挂载的本机）：开启只读挂载定时自动 mount sync
-#    --interval 设置的是全部挂载共享的全局周期（mount_sync.interval_minutes），非单挂载周期
-jfox git-sync mount enable --interval 15 --json
+# 2. 消费侧（辅机 / 协作者 / 交接后切只读挂载的本机）：开启只读挂载定时自动 mount sync（保留现有全局周期）
+jfox git-sync mount enable --json
+#    按需调整全部挂载共享的全局周期（会覆盖全局 mount_sync.interval_minutes，须经用户确认）：
+# jfox git-sync mount enable --interval 15 --json
 #    单挂载覆盖（--name）仅支持覆写开关与 --pull/--no-pull（不带 --pull/--no-pull 会重置该挂载的 pull 覆盖为默认）：
 # jfox git-sync mount enable --name <mount_name> --pull --json
 
