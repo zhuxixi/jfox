@@ -16,18 +16,74 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
-# pytest -ra 汇总行形如：FAILED <nodeid> - <reason>
-_FAILED_RE = re.compile(r"^FAILED\s+(\S+?)(?:\s+-\s+|$)", re.MULTILINE)
+# pytest -ra 汇总行形如：
+#   FAILED <nodeid> - <reason>
+#   ERROR <nodeid> - <reason>  （setup/teardown 崩溃，#617/#683）
+# 严格要求单空格分隔，并对参数化括号段 [...] 放行空格与连字符；
+# ERROR 行额外要求 nodeid 含 .py，避免误匹配捕获日志里的 "ERROR    jfox.xxx" 行。
+_FAILED_LINE_RE = re.compile(
+    r"^(?:FAILED ([^\s\[]+(?:\[[^\]]*\])?)|"
+    r"ERROR ([^\s\[]+?\.py(?:::[^\s\[]+(?:\[[^\]]*\])?)?))(?:\s+-\s+|\s*$)",
+    re.MULTILINE,
+)
+
+# traceback 段落起止标记（兼容同时出现 ==== ERRORS ==== 与 ==== FAILURES ====）
+_SECTION_START_RE = re.compile(r"^=+\s+(?:ERRORS|FAILURES)\s+=+\s*$")
+_SUMMARY_START_RE = re.compile(r"^=+\s+short test summary info\s+=+\s*$")
 
 
 def extract_failures(pytest_output: str) -> list[str]:
-    """从 pytest 输出提取失败的 test nodeid（去重、保持出现顺序）。"""
+    """从 pytest 输出提取失败/错误（FAILED/ERROR）的 test nodeid（去重、保持出现顺序）。"""
     seen: list[str] = []
-    for m in _FAILED_RE.finditer(pytest_output):
-        nodeid = m.group(1).strip()
+    for m in _FAILED_LINE_RE.finditer(pytest_output):
+        nodeid = (m.group(1) or m.group(2) or "").strip()
         if nodeid and nodeid not in seen:
             seen.append(nodeid)
     return seen
+
+
+def extract_failure_lines(pytest_output: str, limit: int = 10) -> list[str]:
+    """提取前 limit 条 FAILED/ERROR 汇总原文行，用于 GitHub Issue 摘要展示。"""
+    if limit <= 0:
+        return []
+    lines: list[str] = []
+    for raw_line in pytest_output.splitlines():
+        if _FAILED_LINE_RE.match(raw_line):
+            lines.append(raw_line)
+            if len(lines) >= limit:
+                break
+    return lines
+
+
+def extract_traceback_excerpt(
+    pytest_output: str, max_lines: int = 200, max_bytes: int = 8192
+) -> str:
+    """提取 ERRORS / FAILURES 到 short test summary info 之间的 traceback 摘要。
+
+    同时覆盖仅有 ==== ERRORS ====（如 fixture setup/teardown 报错）、仅有 ==== FAILURES ====、
+    以及两者并存的 pytest 输出，并按行数与 UTF-8 字节数双重安全截断。
+    """
+    if max_lines <= 0 or max_bytes <= 0:
+        return ""
+    captured: list[str] = []
+    in_section = False
+    for line in pytest_output.splitlines():
+        if not in_section:
+            if _SECTION_START_RE.match(line):
+                in_section = True
+                captured.append(line)
+        else:
+            captured.append(line)
+            if _SUMMARY_START_RE.match(line):
+                break
+        if len(captured) >= max_lines:
+            break
+
+    text = "\n".join(captured)
+    encoded = text.encode("utf-8")
+    if len(encoded) > max_bytes:
+        text = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return text
 
 
 def compute_signature(failures: list[str], top_n: int = 10) -> str:
@@ -90,7 +146,8 @@ def _cli() -> int:
     """供 bash 脚本调用的 CLI。用法见各分支 stderr --help。"""
     if len(sys.argv) < 2:
         print(
-            "usage: nightly_test_helpers.py {check-backup|signature|decide|check-embed-env} ...",
+            "usage: nightly_test_helpers.py "
+            "{check-backup|signature|failure-lines|traceback|decide|check-embed-env} ...",
             file=sys.stderr,
         )
         return 2
@@ -105,6 +162,21 @@ def _cli() -> int:
         sig = compute_signature(failures)
         first = failures[0] if failures else "(none)"
         print(f"{sig}\t{first}\t{len(failures)}")
+        return 0
+    if cmd == "failure-lines":
+        limit = int(sys.argv[2]) if len(sys.argv) >= 3 else 10
+        lines = extract_failure_lines(sys.stdin.read(), limit=limit)
+        if lines:
+            print("\n".join(lines))
+        return 0
+    if cmd == "traceback":
+        max_lines = int(sys.argv[2]) if len(sys.argv) >= 3 else 200
+        max_bytes = int(sys.argv[3]) if len(sys.argv) >= 4 else 8192
+        excerpt = extract_traceback_excerpt(
+            sys.stdin.read(), max_lines=max_lines, max_bytes=max_bytes
+        )
+        if excerpt:
+            print(excerpt)
         return 0
     if cmd == "decide":
         # argv[2] = signature；stdin = gh issue list --json number,title 的 JSON 数组

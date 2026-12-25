@@ -1693,18 +1693,31 @@ def _warn_dimension_change(new_model: str):
     """切换 embedding 模型时警告用户重建索引"""
     if new_model == "auto":
         return  # auto 模式不需要警告
+    client = None
     try:
         import chromadb  # type: ignore[import-not-found]
+        from chromadb.config import Settings  # type: ignore[import-not-found]
 
         chroma_path = config.chroma_dir
         if not chroma_path.exists():
             return
-        client = chromadb.PersistentClient(path=str(chroma_path))
+        # Settings 与 VectorStore.init 保持一致，避免同路径重复打开报 settings 冲突（#442/#683）
+        client = chromadb.PersistentClient(
+            path=str(chroma_path),
+            settings=Settings(anonymized_telemetry=False, allow_reset=True),
+        )
         collection = client.get_collection("notes")
         if collection.count() == 0:
             return  # 空索引，无需警告
     except Exception:
         return
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
 
     # 有已有索引 + 换了模型 = 需要重建
     console.print(

@@ -318,6 +318,91 @@ def pytest_collection_modifyitems(config, items):
                 item.add_marker(pytest.mark.bulk)
 
 
+def _release_leaked_chroma_systems(
+    systems_map: dict,
+    refcount_map: dict,
+    refcount_lock,
+    before_keys: set,
+) -> int:
+    """释放当前测试期间新增且尚未关闭的 ChromaDB SharedSystemClient 实例（#683）。
+
+    ChromaDB 1.5.x 的 SharedSystemClient 会按路径强引用缓存底层 Rust System，
+    每个未关闭实例占用约 6 个 FD；clear_system_cache() 仅清空字典不调 system.stop()，
+    必须 pop 出新增键后显式 stop() 才能回收句柄。仅清理 before_keys 之外的新增键，
+    避免误伤 session/module 级 fixture。
+    """
+    to_stop = []
+    if refcount_lock is not None:
+        with refcount_lock:
+            added_keys = [k for k in list(systems_map.keys()) if k not in before_keys]
+            for key in added_keys:
+                system = systems_map.pop(key, None)
+                refcount_map.pop(key, None)
+                if system is not None:
+                    to_stop.append(system)
+    else:
+        added_keys = [k for k in list(systems_map.keys()) if k not in before_keys]
+        for key in added_keys:
+            system = systems_map.pop(key, None)
+            refcount_map.pop(key, None)
+            if system is not None:
+                to_stop.append(system)
+
+    if not to_stop:
+        return 0
+
+    stopped = 0
+    for system in to_stop:
+        stop_fn = getattr(system, "stop", None)
+        if callable(stop_fn):
+            try:
+                stop_fn()
+            except Exception:  # noqa: BLE001 - best-effort cleanup in test teardown
+                pass
+        stopped += 1
+    return stopped
+
+
+def _snapshot_chroma_system_keys() -> set:
+    """惰性读取已导入的 SharedSystemClient 缓存键，绝不主动 import chromadb。"""
+    mod = sys.modules.get("chromadb.api.shared_system_client")
+    if mod is None:
+        return set()
+    cls = getattr(mod, "SharedSystemClient", None)
+    systems_map = getattr(cls, "_identifier_to_system", None)
+    if not isinstance(systems_map, dict):
+        return set()
+    return set(systems_map.keys())
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_chroma_handles():
+    """测试结束后释放全局 VectorStore 单例与本次测试新增的未关闭 Chroma 系统（#683）。"""
+    before_keys = _snapshot_chroma_system_keys()
+    yield
+
+    # 1. 若测试期间已导入 jfox.vector_store，先通过正常路径关闭全局单例
+    vs_mod = sys.modules.get("jfox.vector_store")
+    if vs_mod is not None:
+        reset_fn = getattr(vs_mod, "reset_vector_store", None)
+        if callable(reset_fn):
+            try:
+                reset_fn()
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+
+    # 2. 兜底回收直接构造 VectorStore / PersistentClient 但未显式 close() 的新增系统
+    chroma_mod = sys.modules.get("chromadb.api.shared_system_client")
+    if chroma_mod is None:
+        return
+    cls = getattr(chroma_mod, "SharedSystemClient", None)
+    systems_map = getattr(cls, "_identifier_to_system", None)
+    refcount_map = getattr(cls, "_identifier_to_refcount", None)
+    refcount_lock = getattr(cls, "_refcount_lock", None)
+    if isinstance(systems_map, dict) and isinstance(refcount_map, dict):
+        _release_leaked_chroma_systems(systems_map, refcount_map, refcount_lock, before_keys)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _cleanup_test_root(request):
     """会话结束时清理测试 KB 根目录和全局配置中的残留注册"""

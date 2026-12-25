@@ -60,6 +60,7 @@ def check_dimension_mismatch() -> Optional[DimensionMismatchReport]:
         return None
 
     for kb in kbs:
+        c = None
         try:
             chroma_path = Path(kb.path).expanduser() / ".zk" / "chroma_db"
             if not chroma_path.exists():
@@ -85,6 +86,13 @@ def check_dimension_mismatch() -> Optional[DimensionMismatchReport]:
             # Single-KB failure must not block the rest
             logger.debug(f"migration check skipped KB {kb.name}: {e}")
             continue
+        finally:
+            close_fn = getattr(c, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as close_exc:  # noqa: BLE001 - best-effort cleanup
+                    logger.debug(f"migration check close failed for KB {kb.name}: {close_exc}")
         if kb_dim != model_dim:
             report.affected_kbs.append(kb.name)
             report.kb_dimensions[kb.name] = kb_dim
