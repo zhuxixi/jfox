@@ -179,7 +179,7 @@ jfox index verify --kb <source> --json
 
 ```bash
 rg --no-ignore --hidden -n -i \
-  '(["'\'']?(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|密码|口令|密钥|秘钥|私钥|令牌)["'\'']?\s*[:=：]|AKIA[0-9A-Z]{16}|AKID[0-9A-Za-z]{16,}|LTAI[0-9A-Za-z]{12,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]+|xox[baprs]-[0-9A-Za-z-]+|sk-[0-9A-Za-z]{20,}|sk_(live|test)_[0-9A-Za-z]{16,}|eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}|BEGIN [A-Z ]*PRIVATE KEY|Bearer [0-9A-Za-z._-]{20,}|[?&](key|token|secret|api_key)=|[a-z][a-z0-9+.-]*://[^/\s:@]*:[^\s@]+@|(^|[^0-9.])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})([^0-9.]|$)|(^|[^A-Za-z0-9-])[a-z0-9-]+\.(internal|local|corp|lan)([^A-Za-z0-9-]|$)|/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:[/\\]Users[/\\])' \
+  '(["'\'']?(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|密码|口令|密钥|秘钥|私钥|令牌)["'\'']?\s*[:=：]|AKIA[0-9A-Z]{16}|AKID[0-9A-Za-z]{16,}|LTAI[0-9A-Za-z]{12,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]+|xox[baprs]-[0-9A-Za-z-]+|sk-[0-9A-Za-z]{20,}|sk_(live|test)_[0-9A-Za-z]{16,}|eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}|BEGIN [A-Z ]*PRIVATE KEY|Bearer [0-9A-Za-z._-]{20,}|[?&](key|token|secret|api_key)=|[a-z][a-z0-9+.-]*://[^/\s:@]*:[^\s@]+@|(^|[^0-9.])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})([^0-9.]|\.[^0-9]|\.$|$)|(^|[^A-Za-z0-9-])[a-z0-9-]+\.(internal|local|corp|lan)([^A-Za-z0-9-]|$)|/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:[/\\]Users[/\\])' \
   ~/.zettelkasten/<target>/notes/
 ```
 
@@ -254,24 +254,25 @@ jfox mount sync <mount_name> --json
 ```
 
 - **主写权交接步骤**（如需将 `<target>` 交由他人主写）：
-  1. 原主写端推送最终提交并移交远端仓库写权限；
+  1. 原主写端推送最终提交并核验零未提交/未推送残留（确认 `git -C ~/.zettelkasten/<target> status --porcelain` 与 `git -C ~/.zettelkasten/<target> log --oneline origin/main..HEAD` 均为空），然后移交远端仓库写权限；
   2. 若原机器已按 4.3 开启过发布侧自动同步，先执行 `jfox git-sync disable <target> --json`（防止后续同名只读挂载触发后台循环持续报 `kb_readonly`）；
-  3. 确认已有阶段 2 `tar.gz` 备份后，优先用 `jfox kb remove <target> --force --json` 注销并清理原本地可写目录（若仅执行 `jfox kb remove <target> --json` 注销注册表，须先将旧目录 `~/.zettelkasten/<target>/` 改名移出 `~/.zettelkasten/` 归档，避免残留本地 `.git/` 与旧笔记）；
+  3. 先为当前 `<target>` 生成拆分后完整备份（`tar -czf ~/.jfox-backup/post-split-<target>-$(date +%Y%m%d-%H%M%S).tar.gz -C ~/.zettelkasten <target>`，阶段 2 备份不包含 `<target>` 的后期改动）；优先走可逆退场——运行 `jfox kb remove <target> --json` 仅注销注册表并将旧目录 `~/.zettelkasten/<target>` 移至 `~/.jfox-backup/` 归档（或经用户明确确认且上述 `<target>` 备份可读后，用 `jfox kb remove <target> --force --json` 注销并删除）；无论选哪种方式，均须执行 `test ! -e ~/.zettelkasten/<target>` 确认原目录已清离，避免 `rmtree` 静默失败留下残留 `.git/` 与旧笔记；
   4. 在本机改用 `jfox mount add <target> <git_url> --branch main --json` 切回只读挂载。
 
 ### 4.2 初始化 Git、非空与零 `.zk/` 暂存门禁及首推
 
-确认 `.gitignore` 与 `README.md` 已就位后初始化仓库、暂存，并**串行通过两道 fail-closed 暂存门禁**（① 暂存区非空且零 `.zk/`，失败即终止；② 直接读取暂存区 blob `git show ":$p"` 复扫敏感信息，防止改完工作区却忘重新 `git add` 导致旧暂存对象漏网）：
+确认 `.gitignore` 与 `README.md` 已就位后初始化仓库、暂存，并**串行通过两道 fail-closed 暂存门禁**（① 暂存区非空且零 `.zk/`，失败即终止；② 直接读取暂存区 blob `git show ":$p"` 复扫敏感信息，防止改完工作区却忘重新 `git add` 导致旧暂存对象漏网，且屏蔽 `rg` stdout 避免敏感原文回显进终端或 Agent transcript）：
 
 ```bash
 cd ~/.zettelkasten/<target>
 git init -b main
 git add .gitignore README.md notes/permanent notes/structure
 
-SECRET_PATTERN='(["'\'']?(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|密码|口令|密钥|秘钥|私钥|令牌)["'\'']?\s*[:=：]|AKIA[0-9A-Z]{16}|AKID[0-9A-Za-z]{16,}|LTAI[0-9A-Za-z]{12,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]+|xox[baprs]-[0-9A-Za-z-]+|sk-[0-9A-Za-z]{20,}|sk_(live|test)_[0-9A-Za-z]{16,}|eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}|BEGIN [A-Z ]*PRIVATE KEY|Bearer [0-9A-Za-z._-]{20,}|[?&](key|token|secret|api_key)=|[a-z][a-z0-9+.-]*://[^/\s:@]*:[^\s@]+@|(^|[^0-9.])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})([^0-9.]|$)|(^|[^A-Za-z0-9-])[a-z0-9-]+\.(internal|local|corp|lan)([^A-Za-z0-9-]|$)|/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:[/\\]Users[/\\])'
+SECRET_PATTERN='(["'\'']?(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|密码|口令|密钥|秘钥|私钥|令牌)["'\'']?\s*[:=：]|AKIA[0-9A-Z]{16}|AKID[0-9A-Za-z]{16,}|LTAI[0-9A-Za-z]{12,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]+|xox[baprs]-[0-9A-Za-z-]+|sk-[0-9A-Za-z]{20,}|sk_(live|test)_[0-9A-Za-z]{16,}|eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}|BEGIN [A-Z ]*PRIVATE KEY|Bearer [0-9A-Za-z._-]{20,}|[?&](key|token|secret|api_key)=|[a-z][a-z0-9+.-]*://[^/\s:@]*:[^\s@]+@|(^|[^0-9.])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})([^0-9.]|\.[^0-9]|\.$|$)|(^|[^A-Za-z0-9-])[a-z0-9-]+\.(internal|local|corp|lan)([^A-Za-z0-9-]|$)|/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:[/\\]Users[/\\])'
 
-# 门禁 1 + 门禁 2（bash 串行执行，任一失败返回非 0 并中止）
+# 门禁 1 + 门禁 2（须在 bash 中执行，任一失败返回非 0 并中止）
 check_staged_gates() {
+  [ -n "${BASH_VERSION:-}" ] || { echo "FAIL: check_staged_gates 须在 bash 中执行" >&2; return 1; }
   local staged hit=0 scanned=0 p git_rc rg_rc
   local -a ps
   staged=$(git -c core.quotepath=false diff --cached --name-only)
@@ -283,18 +284,19 @@ check_staged_gates() {
 
   while IFS= read -r -d '' p; do
     scanned=$((scanned + 1))
-    git show ":$p" | rg -n -i "$SECRET_PATTERN"
+    # 重定向 stdout 至 /dev/null 避免敏感原文进入终端/transcript；勿用 -q 防 git show 收 SIGPIPE(141)
+    git show ":$p" | rg -n -i "$SECRET_PATTERN" > /dev/null
     ps=("${PIPESTATUS[@]}")
-    git_rc=${ps[0]}
-    rg_rc=${ps[1]}
-    if [ "$git_rc" -ne 0 ]; then
-      echo "FAIL: 读取暂存对象失败 ($git_rc) -> $p" >&2; hit=1
+    git_rc=${ps[0]:-}
+    rg_rc=${ps[1]:-}
+    if [ -z "$git_rc" ] || [ -z "$rg_rc" ] || [ "$git_rc" -ne 0 ]; then
+      echo "FAIL: 读取暂存对象失败 (git=${git_rc:-empty}, rg=${rg_rc:-empty}) -> $p" >&2; hit=1
     elif [ "$rg_rc" -eq 0 ]; then
-      echo "FAIL: 暂存区 blob 命中敏感内容 -> $p" >&2; hit=1
+      echo "FAIL: 暂存区 blob 命中敏感内容（不回显原文，请按 §3.1 定位脱敏）-> $p" >&2; hit=1
     elif [ "$rg_rc" -ge 2 ]; then
       echo "FAIL: rg 扫描出错 ($rg_rc) -> $p" >&2; hit=1
     fi
-  done < <(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR -z)
+  done < <(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMRT -z)
 
   if [ "$scanned" -eq 0 ] || [ "$hit" -ne 0 ]; then
     echo "FAIL: 门禁 2 未通过（脱敏改写后须重新 git add 再重跑门禁）" >&2
