@@ -253,11 +253,36 @@ jfox mount add <mount_name> <git_url> --branch main --json
 jfox mount sync <mount_name> --json
 ```
 
-- **主写权交接步骤**（如需将 `<target>` 交由他人主写）：
-  1. 原主写端推送最终提交并核验零未提交/未推送残留（确认 `git -C ~/.zettelkasten/<target> status --porcelain` 与 `git -C ~/.zettelkasten/<target> log --oneline origin/main..HEAD` 均为空），然后移交远端仓库写权限；
-  2. 若原机器已按 4.3 开启过发布侧自动同步，先执行 `jfox git-sync disable <target> --json`（防止后续同名只读挂载触发后台循环持续报 `kb_readonly`）；
-  3. 先为当前 `<target>` 生成拆分后完整备份（`tar -czf ~/.jfox-backup/post-split-<target>-$(date +%Y%m%d-%H%M%S).tar.gz -C ~/.zettelkasten <target>`，阶段 2 备份不包含 `<target>` 的后期改动）；优先走可逆退场——运行 `jfox kb remove <target> --json` 仅注销注册表并将旧目录 `~/.zettelkasten/<target>` 移至 `~/.jfox-backup/` 归档（或经用户明确确认且上述 `<target>` 备份可读后，用 `jfox kb remove <target> --force --json` 注销并删除）；无论选哪种方式，均须执行 `test ! -e ~/.zettelkasten/<target>` 确认原目录已清离，避免 `rmtree` 静默失败留下残留 `.git/` 与旧笔记；
-  4. 在本机改用 `jfox mount add <target> <git_url> --branch main --json` 切回只读挂载。
+- **主写权交接步骤（可选）**：如需将 `<target>` 交由他人主写，按以下 4 步顺序收口：
+
+**步骤 1（冲刷并停发布同步、盘点忽略文件、推最终提交并以退出码核验零残留）**：
+
+1. 若本机曾按 4.3 开启发布侧自动同步，先执行 `jfox git-sync run --kb <target> --json` 冲刷防抖窗口内的待推改动，再执行 `jfox git-sync disable <target> --json` 关闭循环（避免后续同名只读挂载持续报 `kb_readonly`，也防止核验期间后台并发改动）。
+2. 执行 `git -C ~/.zettelkasten/<target> status --porcelain --ignored=matching` 盘点 `notes/` 下被 `.gitignore` 忽略的非空目录，经用户逐项确认仅留本地归档或按需提交。
+3. 推送最终提交至远端（默认远端为 `origin`、分支为 `main`，不同时替换为实际 `<remote>/<branch>`），然后以**退出码为 0** 核验远端引用存在、`HEAD` 与 `origin/main` 一致且工作区干净（任一步返回非 0 立即中止，切勿仅凭空输出判定通过）：
+
+```bash
+head_sha=$(git -C ~/.zettelkasten/<target> rev-parse --verify HEAD) \
+  && remote_sha=$(git -C ~/.zettelkasten/<target> rev-parse --verify origin/main) \
+  && [ "$head_sha" = "$remote_sha" ] \
+  && status_out=$(git -C ~/.zettelkasten/<target> status --porcelain) \
+  && [ -z "$status_out" ]
+```
+
+确认退出码为 0 后再移交远端仓库写权限。
+
+**步骤 2（记录原库元数据、停 daemon 释句柄并备份 `<target>`）**：先运行 `jfox kb list --json` 记录 `<target>` 的 `searchable` 与 `description`；若本机正在运行 daemon，执行 `jfox daemon stop` 释放 `<target>` 的 ChromaDB/SQLite 句柄；随后为当前 `<target>` 生成独立备份并校验归档完整（阶段 2 备份不含 `<target>` 后期改动；校验勿用 `| head` 掩盖 `tar` 失败退出码，命令返回非 0 立即中止）：
+
+```bash
+mkdir -p ~/.jfox-backup \
+  && B=~/.jfox-backup/post-split-<target>-$(date +%Y%m%d-%H%M%S).tar.gz \
+  && tar -czf "$B" -C ~/.zettelkasten <target> \
+  && tar -tzf "$B" >/dev/null
+```
+
+**步骤 3（注销并清离旧目录，核验 `test ! -e`）**：优先走可逆退场——运行 `jfox kb remove <target> --json` 仅注销注册表，再把旧目录移出归档（`mv ~/.zettelkasten/<target> ~/.jfox-backup/retired-<target>-$(date +%Y%m%d-%H%M%S)`）；仅在经用户明确确认且步骤 2 备份退出码为 0 后，才改用 `jfox kb remove <target> --force --json` 注销并删除。无论选哪种方式，均须执行 `test ! -e ~/.zettelkasten/<target>` 确认原目录已清离；若 `test ! -e` 失败，确认已执行 `jfox daemon stop` 后手动移走该目录并复核通过，禁止带残留目录进入步骤 4。
+
+**步骤 4（按原状态恢复 daemon 并切回只读挂载）**：若步骤 2 停过 daemon，先执行 `jfox daemon restart` 恢复干净的常驻服务（避免缓存旧可写路径引擎）；再按步骤 2 记录的元数据切回只读挂载：`jfox mount add <target> <git_url> --branch main --desc "<原描述>" --json`（若原 `searchable` 为 `false`，同步追加 `--no-default-search`）。
 
 ### 4.2 初始化 Git、非空与零 `.zk/` 暂存门禁及首推
 
@@ -308,7 +333,7 @@ check_staged_gates() {
 check_staged_gates
 ```
 
-两道门禁均通过（`check_staged_gates` 退出码为 0）后再执行 `git commit`（**禁止加 `-a`**，避免把未审工作区变动带入提交）并推送到远端 Git 仓库；若门禁 2 命中敏感内容，脱敏修改工作区文件后**必须重新 `git add` 刷新暂存区**并再次跑通 `check_staged_gates` 后再提交。
+两道门禁均通过（`check_staged_gates` 退出码为 0）后再执行 `git commit`（**禁止加 `-a`**，避免把未审工作区变动带入提交），配置远端 `git remote add origin <git_url>` 并首次 `git push -u origin main` 推送到远端 Git 仓库；若门禁 2 命中敏感内容，脱敏修改工作区文件后**必须重新 `git add` 刷新暂存区**并再次跑通 `check_staged_gates` 后再提交。
 
 ### 4.3 自动同步闭环（`jfox git-sync`，需 `jfox >= 1.23.0`）
 
