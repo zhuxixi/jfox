@@ -2,6 +2,20 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
+## [1.23.0] - 2026-12-25
+
+### Features
+
+- **daemon**: support periodic Git auto-sync and read-only mount auto-sync (#702) (#703)
+- **plugin**: mount static JFox global rules on Antigravity and Pi (#695) (#699)
+- **skill**: add explicit multi-kb routing to jfox-session-to-permanent (#698)
+
+### Changes
+
+- **plugins**: remove obsolete cc-plugin, kimi-plugin, and kimi-cli mirrors (#697)
+
+[1.23.0]: https://github.com/zhuxixi/jfox/compare/v1.22.0...v1.23.0
+
 ## [1.22.0] - 2026-12-22
 
 ### Features
