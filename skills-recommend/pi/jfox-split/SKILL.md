@@ -255,23 +255,23 @@ jfox mount sync <mount_name> --json
 
 - **主写权交接步骤（可选）**：如需将 `<target>` 交由他人主写，按以下 4 步顺序收口：
 
-**步骤 1（冲刷并停发布同步、盘点忽略文件、推最终提交并以退出码核验零残留）**：
+**步骤 1（冲刷并停发布同步、盘点忽略文件、过门禁推最终提交并以退出码核验零残留）**：
 
-1. 若本机曾按 4.3 开启发布侧自动同步，先执行 `jfox git-sync run --kb <target> --json` 冲刷防抖窗口内的待推改动，再执行 `jfox git-sync disable <target> --json` 关闭循环（避免后续同名只读挂载持续报 `kb_readonly`，也防止核验期间后台并发改动）。
-2. 执行 `git -C ~/.zettelkasten/<target> status --porcelain --ignored=matching` 盘点 `notes/` 下被 `.gitignore` 忽略的非空目录，经用户逐项确认仅留本地归档或按需提交。
-3. 推送最终提交至远端（默认远端为 `origin`、分支为 `main`，不同时替换为实际 `<remote>/<branch>`），然后以**退出码为 0** 核验远端引用存在、`HEAD` 与 `origin/main` 一致且工作区干净（任一步返回非 0 立即中止，切勿仅凭空输出判定通过）：
+1. 若本机曾按 4.3 开启发布侧自动同步，先执行 `jfox git-sync run --kb <target> --json` 冲刷防抖窗口内的待推改动，再执行 `jfox git-sync disable <target> --json` 关闭循环（避免后续同名只读挂载持续报 `kb_readonly`，也防止核验期间后台并发改动；注意 `jfox git-sync run` 仅做路径白名单冲刷，**不替代**下方内容脱敏门禁）。
+2. 执行 `git -C ~/.zettelkasten/<target> status --porcelain --ignored=matching` 盘点 `notes/` 下被 `.gitignore` 忽略的非空目录，经用户逐项确认仅留本地归档或取消忽略后按需提交。
+3. 任何拟纳入最终提交的改动（含取消忽略后的文件），必须先 `git add`、按 §3.1 复扫脱敏并跑通 §4.2 的 `check_staged_gates`（退出码为 0），再执行 `git commit`（禁加 `-a`）与推送至远端（默认远端为 `origin`、分支为 `main`，不同时替换为实际 `<remote>/<branch>`）。随后以**退出码为 0** 核验远端引用存在、`HEAD` 与 `origin/main` 一致且工作区无未提交或未跟踪文件（任一步返回非 0 立即中止，切勿仅凭空输出判定通过）：
 
 ```bash
 head_sha=$(git -C ~/.zettelkasten/<target> rev-parse --verify HEAD) \
   && remote_sha=$(git -C ~/.zettelkasten/<target> rev-parse --verify origin/main) \
   && [ "$head_sha" = "$remote_sha" ] \
-  && status_out=$(git -C ~/.zettelkasten/<target> status --porcelain) \
+  && status_out=$(git -C ~/.zettelkasten/<target> status --porcelain --untracked-files=all) \
   && [ -z "$status_out" ]
 ```
 
 确认退出码为 0 后再移交远端仓库写权限。
 
-**步骤 2（记录原库元数据、停 daemon 释句柄并备份 `<target>`）**：先运行 `jfox kb list --json` 记录 `<target>` 的 `searchable` 与 `description`；若本机正在运行 daemon，执行 `jfox daemon stop` 释放 `<target>` 的 ChromaDB/SQLite 句柄；随后为当前 `<target>` 生成独立备份并校验归档完整（阶段 2 备份不含 `<target>` 后期改动；校验勿用 `| head` 掩盖 `tar` 失败退出码，命令返回非 0 立即中止）：
+**步骤 2（记录原库元数据、停 daemon 释句柄并备份 `<target>`）**：先从 `~/.zk_config.json` 的 `knowledge_bases.<target>.searchable` 读取并记录原开关（键缺省视为 `true`，因 `jfox kb list --json` 不输出该字段），并从 `jfox kb list --json` 记录 `description`；若本机正在运行 daemon，执行 `jfox daemon stop` 释放 `<target>` 的 ChromaDB/SQLite 句柄；随后为当前 `<target>` 生成独立备份并校验归档完整（阶段 2 备份不含 `<target>` 后期改动；校验勿用 `| head` 掩盖 `tar` 失败退出码，命令返回非 0 立即中止）：
 
 ```bash
 mkdir -p ~/.jfox-backup \
@@ -280,7 +280,7 @@ mkdir -p ~/.jfox-backup \
   && tar -tzf "$B" >/dev/null
 ```
 
-**步骤 3（注销并清离旧目录，核验 `test ! -e`）**：优先走可逆退场——运行 `jfox kb remove <target> --json` 仅注销注册表，再把旧目录移出归档（`mv ~/.zettelkasten/<target> ~/.jfox-backup/retired-<target>-$(date +%Y%m%d-%H%M%S)`）；仅在经用户明确确认且步骤 2 备份退出码为 0 后，才改用 `jfox kb remove <target> --force --json` 注销并删除。无论选哪种方式，均须执行 `test ! -e ~/.zettelkasten/<target>` 确认原目录已清离；若 `test ! -e` 失败，确认已执行 `jfox daemon stop` 后手动移走该目录并复核通过，禁止带残留目录进入步骤 4。
+**步骤 3（注销并清离旧目录，核验 `test ! -e`）**：优先走可逆退场——用 `&&` 串联，确认 `jfox kb remove <target> --json` 退出码为 0 后再移走旧目录（失败立即中止，不得移目录或进入步骤 4）：`jfox kb remove <target> --json && mv ~/.zettelkasten/<target> ~/.jfox-backup/retired-<target>-$(date +%Y%m%d-%H%M%S)`；仅在经用户明确确认且步骤 2 备份退出码为 0 后，才改用 `jfox kb remove <target> --force --json` 注销并删除。无论选哪种方式，均须执行 `test ! -e ~/.zettelkasten/<target>` 确认原目录已清离；若 `test ! -e` 失败，确认已执行 `jfox daemon stop` 后手动移走该目录并复核通过，禁止带残留目录进入步骤 4。
 
 **步骤 4（按原状态恢复 daemon 并切回只读挂载）**：若步骤 2 停过 daemon，先执行 `jfox daemon restart` 恢复干净的常驻服务（避免缓存旧可写路径引擎）；再按步骤 2 记录的元数据切回只读挂载：`jfox mount add <target> <git_url> --branch main --desc "<原描述>" --json`（若原 `searchable` 为 `false`，同步追加 `--no-default-search`）。
 
