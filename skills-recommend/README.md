@@ -6,7 +6,7 @@
 
 ```
 skills-recommend/
-└── pi/                   # Pi 与 Antigravity 共用 SKILL.md 集（13 个 skill）
+└── pi/                   # Pi 与 Antigravity 共用 SKILL.md 集（14 个 skill）
     ├── jfox-bookshelf/
     ├── jfox-ci/
     ├── jfox-common/
@@ -19,7 +19,8 @@ skills-recommend/
     ├── jfox-release/
     ├── jfox-search/
     ├── jfox-session-summary/
-    └── jfox-session-to-permanent/
+    ├── jfox-session-to-permanent/
+    └── jfox-split/
 ```
 
 ## 使用方法
@@ -56,6 +57,7 @@ Antigravity 同样支持 Agent Skills 标准，可直接通过 `skills.json` 注
 ### Skill 清单
 
 - **jfox-common** — 创建/管理知识库、只读挂载外部/Git 库（`jfox mount`）、笔记 CRUD、健康检查、Daemon 管理
+- **jfox-split** — 跨库拆分与 1 L0 + N L1 知识地图重构（盘点选型、零写入边界门禁、sha256 安全迁移、差异化修索引、推仓脱敏与 `jfox git-sync` 自动同步闭环）
 - **jfox-ingest** — 从仓库导入 git log / PR / Issues 为 fleeting 笔记
 - **jfox-organize** — 整理知识库、提炼 permanent 笔记、生成 `[[wiki links]]`
 - **jfox-moc** — 诊断主题簇密度、生成与维护 MOC 地图（structure note）
