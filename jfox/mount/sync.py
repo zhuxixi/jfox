@@ -483,6 +483,7 @@ def execute_mount_sync(
     semantic_enabled = vector_store is not None or bool(embed_available_fn())
     semantic_skipped = not semantic_enabled
     embed_hint_added = False
+    owns_vector_store = False
     if semantic_skipped:
         warnings.append(_format_mount_embed_hint(entry.name))
         embed_hint_added = True
@@ -490,207 +491,221 @@ def execute_mount_sync(
         from ..vector_store import VectorStore
 
         vector_store = VectorStore(persist_directory=cfg.chroma_dir)
+        owns_vector_store = True
 
-    # 合并历史 semantic_pending：语义可用时自动重试此前向量失败或跳过的条目
-    pending_set: set[str] = {
-        p for p in prev_pending if match_mount_path(p, entry.mount_include, entry.mount_exclude)
-    }
-    delete_path_set = set(plan.to_delete_paths)
-    pending_set.difference_update(delete_path_set)
+    try:
+        # 合并历史 semantic_pending：语义可用时自动重试此前向量失败或跳过的条目
+        pending_set: set[str] = {
+            p for p in prev_pending if match_mount_path(p, entry.mount_include, entry.mount_exclude)
+        }
+        delete_path_set = set(plan.to_delete_paths)
+        pending_set.difference_update(delete_path_set)
 
-    pending_retry_paths: set[str] = set()
-    relocated_pending_paths: set[str] = set()
-    if pending_set:
-        remaining_relocated: List[Tuple[str, str]] = []
-        upsert_set = set(plan.to_upsert)
+        pending_retry_paths: set[str] = set()
+        relocated_pending_paths: set[str] = set()
+        if pending_set:
+            remaining_relocated: List[Tuple[str, str]] = []
+            upsert_set = set(plan.to_upsert)
+            for old_rel, new_rel in plan.relocated:
+                if old_rel in pending_set:
+                    pending_set.discard(old_rel)
+                    # 始终保留重命名映射，确保步骤 1 正常移除 old_rel 防止留下幽灵条目
+                    remaining_relocated.append((old_rel, new_rel))
+                    if semantic_enabled:
+                        relocated_pending_paths.add(new_rel)
+                        if new_rel not in upsert_set:
+                            plan.to_upsert.append(new_rel)
+                            upsert_set.add(new_rel)
+                            pending_retry_paths.add(new_rel)
+                    else:
+                        pending_set.add(new_rel)
+                else:
+                    remaining_relocated.append((old_rel, new_rel))
+            plan.relocated = remaining_relocated
+
+            if semantic_enabled:
+                for p in sorted(pending_set):
+                    if p not in upsert_set and p not in delete_path_set:
+                        plan.to_upsert.append(p)
+                        upsert_set.add(p)
+                        pending_retry_paths.add(p)
+
+        report = MountSyncReport(
+            name=entry.name,
+            strategy=plan.strategy,
+            pulled=pulled,
+            commit=current_commit,
+            semantic_skipped=semantic_skipped,
+            warnings=warnings,
+        )
+
+        new_files: Dict[str, TrackedFile] = dict(prev_files)
+
+        # 1. 处理纯重命名（R100）：零向量重算，更新路径映射与向量元数据 filepath
         for old_rel, new_rel in plan.relocated:
-            if old_rel in pending_set:
-                pending_set.discard(old_rel)
-                # 始终保留重命名映射，确保步骤 1 正常移除 old_rel 防止留下幽灵条目
-                remaining_relocated.append((old_rel, new_rel))
-                if semantic_enabled:
-                    relocated_pending_paths.add(new_rel)
-                    if new_rel not in upsert_set:
-                        plan.to_upsert.append(new_rel)
-                        upsert_set.add(new_rel)
-                        pending_retry_paths.add(new_rel)
-                else:
-                    pending_set.add(new_rel)
-            else:
-                remaining_relocated.append((old_rel, new_rel))
-        plan.relocated = remaining_relocated
-
-        if semantic_enabled:
-            for p in sorted(pending_set):
-                if p not in upsert_set and p not in delete_path_set:
-                    plan.to_upsert.append(p)
-                    upsert_set.add(p)
-                    pending_retry_paths.add(p)
-
-    report = MountSyncReport(
-        name=entry.name,
-        strategy=plan.strategy,
-        pulled=pulled,
-        commit=current_commit,
-        semantic_skipped=semantic_skipped,
-        warnings=warnings,
-    )
-
-    new_files: Dict[str, TrackedFile] = dict(prev_files)
-
-    # 1. 处理纯重命名（R100）：零向量重算，更新路径映射与向量元数据 filepath
-    for old_rel, new_rel in plan.relocated:
-        tracked = new_files.pop(old_rel, None)
-        if tracked is not None:
-            new_path = source_dir / new_rel
-            if new_path.is_file():
-                new_files[new_rel] = TrackedFile(
-                    note_id=tracked.note_id,
-                    sha256=file_sha256(new_path),
-                    note_type=tracked.note_type,
-                )
-                if (
-                    new_rel not in relocated_pending_paths
-                    and vector_store is not None
-                    and not report.semantic_skipped
-                    and hasattr(vector_store, "update_note_filepath")
-                ):
-                    try:
-                        meta_ok = vector_store.update_note_filepath(tracked.note_id, str(new_path))
-                        if not meta_ok:
-                            report.warnings.append(
-                                f"failed to update vector filepath metadata for {new_rel}"
+            tracked = new_files.pop(old_rel, None)
+            if tracked is not None:
+                new_path = source_dir / new_rel
+                if new_path.is_file():
+                    new_files[new_rel] = TrackedFile(
+                        note_id=tracked.note_id,
+                        sha256=file_sha256(new_path),
+                        note_type=tracked.note_type,
+                    )
+                    if (
+                        new_rel not in relocated_pending_paths
+                        and vector_store is not None
+                        and not report.semantic_skipped
+                        and hasattr(vector_store, "update_note_filepath")
+                    ):
+                        try:
+                            meta_ok = vector_store.update_note_filepath(
+                                tracked.note_id, str(new_path)
                             )
-                    except Exception as exc:  # noqa: BLE001
-                        report.warnings.append(
-                            f"failed to update vector filepath metadata for {new_rel}: {exc}"
-                        )
-                report.relocated += 1
+                            if not meta_ok:
+                                report.warnings.append(
+                                    f"failed to update vector filepath metadata for {new_rel}"
+                                )
+                        except Exception as exc:  # noqa: BLE001
+                            report.warnings.append(
+                                f"failed to update vector filepath metadata for {new_rel}: {exc}"
+                            )
+                    report.relocated += 1
 
-    # 2. 收集待删除的旧 note_id（排除仍被其他路径引用的同 ID 笔记）
-    delete_note_ids: List[str] = []
-    for old_rel in plan.to_delete_paths:
-        tracked = new_files.pop(old_rel, None)
-        if tracked is not None:
-            delete_note_ids.append(tracked.note_id)
+        # 2. 收集待删除的旧 note_id（排除仍被其他路径引用的同 ID 笔记）
+        delete_note_ids: List[str] = []
+        for old_rel in plan.to_delete_paths:
+            tracked = new_files.pop(old_rel, None)
+            if tracked is not None:
+                delete_note_ids.append(tracked.note_id)
 
-    # 3. 加载待新增/修改的笔记，计算新 sha256；若同路径 note_id 变了则把旧 ID 也加入删除清单
-    bm25_batch: List[Tuple[str, str, Optional[str]]] = []
-    upserted_rel_paths: List[str] = []
-    for rel_path in plan.to_upsert:
-        abs_path = source_dir / rel_path
-        if not abs_path.is_file():
-            # 文件在 diff 后被移除：清理旧记录
-            pending_set.discard(rel_path)
-            old_tf = new_files.pop(rel_path, None)
-            if old_tf is not None:
-                delete_note_ids.append(old_tf.note_id)
-            continue
+        # 3. 加载待新增/修改的笔记，计算新 sha256；若同路径 note_id 变了则把旧 ID 也加入删除清单
+        bm25_batch: List[Tuple[str, str, Optional[str]]] = []
+        upserted_rel_paths: List[str] = []
+        for rel_path in plan.to_upsert:
+            abs_path = source_dir / rel_path
+            if not abs_path.is_file():
+                # 文件在 diff 后被移除：清理旧记录
+                pending_set.discard(rel_path)
+                old_tf = new_files.pop(rel_path, None)
+                if old_tf is not None:
+                    delete_note_ids.append(old_tf.note_id)
+                continue
 
-        note = load_mounted_note(abs_path)
-        if note is None:
-            report.skipped_non_notes += 1
-            pending_set.discard(rel_path)
-            old_tf = new_files.pop(rel_path, None)
-            if old_tf is not None:
-                delete_note_ids.append(old_tf.note_id)
-            continue
+            note = load_mounted_note(abs_path)
+            if note is None:
+                report.skipped_non_notes += 1
+                pending_set.discard(rel_path)
+                old_tf = new_files.pop(rel_path, None)
+                if old_tf is not None:
+                    delete_note_ids.append(old_tf.note_id)
+                continue
 
-        was_tracked = rel_path in prev_files
-        prev_tf = prev_files.get(rel_path)
-        if prev_tf is not None and prev_tf.note_id != note.id:
-            delete_note_ids.append(prev_tf.note_id)
+            was_tracked = rel_path in prev_files
+            prev_tf = prev_files.get(rel_path)
+            if prev_tf is not None and prev_tf.note_id != note.id:
+                delete_note_ids.append(prev_tf.note_id)
 
-        vector_ok = False
-        if vector_store is not None and not report.semantic_skipped:
-            try:
-                ok = vector_store.add_or_update_note(note)
-                if ok:
-                    vector_ok = True
-                else:
-                    report.errors.append(f"vector upsert rejected: {rel_path}")
-            except Exception as exc:  # noqa: BLE001
-                from ..embedding_backend import EmbedDependencyMissingError
+            vector_ok = False
+            if vector_store is not None and not report.semantic_skipped:
+                try:
+                    ok = vector_store.add_or_update_note(note)
+                    if ok:
+                        vector_ok = True
+                    else:
+                        report.errors.append(f"vector upsert rejected: {rel_path}")
+                except Exception as exc:  # noqa: BLE001
+                    from ..embedding_backend import EmbedDependencyMissingError
 
-                if isinstance(exc, EmbedDependencyMissingError):
-                    report.semantic_skipped = True
-                    if not embed_hint_added:
-                        report.warnings.append(_format_mount_embed_hint(entry.name))
-                        embed_hint_added = True
-                else:
-                    report.errors.append(f"vector upsert failed for {rel_path}: {exc}")
+                    if isinstance(exc, EmbedDependencyMissingError):
+                        report.semantic_skipped = True
+                        if not embed_hint_added:
+                            report.warnings.append(_format_mount_embed_hint(entry.name))
+                            embed_hint_added = True
+                    else:
+                        report.errors.append(f"vector upsert failed for {rel_path}: {exc}")
 
-        if vector_ok:
-            pending_set.discard(rel_path)
-        else:
-            pending_set.add(rel_path)
+            if vector_ok:
+                pending_set.discard(rel_path)
+            else:
+                pending_set.add(rel_path)
 
-        bm25_batch.append(
-            (
-                note.id,
-                f"{note.title} {note.content}",
-                note.type.value if note.type else None,
+            bm25_batch.append(
+                (
+                    note.id,
+                    f"{note.title} {note.content}",
+                    note.type.value if note.type else None,
+                )
             )
+            new_files[rel_path] = TrackedFile(
+                note_id=note.id,
+                sha256=file_sha256(abs_path),
+                note_type=note.type.value if note.type else None,
+            )
+            upserted_rel_paths.append(rel_path)
+            if rel_path in pending_retry_paths:
+                # 纯语义补算重试（源文件内容未变），不误报为内容 updated，归入 unchanged
+                pass
+            elif was_tracked:
+                report.updated += 1
+            else:
+                report.added += 1
+
+        # 过滤掉仍在 new_files 中的活跃 ID，避免误删同 ID 迁移项
+        active_ids = {tf.note_id for tf in new_files.values()}
+        final_delete_ids = list(
+            dict.fromkeys(nid for nid in delete_note_ids if nid not in active_ids)
         )
-        new_files[rel_path] = TrackedFile(
-            note_id=note.id,
-            sha256=file_sha256(abs_path),
-            note_type=note.type.value if note.type else None,
+
+        if final_delete_ids:
+            if vector_store is not None and not report.semantic_skipped:
+                try:
+                    vector_store.delete_notes_batch(final_delete_ids)
+                except Exception as exc:  # noqa: BLE001
+                    report.errors.append(f"vector delete failed: {exc}")
+            removed_bm25 = bm25_index.remove_documents_batch(final_delete_ids)
+            if removed_bm25 is None:
+                report.errors.append("bm25 delete failed")
+            report.removed = len(final_delete_ids)
+
+        bm25_failed = False
+        if bm25_batch:
+            added_bm25 = bm25_index.add_documents_batch(bm25_batch)
+            if added_bm25 is None:
+                bm25_failed = True
+                report.errors.append("bm25 upsert failed")
+                # BM25 写入失败时回退本轮文件状态，确保下次 sync 重试
+                for rel_path in upserted_rel_paths:
+                    if rel_path in prev_files:
+                        new_files[rel_path] = prev_files[rel_path]
+                    else:
+                        new_files.pop(rel_path, None)
+
+        report.unchanged = max(0, len(new_files) - report.added - report.updated - report.relocated)
+        now_iso = datetime.now().isoformat()
+        report.synced_at = now_iso
+
+        state_commit = (
+            prev_state.last_commit
+            if (prev_state is not None and (scan_errors or bm25_failed))
+            else current_commit
         )
-        upserted_rel_paths.append(rel_path)
-        if rel_path in pending_retry_paths:
-            # 纯语义补算重试（源文件内容未变），不误报为内容 updated，归入 unchanged
-            pass
-        elif was_tracked:
-            report.updated += 1
-        else:
-            report.added += 1
+        new_state = MountState(
+            last_commit=state_commit,
+            filter_signature=filter_sig,
+            files=new_files,
+            semantic_pending=sorted(pending_set),
+            last_synced=now_iso,
+        )
+        if not save_mount_state(cfg.zk_dir, new_state):
+            report.errors.append("failed to persist mount_state.json")
 
-    # 过滤掉仍在 new_files 中的活跃 ID，避免误删同 ID 迁移项
-    active_ids = {tf.note_id for tf in new_files.values()}
-    final_delete_ids = list(dict.fromkeys(nid for nid in delete_note_ids if nid not in active_ids))
-
-    if final_delete_ids:
-        if vector_store is not None and not report.semantic_skipped:
-            try:
-                vector_store.delete_notes_batch(final_delete_ids)
-            except Exception as exc:  # noqa: BLE001
-                report.errors.append(f"vector delete failed: {exc}")
-        removed_bm25 = bm25_index.remove_documents_batch(final_delete_ids)
-        if removed_bm25 is None:
-            report.errors.append("bm25 delete failed")
-        report.removed = len(final_delete_ids)
-
-    bm25_failed = False
-    if bm25_batch:
-        added_bm25 = bm25_index.add_documents_batch(bm25_batch)
-        if added_bm25 is None:
-            bm25_failed = True
-            report.errors.append("bm25 upsert failed")
-            # BM25 写入失败时回退本轮文件状态，确保下次 sync 重试
-            for rel_path in upserted_rel_paths:
-                if rel_path in prev_files:
-                    new_files[rel_path] = prev_files[rel_path]
-                else:
-                    new_files.pop(rel_path, None)
-
-    report.unchanged = max(0, len(new_files) - report.added - report.updated - report.relocated)
-    now_iso = datetime.now().isoformat()
-    report.synced_at = now_iso
-
-    state_commit = (
-        prev_state.last_commit
-        if (prev_state is not None and (scan_errors or bm25_failed))
-        else current_commit
-    )
-    new_state = MountState(
-        last_commit=state_commit,
-        filter_signature=filter_sig,
-        files=new_files,
-        semantic_pending=sorted(pending_set),
-        last_synced=now_iso,
-    )
-    if not save_mount_state(cfg.zk_dir, new_state):
-        report.errors.append("failed to persist mount_state.json")
-
-    return report
+        return report
+    finally:
+        if owns_vector_store and vector_store is not None:
+            close_fn = getattr(vector_store, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as close_exc:  # noqa: BLE001 - best-effort cleanup
+                    logger.debug("Mount sync 关闭自建 VectorStore 异常（忽略）: %s", close_exc)

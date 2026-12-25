@@ -4,6 +4,7 @@ import copy
 import logging
 import re
 import shutil
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -222,6 +223,42 @@ class VectorStore:
             new_gen,
         )
         return True
+
+    def close(self) -> None:
+        """关闭底层 ChromaDB 客户端并清理可能持有的只读快照临时目录（幂等、线程安全）。
+
+        ChromaDB 1.5.x 的 SharedSystemClient 会在进程级字典中按路径强引用缓存系统实例，
+        仅丢弃引用等待 GC 无法释放文件描述符；必须显式调用 client.close() 递减引用计数并
+        在归零时触发 system.stop()（#683）。
+        """
+        with self._reopen_lock:
+            old_client = self.client
+            old_ro_tempdir = self._read_only_tempdir
+            self.client = None
+            self.collection = None
+            self._owns_read_only_client = False
+            self._read_only_snapshot = None
+            self._read_only_tempdir = None
+
+        if old_client is not None:
+            close_fn = getattr(old_client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+                    logger.debug("VectorStore close 关闭客户端失败（忽略）: %s", exc)
+
+        if old_ro_tempdir is not None:
+            try:
+                old_ro_tempdir.cleanup()
+            except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+                logger.debug("VectorStore close 清理只读快照目录失败（忽略）: %s", exc)
+
+    def __enter__(self) -> "VectorStore":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
 
     def add_note(self, note: Note) -> bool:
         """添加笔记到向量存储"""
@@ -690,9 +727,12 @@ class VectorStore:
             assert client is not None
             client.delete_collection("notes")
             logger.info("Deleted old collection 'notes'")
-        except ValueError:
-            # ChromaDB 对不存在的 collection 抛 ValueError，这是正常情况
-            logger.debug("Collection 'notes' did not exist, skipping delete")
+        except Exception as e:
+            # 旧版 ChromaDB 抛 ValueError，1.5.x 抛 NotFoundError（均表示集合不存在）
+            if isinstance(e, ValueError) or _is_collection_gone(e):
+                logger.debug("Collection 'notes' did not exist, skipping delete")
+            else:
+                raise
 
         try:
             client = self.client
@@ -707,19 +747,39 @@ class VectorStore:
             return False
 
 
-# 全局向量存储实例
+# 全局向量存储实例与单例访问锁
 _vector_store: Optional[VectorStore] = None
+_singleton_lock = threading.Lock()
+
+
+def _is_pinned_by_daemon_search(store: VectorStore) -> bool:
+    """惰性检查 store 是否正被 daemon 常驻检索引擎池持有，避免误关在途句柄（#683）。"""
+    holder = sys.modules.get("jfox.daemon.search_holder")
+    if holder is None:
+        return False
+    check_fn = getattr(holder, "is_vector_store_pinned", None)
+    if callable(check_fn):
+        try:
+            return bool(check_fn(store))
+        except Exception:  # noqa: BLE001 - conservative fallback
+            return False
+    return False
 
 
 def get_vector_store() -> VectorStore:
     """获取全局向量存储实例"""
     global _vector_store
-    if _vector_store is None:
-        _vector_store = VectorStore()
-    return _vector_store
+    with _singleton_lock:
+        if _vector_store is None:
+            _vector_store = VectorStore()
+        return _vector_store
 
 
 def reset_vector_store():
-    """重置全局向量存储实例（用于切换知识库时）"""
+    """重置全局向量存储实例（用于切换知识库时），并释放非 daemon 常驻旧实例的句柄。"""
     global _vector_store
-    _vector_store = None
+    with _singleton_lock:
+        old = _vector_store
+        _vector_store = None
+    if old is not None and not _is_pinned_by_daemon_search(old):
+        old.close()

@@ -344,6 +344,8 @@ def _run_startup_index_repair(
     全局 ``config``）；复用与该 KB 匹配的常驻检索引擎句柄（否则按快照路径独立打开
     VectorStore / BM25Index），遵守备份静默与 stop_event；无缺口时零写盘，任何异常均自吸收。
     """
+    vs = None
+    owns_vs = False
     try:
         from pathlib import Path
 
@@ -397,6 +399,7 @@ def _run_startup_index_repair(
 
         if vs is None:
             vs = VectorStore(persist_directory=target_cfg.chroma_dir)
+            owns_vs = True
         if bm25 is None:
             bm25 = BM25Index(index_dir=target_cfg.zk_dir)
 
@@ -499,6 +502,14 @@ def _run_startup_index_repair(
     except Exception as e:  # noqa: BLE001 — 启动巡检失败绝不能影响 daemon 服务
         logger.warning("Daemon: 启动期索引巡检修复异常（已忽略）: %s", e)
         return None
+    finally:
+        if owns_vs and vs is not None:
+            close_fn = getattr(vs, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as close_exc:  # noqa: BLE001 - best-effort cleanup
+                    logger.debug("Daemon: 关闭巡检自建 VectorStore 异常（忽略）: %s", close_exc)
 
 
 def _run_startup_recovery(

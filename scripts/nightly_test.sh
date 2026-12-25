@@ -128,6 +128,21 @@ run_tests() {
       log "ERROR: 全量环境缺 embed 组件——检查 uv sync 是否带 --extra embed（#519/#559）"
       exit 4
     fi
+    # 防御性提升 cron 环境的 FD 软上限（默认 1024，#683），不替代代码级句柄回收。
+    # 仅当当前软上限低于目标值时才上调，避免反向拉低原本高于 65536 的环境上限。
+    local soft_nofile hard_nofile target_nofile
+    soft_nofile="$(ulimit -Sn 2>/dev/null || echo "")"
+    hard_nofile="$(ulimit -Hn 2>/dev/null || echo "")"
+    if [[ "$hard_nofile" == "unlimited" ]]; then
+      target_nofile=65536
+    elif [[ "$hard_nofile" =~ ^[0-9]+$ ]] && (( hard_nofile > 1024 )); then
+      target_nofile=$(( hard_nofile < 65536 ? hard_nofile : 65536 ))
+    else
+      target_nofile=""
+    fi
+    if [[ -n "$target_nofile" && "$soft_nofile" =~ ^[0-9]+$ ]] && (( soft_nofile < target_nofile )); then
+      ulimit -Sn "$target_nofile" 2>/dev/null || true
+    fi
     uv run pytest tests/ -v --tb=short -ra
   )
 }
@@ -156,15 +171,10 @@ report_failure() {
     echo "- 失败签名: \`$sig\`（首个失败: \`$first\`，共 $count 个）"
     echo
     echo "## 失败的 test（前 10）"
-    # head 提前关闭管道会让 grep 在 pipefail 下退出码非 0（SIGPIPE）。
-    # 当前调用点（report_failure ... || log）下 bash 自动禁用函数体内 set -e，实际不会中断；
-    # || true 防御性保留：若将来调用点移除 || 或本函数被独立调用，保证 SIGPIPE 不致中断。
-    grep -E '^FAILED ' "$pytest_log" | head -10 || true
+    python3 "$REPO_ROOT/scripts/nightly_test_helpers.py" failure-lines 10 <"$pytest_log" || true
     echo
     echo "## traceback 摘要（截断）"
-    # 取失败摘要段，限 200 行 / 8KB；|| true 防御性保留（同上：head 关闭管道触发 SIGPIPE，
-    # 当前调用点下 set -e 已被禁用，仅防未来调用点变更或独立调用）
-    sed -n '/==== FAILURES ====/,/^==== short test summary/p' "$pytest_log" | head -200 | head -c 8192 || true
+    python3 "$REPO_ROOT/scripts/nightly_test_helpers.py" traceback 200 8192 <"$pytest_log" || true
     echo
     echo "---"
     echo "完整日志: \`$pytest_log\`（本机）。由 \`scripts/nightly_test.sh\` 自动提交。"

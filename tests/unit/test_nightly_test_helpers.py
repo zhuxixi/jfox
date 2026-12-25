@@ -13,7 +13,9 @@ from nightly_test_helpers import (
     compute_signature,
     decide_issue_action,
     embed_components_available,
+    extract_failure_lines,
     extract_failures,
+    extract_traceback_excerpt,
 )
 
 
@@ -41,6 +43,101 @@ def test_extract_failures_dedup_keeps_order():
 
 def test_extract_failures_empty_when_no_failure():
     assert extract_failures("===== 5 passed in 3s =====") == []
+
+
+def test_extract_failures_parses_error_lines_and_ignores_log_noise():
+    """#617/#683: setup/teardown ERROR 行纳入提取，同时过滤普通日志中的 ERROR 前缀。"""
+    output = (
+        "ERROR    jfox.vector_store:vector_store.py:120 something noisy\n"
+        "ERROR: file or directory not found: tests/nope.py\n"
+        "ERROR tests/unit/test_prompt_actions.py::test_promote_rejects - OSError: EMFILE\n"
+        "FAILED tests/unit/test_note_promote.py::test_promote_links - PanicException\n"
+        "ERROR tests/unit/test_prompt_actions.py::test_promote_rejects - duplicate\n"
+    )
+    assert extract_failures(output) == [
+        "tests/unit/test_prompt_actions.py::test_promote_rejects",
+        "tests/unit/test_note_promote.py::test_promote_links",
+    ]
+
+
+def test_extract_failures_handles_parametrized_spaces_and_dashes():
+    """参数化 nodeid 含空格、连字符或空白 ID 时须完整提取，且多空格日志行不得误匹配。"""
+    output = (
+        "ERROR    root:foo.py - noisy logger line with multiple spaces\n"
+        "FAILED tests/unit/test_moc_draft.py::test_group[   ] - AssertionError\n"
+        "ERROR tests/unit/test_demo.py::test_case[a - b] - OSError: EMFILE\n"
+        "FAILED tests/unit/test_demo.py::test_case[a-b] - RuntimeError\n"
+        "ERROR tests/unit/test_demo.py::test_plain\n"
+    )
+    assert extract_failures(output) == [
+        "tests/unit/test_moc_draft.py::test_group[   ]",
+        "tests/unit/test_demo.py::test_case[a - b]",
+        "tests/unit/test_demo.py::test_case[a-b]",
+        "tests/unit/test_demo.py::test_plain",
+    ]
+    assert len(extract_failure_lines(output, limit=10)) == 4
+
+
+def test_extract_failure_lines_caps_limit_and_includes_errors():
+    lines_in = "\n".join(
+        [
+            "PASSED tests/a.py::ok",
+            "ERROR tests/unit/test_a.py::test_setup_err - OSError: [Errno 24]",
+            "FAILED tests/unit/test_b.py::test_fail_1 - AssertionError",
+            "FAILED tests/unit/test_b.py::test_fail_2 - RuntimeError",
+        ]
+    )
+    got = extract_failure_lines(lines_in, limit=2)
+    assert got == [
+        "ERROR tests/unit/test_a.py::test_setup_err - OSError: [Errno 24]",
+        "FAILED tests/unit/test_b.py::test_fail_1 - AssertionError",
+    ]
+    assert extract_failure_lines(lines_in, limit=0) == []
+
+
+def test_extract_traceback_excerpt_handles_errors_only_and_utf8_cap():
+    output = (
+        "collecting ... collected 10 items\n"
+        "==================================== ERRORS ====================================\n"
+        "________________ ERROR at setup of test_promote_rejects ________________________\n"
+        "E   OSError: [Errno 24] Too many open files: 中文路径测试\n"
+        "=========================== short test summary info ============================\n"
+        "ERROR tests/unit/test_prompt_actions.py::test_promote_rejects - OSError\n"
+    )
+    excerpt = extract_traceback_excerpt(output, max_lines=50, max_bytes=4096)
+    assert "==== ERRORS ====" in excerpt
+    assert "Too many open files" in excerpt
+    assert "short test summary info" in excerpt
+    assert "collecting" not in excerpt
+
+    # 多字节 UTF-8 截断不抛异常且不超过字节上限
+    capped = extract_traceback_excerpt(output, max_lines=50, max_bytes=120)
+    assert len(capped.encode("utf-8")) <= 120
+
+
+def test_cli_failure_lines_and_traceback_subcommands(monkeypatch, capsys):
+    sample = (
+        "=================================== FAILURES ===================================\n"
+        "E   AssertionError: boom\n"
+        "=========================== short test summary info ============================\n"
+        "ERROR tests/unit/test_x.py::test_err - OSError\n"
+        "FAILED tests/unit/test_y.py::test_fail - AssertionError\n"
+    )
+    import io
+
+    monkeypatch.setattr(sys, "argv", ["nightly_test_helpers.py", "failure-lines", "10"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(sample))
+    assert nightly_test_helpers._cli() == 0
+    out = capsys.readouterr().out
+    assert "ERROR tests/unit/test_x.py::test_err" in out
+    assert "FAILED tests/unit/test_y.py::test_fail" in out
+
+    monkeypatch.setattr(sys, "argv", ["nightly_test_helpers.py", "traceback", "20", "1024"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(sample))
+    assert nightly_test_helpers._cli() == 0
+    tb_out = capsys.readouterr().out
+    assert "FAILURES" in tb_out
+    assert "AssertionError: boom" in tb_out
 
 
 def test_compute_signature_order_invariant():

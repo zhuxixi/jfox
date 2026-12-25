@@ -164,6 +164,18 @@ def list_cached_kbs() -> List[str]:
         return list(_engines.keys())
 
 
+def is_vector_store_pinned(store: Any) -> bool:
+    """判断给定 VectorStore 实例是否正被 daemon 常驻引擎池持有（#683）。
+
+    用于防止 daemon 内 auto-summary 触发 use_kb() -> reset_vector_store() 时，
+    误关主库常驻检索引擎共享的 VectorStore 句柄。
+    """
+    if store is None:
+        return False
+    with _lock:
+        return any(getattr(engine, "vector_store", None) is store for engine in _engines.values())
+
+
 def invalidate_daemon_search_kb(kb: str) -> bool:
     """安全移除指定非主库的常驻检索引擎缓存（#702）。
 
