@@ -1,263 +1,339 @@
 #!/usr/bin/env python3
-"""Louvain 社区发现验证脚本 —— MOC 聚类算法改进评估。
+"""MOC 聚类算法评估脚本（#710）：旧「阈值图 + Louvain」对照新「互为近邻图 + Louvain」。
 
-对比旧版连通分量基线与生产 Louvain 社区发现在语义连续语料上的表现。
-验证 GitHub issue #439 提出的改进方案：用 Louvain 替代连通分量，解决巨簇问题。
+以知识库中已有的 structure 笔记（MOC）为标准答案，比较两种算法的分组质量，
+用于标定新算法默认参数，并作为删除阈值模式前的评估闸门。只读，不修改任何笔记或索引。
+
+评估指标：
+    - 成对精确率 / 召回率 / F1：只在「至少属于一个 MOC」的笔记之间统计笔记对，
+      两篇笔记共属任一 MOC 即为正例；预测中同簇即为预测正例（孤儿视为单点簇）。
+    - ARI：只在「恰好属于一个 MOC」的笔记上计算，1.0 表示与 MOC 分组完全一致。
+    - 全库指标：簇数、最大簇、超过护栏（默认 150）的簇数、孤儿率、
+      种子稳定性（seed 43-46 与 42 的平均 ARI）。
+
+注意：已有 MOC 可能部分由旧阈值算法生成，标准答案天然偏向旧算法，解读时需同时看精确率与召回率。
 
 用法：
-    # 使用默认知识库、默认阈值 0.75
     uv run python scripts/louvain_verify.py
-
-    # 指定知识库和阈值
-    uv run python scripts/louvain_verify.py --kb office_hour --threshold 0.78
-
-    # 调整 Louvain resolution 参数（>1.0 拆更细，<1.0 合并更多）
-    uv run python scripts/louvain_verify.py --resolution 1.2
-
-依赖：
-    - NetworkX >= 3.0（已在 pyproject.toml）
-    - jfox 包已安装（uv run 自动处理）
-
-相关 issue：
-    - #439（Louvain 实现提案）
-    - #437（语义连续语料的根因分析）
+    uv run python scripts/louvain_verify.py --kb jfox --resolutions 1.0,1.5,2.0 --ks 10,15
+    uv run python scripts/louvain_verify.py --min-sim-percentiles none,90 --show-titles 5
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
-from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import networkx as nx
 import numpy as np
 from networkx.algorithms import community
 
-# 插入 jfox 包路径（uv run 环境下不需要，但直接 python 运行时需要）
+# 直接 python 运行时补充 jfox 包路径（uv run 环境下不需要）
 repo_root = Path(__file__).parent.parent
 sys.path.insert(0, str(repo_root))
 
-from jfox.config import ZKConfig, use_kb
-from jfox.moc.cluster import compute_similarity, find_clusters_at_threshold
-from jfox.note_index import get_note_index
-from jfox.vector_store import VectorStore
+from jfox.config import ZKConfig, use_kb  # noqa: E402
+from jfox.config import config as jfox_config  # noqa: E402
+from jfox.moc import DEFAULT_K, DEFAULT_MAX_SIZE, DEFAULT_SEED, STABILITY_SEEDS  # noqa: E402
+from jfox.moc.cluster import (  # noqa: E402
+    adjusted_rand_index,
+    build_knn_graph,
+    cluster_labels,
+    compute_similarity,
+    find_clusters,
+    similarity_floor,
+)
+from jfox.models import NoteType  # noqa: E402
+from jfox.note_index import get_note_index  # noqa: E402
+from jfox.similarity import filter_live_records  # noqa: E402
+from jfox.vector_store import VectorStore  # noqa: E402
 
 
-def load_permanent_embeddings(
-    kb_name: str | None = None,
-) -> Tuple[List[str], List[str], np.ndarray]:
-    """加载指定知识库的 permanent 笔记向量。
+@dataclass
+class EvalRow:
+    """单组参数的评估结果。"""
 
-    返回:
-        (note_ids, note_titles, embeddings) 三元组
-    """
-    if kb_name:
-        with use_kb(kb_name):
-            return _load_embeddings_impl()
-    else:
-        return _load_embeddings_impl()
-
-
-def _load_embeddings_impl() -> Tuple[List[str], List[str], np.ndarray]:
-    """实际加载逻辑（在正确的 kb 上下文中执行）。"""
-    config = ZKConfig()
-    vector_store = VectorStore(config.chroma_dir)
-    # get_all_embeddings() 使用 VectorStore 的严格只读快照路径，不初始化或修改 live Chroma 数据。
-    vector_ids, _, raw_embeddings = vector_store.get_all_embeddings("permanent")
-
-    # 过滤磁盘存在的笔记
-    note_index = get_note_index()
-    live_meta = {m.id: m for m in note_index.get_all_meta() if m.type.value == "permanent"}
-
-    records = []
-    for index, note_id in enumerate(vector_ids):
-        if note_id in live_meta:
-            records.append((note_id, live_meta[note_id].title, raw_embeddings[index]))
-
-    live_ids = [r[0] for r in records]
-    live_titles = [r[1] for r in records]
-    live_embeddings = np.asarray([r[2] for r in records], dtype=np.float32)
-
-    return live_ids, live_titles, live_embeddings
+    label: str
+    cluster_count: int
+    max_size: int
+    oversized: int
+    orphan_rate: float
+    stability: Optional[float]
+    precision: float
+    recall: float
+    f1: float
+    ari: float
 
 
-def run_connected_components(
-    similarity: np.ndarray,
-    threshold: float,
-    min_size: int,
+def legacy_threshold_clusters(
+    similarity: np.ndarray, threshold: float, resolution: float, min_size: int, seed: int
 ) -> List[List[int]]:
-    """仅为对比复现 #439 前的连通分量算法，不供生产代码使用。"""
+    """仅为对照复现 #710 之前的「阈值图 + Louvain」算法，不供生产代码使用。"""
     graph = nx.Graph()
     graph.add_nodes_from(range(similarity.shape[0]))
     rows, columns = np.where(np.triu(similarity > threshold, k=1))
-    graph.add_edges_from(zip(rows.tolist(), columns.tolist()))
-    clusters = [sorted(component) for component in nx.connected_components(graph)]
-    clusters = [cluster for cluster in clusters if len(cluster) >= min_size]
-    return sorted(clusters, key=lambda cluster: (-len(cluster), cluster[0]))
-
-
-def qualifying_orphan_count(node_count: int, clusters: List[List[int]], min_size: int) -> int:
-    """统计未进入达到 ``min_size`` 的社区/簇的节点数。"""
-    qualifying = [cluster for cluster in clusters if len(cluster) >= min_size]
-    return node_count - sum(len(cluster) for cluster in qualifying)
-
-
-def run_louvain_on_cluster(
-    cluster_indices: List[int],
-    similarity: np.ndarray,
-    threshold: float,
-    resolution: float,
-) -> List[List[int]]:
-    """对给定簇运行 Louvain 社区发现。
-
-    Args:
-        cluster_indices: 簇内笔记的全局索引
-        similarity: 全局相似度矩阵
-        threshold: 建边阈值（相似度 > threshold 才建边）
-        resolution: Louvain 分辨率参数（1.0 标准，>1.0 拆更细，<1.0 合并更多）
-
-    Returns:
-        社区列表（每个社区是全局索引列表）
-    """
-    subgraph = nx.Graph()
-    subgraph.add_nodes_from(cluster_indices)
-
-    # 建边：簇内任意两节点相似度 > threshold 则建边，权重 = 相似度
-    for i, idx_i in enumerate(cluster_indices):
-        for idx_j in cluster_indices[i + 1 :]:
-            sim = similarity[idx_i, idx_j]
-            if sim > threshold:
-                subgraph.add_edge(idx_i, idx_j, weight=float(sim))
-
-    # 运行 Louvain（seed 固定保证可重复）
+    graph.add_weighted_edges_from(
+        (int(row), int(column), float(similarity[row, column]))
+        for row, column in zip(rows.tolist(), columns.tolist())
+    )
     communities = community.louvain_communities(
-        subgraph, weight="weight", resolution=resolution, seed=42
+        graph, weight="weight", resolution=resolution, seed=seed
+    )
+    clusters = [sorted(members) for members in communities if len(members) >= min_size]
+    return sorted(clusters, key=lambda members: (-len(members), members[0]))
+
+
+def load_corpus(
+    kb: Optional[str],
+) -> Tuple[List[str], List[str], np.ndarray, List[List[int]], List[str]]:
+    """加载在库永久笔记向量，以及每个 MOC 映射到向量行索引的成员列表。"""
+    with use_kb(kb):
+        active_config = ZKConfig.for_kb(jfox_config.base_dir)
+        all_meta = get_note_index(active_config).get_all_meta()
+        permanent_meta = {meta.id: meta for meta in all_meta if meta.type == NoteType.PERMANENT}
+        vector_ids, vector_meta, embeddings = VectorStore(
+            active_config.chroma_dir
+        ).get_all_embeddings("permanent")
+    records = filter_live_records(vector_ids, vector_meta, embeddings, permanent_meta)
+    index_by_id = {note_id: index for index, note_id in enumerate(records.ids)}
+
+    moc_members: List[List[int]] = []
+    moc_titles: List[str] = []
+    for meta in sorted(all_meta, key=lambda item: item.id):
+        if meta.type != NoteType.STRUCTURE or meta.archived:
+            continue
+        members = sorted({index_by_id[link] for link in meta.links if link in index_by_id})
+        if len(members) >= 2:
+            moc_members.append(members)
+            moc_titles.append(meta.title)
+    return records.ids, records.titles, records.matrix, moc_members, moc_titles
+
+
+def pair_metrics(
+    labels: np.ndarray, moc_members: Sequence[Sequence[int]]
+) -> Tuple[float, float, float]:
+    """在 MOC 覆盖的笔记之间计算成对精确率、召回率与 F1。"""
+    covered = sorted({index for members in moc_members for index in members})
+    if len(covered) < 2:
+        return 0.0, 0.0, 0.0
+    position = {index: offset for offset, index in enumerate(covered)}
+    membership = np.zeros((len(covered), len(moc_members)), dtype=bool)
+    for moc_index, members in enumerate(moc_members):
+        for index in members:
+            membership[position[index], moc_index] = True
+    truth = (membership.astype(np.int64) @ membership.T.astype(np.int64)) > 0
+    covered_labels = labels[covered]
+    predicted = covered_labels[:, None] == covered_labels[None, :]
+    upper = np.triu(np.ones_like(truth, dtype=bool), k=1)
+    true_positive = int(np.sum(truth & predicted & upper))
+    predicted_positive = int(np.sum(predicted & upper))
+    actual_positive = int(np.sum(truth & upper))
+    precision = true_positive / predicted_positive if predicted_positive else 0.0
+    recall = true_positive / actual_positive if actual_positive else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return precision, recall, f1
+
+
+def single_moc_ari(labels: np.ndarray, moc_members: Sequence[Sequence[int]]) -> float:
+    """只在恰好属于一个 MOC 的笔记上计算预测分组与 MOC 分组的 ARI。"""
+    owners: Dict[int, List[int]] = {}
+    for moc_index, members in enumerate(moc_members):
+        for index in members:
+            owners.setdefault(index, []).append(moc_index)
+    single = sorted(index for index, moc_list in owners.items() if len(moc_list) == 1)
+    if len(single) < 2:
+        return 0.0
+    truth = [owners[index][0] for index in single]
+    return adjusted_rand_index(truth, labels[single].tolist())
+
+
+def evaluate(
+    label: str,
+    clusters: Sequence[Sequence[int]],
+    node_count: int,
+    moc_members: Sequence[Sequence[int]],
+    max_size_guard: int,
+    stability: Optional[float] = None,
+) -> EvalRow:
+    """汇总一组聚类结果的全库指标与 MOC 对照指标。"""
+    labels = cluster_labels(node_count, clusters)
+    clustered = sum(len(members) for members in clusters)
+    precision, recall, f1 = pair_metrics(labels, moc_members)
+    return EvalRow(
+        label=label,
+        cluster_count=len(clusters),
+        max_size=max((len(members) for members in clusters), default=0),
+        oversized=sum(1 for members in clusters if len(members) > max_size_guard),
+        orphan_rate=(node_count - clustered) / node_count if node_count else 0.0,
+        stability=stability,
+        precision=precision,
+        recall=recall,
+        f1=f1,
+        ari=single_moc_ari(labels, moc_members),
     )
 
-    # 转回全局索引 + 按规模排序
-    result = [sorted(comm) for comm in communities]
-    return sorted(result, key=lambda c: (-len(c), c[0]))
+
+def parse_floats(raw: str) -> List[float]:
+    """解析逗号分隔的浮点数列表。"""
+    return [float(value) for value in raw.split(",") if value.strip()]
 
 
-def extract_keywords(titles: List[str], min_count: int = 2) -> str:
-    """从标题中提取高频关键词。"""
-    import re
+def parse_percentiles(raw: str) -> List[Optional[float]]:
+    """解析百分位下限列表，``none`` 表示不设下限。"""
+    values: List[Optional[float]] = []
+    for value in raw.split(","):
+        stripped = value.strip().lower()
+        if stripped:
+            values.append(None if stripped == "none" else float(stripped))
+    return values
 
-    words = []
-    for title in titles:
-        # 提取中文词（长度 >= 2）和英文词（长度 >= 3）
-        words.extend(re.findall(r"[\u4e00-\u9fff]{2,}|[a-zA-Z]{3,}", title))
 
-    common = Counter(words).most_common(5)
-    return ", ".join(w for w, c in common if c >= min_count)
+def print_rows(rows: Sequence[EvalRow]) -> None:
+    """以固定宽度表格打印评估结果。"""
+    header = (
+        f"{'algorithm':<34} {'clusters':>8} {'max':>5} {'over':>5} {'orphan':>7} "
+        f"{'stab':>6} {'P':>6} {'R':>6} {'F1':>6} {'ARI':>6}"
+    )
+    print(header)
+    print("-" * len(header))
+    for row in rows:
+        stability = f"{row.stability:.3f}" if row.stability is not None else "-"
+        print(
+            f"{row.label:<34} {row.cluster_count:>8} {row.max_size:>5} {row.oversized:>5} "
+            f"{row.orphan_rate:>7.1%} {stability:>6} {row.precision:>6.3f} {row.recall:>6.3f} "
+            f"{row.f1:>6.3f} {row.ari:>6.3f}"
+        )
 
 
 def main() -> None:
-    """主函数：运行验证流程。"""
-    parser = argparse.ArgumentParser(description="验证 Louvain 社区发现算法在 MOC 聚类上的效果")
-    parser.add_argument("--kb", type=str, default=None, help="知识库名称（默认使用当前知识库）")
-    parser.add_argument("--threshold", type=float, default=0.75, help="建边阈值（默认 0.75）")
-    parser.add_argument("--resolution", type=float, default=1.0, help="Louvain 分辨率（默认 1.0）")
-    parser.add_argument("--top", type=int, default=1, help="验证前 N 个最大簇（默认 1）")
+    """运行评估流程。"""
+    parser = argparse.ArgumentParser(description="评估 MOC 聚类算法（以已有 MOC 为标准答案）")
+    parser.add_argument("--kb", default=None, help="知识库名称（默认当前知识库）")
+    parser.add_argument("--threshold", type=float, default=0.75, help="旧算法对照阈值")
+    parser.add_argument("--legacy-resolution", type=float, default=1.0, help="旧算法 resolution")
+    parser.add_argument("--resolutions", default="1.0,1.5,2.0,3.0", help="新算法 resolution 列表")
+    parser.add_argument("--ks", default=str(DEFAULT_K), help="新算法 k 列表")
+    parser.add_argument("--min-sim-percentiles", default="none", help="相似度下限百分位列表")
+    parser.add_argument("--min-size", type=int, default=3)
+    parser.add_argument("--max-size", type=int, default=DEFAULT_MAX_SIZE)
+    parser.add_argument("--no-stability", action="store_true", help="跳过种子稳定性计算")
+    parser.add_argument(
+        "--show-titles", type=int, default=0, help="打印最佳参数下前 N 个簇的标题样本"
+    )
     args = parser.parse_args()
 
-    kb_display = args.kb if args.kb else "default"
-    print(f"=== 知识库: {kb_display} | 阈值: {args.threshold} ===\n")
-
-    # Step 1: 加载向量
-    print("Step 1: 加载 permanent 笔记向量")
-    live_ids, live_titles, live_embeddings = load_permanent_embeddings(args.kb)
-    print(f"  磁盘存在: {len(live_ids)} 条\n")
-
-    similarity = compute_similarity(live_embeddings)
-
-    # Step 2: 保留旧版连通分量作为可复现的比较基线。
-    print(f"Step 2: 旧版连通分量基线（阈值 {args.threshold}）")
-    clusters_cc = run_connected_components(similarity, args.threshold, min_size=3)
-    print(f"  簇数: {len(clusters_cc)}")
-    print(f"  最大簇: {max((len(cluster) for cluster in clusters_cc), default=0)} 条")
-    cc_orphan_count = qualifying_orphan_count(len(live_ids), clusters_cc, min_size=3)
-    print(f"  孤儿数: {cc_orphan_count} 条")
-
-    # Step 3: 生产函数的全局 Louvain 结果，作为新算法指标。
-    clusters_louvain = find_clusters_at_threshold(similarity, args.threshold, min_size=3)
-    print(f"Step 3: 生产 Louvain 社区发现（阈值 {args.threshold}，seed=42）")
-    louvain_max_size = max((len(cluster) for cluster in clusters_louvain), default=0)
-    louvain_orphan_count = qualifying_orphan_count(len(live_ids), clusters_louvain, min_size=3)
-    print(f"  社区数: {len(clusters_louvain)}")
-    print(f"  最大社区: {louvain_max_size} 条")
-    print(f"  孤儿数: {louvain_orphan_count} 条")
-    print()
-
-    print("--- 全局算法对比（同一份相似度矩阵）---")
-    print("算法                         簇/社区数    最大规模    合格社区外孤儿数")
+    ids, titles, matrix, moc_members, moc_titles = load_corpus(args.kb)
+    similarity = compute_similarity(matrix)
+    node_count = len(ids)
+    covered = len({index for members in moc_members for index in members})
+    print(f"知识库: {args.kb or 'current'} | 在库永久笔记: {node_count} | MOC: {len(moc_members)}")
     print(
-        f"旧版连通分量基线             {len(clusters_cc):>8}    "
-        f"{max((len(cluster) for cluster in clusters_cc), default=0):>6} 条    "
-        f"{cc_orphan_count:>10} 条"
-    )
-    print(
-        f"生产 Louvain                 {len(clusters_louvain):>8}    "
-        f"{louvain_max_size:>6} 条    {louvain_orphan_count:>10} 条"
+        f"MOC 覆盖笔记: {covered} | "
+        + ", ".join(f"{title}({len(members)})" for title, members in zip(moc_titles, moc_members))
     )
     print()
 
-    if not clusters_cc:
-        print("  ERROR: 旧版没有簇，无法展示旧最大簇的局部拆分")
-        return
-
-    # 显示前几个旧版簇的规模。
-    for i, cluster in enumerate(clusters_cc[: min(5, len(clusters_cc))]):
-        sample_title = live_titles[cluster[0]][:50]
-        print(f"    旧版簇 {i}: {len(cluster)} 条 — {sample_title} ...")
-    print()
-
-    # Step 4: 对旧版前 N 个最大簇运行 Louvain，展示主题样本。
-    for cluster_idx in range(min(args.top, len(clusters_cc))):
-        mega_cluster = clusters_cc[cluster_idx]
-        if len(mega_cluster) <= 50:
-            print(f"旧版簇 {cluster_idx} 规模 {len(mega_cluster)} 已在 MOC 护栏内，跳过局部拆分")
-            continue
-
-        print(
-            f"Step 4.{cluster_idx + 1}: 对旧版最大簇 {cluster_idx}"
-            f"（{len(mega_cluster)} 条）运行 Louvain 主题拆分"
+    rows: List[EvalRow] = []
+    legacy = legacy_threshold_clusters(
+        similarity, args.threshold, args.legacy_resolution, args.min_size, DEFAULT_SEED
+    )
+    legacy_stability = None
+    if not args.no_stability and node_count > 0:
+        base = cluster_labels(node_count, legacy)
+        legacy_stability = float(
+            np.mean(
+                [
+                    adjusted_rand_index(
+                        base,
+                        cluster_labels(
+                            node_count,
+                            legacy_threshold_clusters(
+                                similarity,
+                                args.threshold,
+                                args.legacy_resolution,
+                                args.min_size,
+                                seed,
+                            ),
+                        ),
+                    )
+                    for seed in STABILITY_SEEDS
+                ]
+            )
         )
-        communities = run_louvain_on_cluster(
-            mega_cluster, similarity, args.threshold, args.resolution
+    rows.append(
+        evaluate(
+            f"legacy thr={args.threshold} res={args.legacy_resolution}",
+            legacy,
+            node_count,
+            moc_members,
+            max_size_guard=args.max_size,
+            stability=legacy_stability,
         )
+    )
 
-        print(f"  局部 Louvain 输出: {len(communities)} 个社区\n")
+    best: Optional[Tuple[float, str, List[List[int]]]] = None
+    for percentile in parse_percentiles(args.min_sim_percentiles):
+        min_sim = similarity_floor(similarity, percentile) if percentile is not None else None
+        for k in [int(value) for value in parse_floats(args.ks)]:
+            graph = build_knn_graph(similarity, k, min_sim=min_sim)
+            for resolution in parse_floats(args.resolutions):
+                clusters = find_clusters(
+                    similarity,
+                    k=k,
+                    resolution=resolution,
+                    min_size=args.min_size,
+                    seed=DEFAULT_SEED,
+                    min_sim=min_sim,
+                    graph=graph,
+                )
+                stability = None
+                if not args.no_stability and node_count > 0:
+                    base = cluster_labels(node_count, clusters)
+                    stability = float(
+                        np.mean(
+                            [
+                                adjusted_rand_index(
+                                    base,
+                                    cluster_labels(
+                                        node_count,
+                                        find_clusters(
+                                            similarity,
+                                            k=k,
+                                            resolution=resolution,
+                                            min_size=args.min_size,
+                                            seed=seed,
+                                            min_sim=min_sim,
+                                            graph=graph,
+                                        ),
+                                    ),
+                                )
+                                for seed in STABILITY_SEEDS
+                            ]
+                        )
+                    )
+                pct_label = f" p{percentile:g}" if percentile is not None else ""
+                label = f"mknn k={k} res={resolution:g}{pct_label}"
+                row = evaluate(
+                    label,
+                    clusters,
+                    node_count,
+                    moc_members,
+                    max_size_guard=args.max_size,
+                    stability=stability,
+                )
+                rows.append(row)
+                if best is None or row.f1 > best[0]:
+                    best = (row.f1, label, clusters)
 
-        # 显示每个社区
-        for i, comm in enumerate(communities):
-            titles = [live_titles[idx] for idx in comm]
-            keywords = extract_keywords(titles, min_count=2)
-
-            print(f"  社区 {i}: {len(comm)} 条")
-            print(f"    关键词: {keywords}")
-            print("    成员示例（前 3 条）:")
-            for title in titles[:3]:
-                print(f"      - {title[:70]}")
-            if len(comm) > 3:
-                print(f"      ... 还有 {len(comm) - 3} 条")
-            print()
-
-        # Step 5: 输出旧版最大簇的局部拆分详情；全局指标已在 Step 3 输出。
-        print(f"--- 旧版最大簇局部拆分：簇 {cluster_idx} ---")
-        print(f"  旧版连通分量: 1 个簇，{len(mega_cluster)} 条")
-        print(f"  局部 Louvain 社区发现: {len(communities)} 个社区")
-
-        sizes = sorted([len(c) for c in communities], reverse=True)
-        moc_ready = [s for s in sizes if 5 <= s <= 50]
-        print(f"    最大社区: {sizes[0]} 条")
-        print(f"    可建 MOC 规模（5-50 条）: {len(moc_ready)} 个")
-        print(f"    规模分布: {sizes[:10]}")
-        local_orphan_count = qualifying_orphan_count(len(mega_cluster), communities, min_size=3)
-        print(f"    局部拆分孤儿数（过滤 <3 条社区）: {local_orphan_count} 条")
-        print()
+    print_rows(rows)
+    if best is not None and args.show_titles > 0:
+        print(f"\n最佳 F1 参数 {best[1]} 的前 {args.show_titles} 个簇：")
+        for idx, members in enumerate(best[2][: args.show_titles]):
+            sample = " / ".join(titles[index][:20] for index in members[:6])
+            print(f"  [{idx}] {len(members)} 篇 | {sample}")
 
 
 if __name__ == "__main__":

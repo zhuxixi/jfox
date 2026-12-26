@@ -15,10 +15,19 @@ from rich.table import Table
 from ..config import ZKConfig, config, use_kb
 from ..models import Note, NoteType
 from ..note_index import NoteIndex, get_note_index
-from . import MocDiagnoseError
+from . import (
+    DEFAULT_K,
+    DEFAULT_MAX_SIZE,
+    DEFAULT_RESOLUTION,
+    DEFAULT_RESOLUTIONS,
+    MocDiagnoseError,
+)
 
 if TYPE_CHECKING:
     from .cluster import MocDiagnoseReport
+
+# 统一格式化默认扫描档位（保留小数位如 1.0,1.5,2.0,3.0 便于 --help 与测试阅读）
+_DEFAULT_RESOLUTIONS_TEXT = ",".join(f"{value:.1f}" for value in DEFAULT_RESOLUTIONS)
 
 
 def diagnose_moc_density(*args: Any, **kwargs: Any) -> Any:
@@ -136,7 +145,9 @@ def report_to_dict(report: "MocDiagnoseReport", kb: Optional[str] = None) -> dic
     suggest_data = None
     if suggested is not None:
         suggest_data = {
-            "threshold": suggested.threshold,
+            "resolution": suggested.resolution,
+            "k": suggested.k,
+            "min_sim_percentile": suggested.min_sim_percentile,
             "clusters": [
                 {
                     "size": cluster.size,
@@ -159,14 +170,15 @@ def report_to_dict(report: "MocDiagnoseReport", kb: Optional[str] = None) -> dic
             "bm25_coverage_ratio": coverage.bm25_coverage_ratio,
             "warnings": list(coverage.warnings),
         },
-        "threshold_sweep": [
+        "resolution_sweep": [
             {
-                "threshold": summary.threshold,
+                "resolution": summary.resolution,
                 "cluster_count": summary.cluster_count,
                 "max_cluster_size": summary.max_cluster_size,
                 "orphan_count": summary.orphan_count,
+                "stability_ari": summary.stability_ari,
             }
-            for summary in report.threshold_sweep
+            for summary in report.resolution_sweep
         ],
         "suggest": suggest_data,
         "orphans": {
@@ -177,24 +189,26 @@ def report_to_dict(report: "MocDiagnoseReport", kb: Optional[str] = None) -> dic
     }
 
 
-def _parse_thresholds(raw: str) -> list[float]:
-    """解析并校验逗号分隔的相似度阈值。"""
+def _parse_resolutions(raw: str) -> list[float]:
+    """解析并校验逗号分隔的 Louvain 分辨率列表。"""
     values = raw.split(",")
-    thresholds: list[float] = []
+    resolutions: list[float] = []
     for value in values:
         stripped = value.strip()
         if not stripped:
-            raise ValueError("threshold values must not be empty")
+            raise ValueError("resolution values must not be empty")
         try:
-            threshold = float(stripped)
+            resolution = float(stripped)
         except ValueError as exc:
-            raise ValueError(f"invalid threshold: {stripped}") from exc
-        if not 0 < threshold < 1:
-            raise ValueError("thresholds must be strictly between 0 and 1")
-        if threshold in thresholds:
-            raise ValueError(f"duplicate threshold: {stripped}")
-        thresholds.append(threshold)
-    return thresholds
+            raise ValueError(f"invalid resolution: {stripped}") from exc
+        if not math.isfinite(resolution) or resolution <= 0:
+            raise ValueError("resolutions must be positive")
+        if any(
+            math.isclose(resolution, existing, abs_tol=1e-9, rel_tol=0) for existing in resolutions
+        ):
+            raise ValueError(f"duplicate resolution: {stripped}")
+        resolutions.append(resolution)
+    return resolutions
 
 
 def _fail(message: str, output_format: str) -> NoReturn:
@@ -231,21 +245,36 @@ def _render_table(report: MocDiagnoseReport, top: int) -> None:
     for warning in report.coverage.warnings:
         _console.print(f"Warning: {warning}")
 
-    _console.print("Threshold sensitivity")
-    threshold_table = Table(show_header=True, box=None)
-    for column in ("threshold", "cluster_count", "max_cluster_size", "orphan_count"):
-        threshold_table.add_column(column)
-    for summary in report.threshold_sweep:
-        threshold_table.add_row(
-            str(summary.threshold),
+    _console.print("Resolution sensitivity")
+    resolution_table = Table(show_header=True, box=None)
+    for column in (
+        "resolution",
+        "cluster_count",
+        "max_cluster_size",
+        "orphan_count",
+        "stability_ari",
+    ):
+        resolution_table.add_column(column)
+    for summary in report.resolution_sweep:
+        stability_text = (
+            f"{summary.stability_ari:.3f}" if summary.stability_ari is not None else "N/A"
+        )
+        resolution_table.add_row(
+            str(summary.resolution),
             str(summary.cluster_count),
             str(summary.max_cluster_size),
             str(summary.orphan_count),
+            stability_text,
         )
-    _console.print(threshold_table)
+    _console.print(resolution_table)
 
-    threshold = report.suggest.threshold if report.suggest is not None else "N/A"
-    _console.print(f"Suggested MOC clusters (threshold={threshold}, top={top})")
+    if report.suggest is not None:
+        header = f"resolution={report.suggest.resolution}, k={report.suggest.k}"
+        if report.suggest.min_sim_percentile is not None:
+            header += f", min_sim_percentile={report.suggest.min_sim_percentile:g}"
+    else:
+        header = "resolution=N/A"
+    _console.print(f"Suggested MOC clusters ({header}, top={top})")
     if report.suggest is None or not report.suggest.clusters:
         _console.print("(none)")
     else:
@@ -265,7 +294,7 @@ def _render_table(report: MocDiagnoseReport, top: int) -> None:
 
 
 def draft_to_dict(
-    threshold: float,
+    resolution: float,
     cluster: Any,
     draft: Any,
     created: Optional[dict] = None,
@@ -274,7 +303,7 @@ def draft_to_dict(
     """把创建结果转成稳定的 JSON 契约。"""
     return {
         "success": True,
-        "threshold": threshold,
+        "resolution": resolution,
         "cluster": {
             "size": cluster.size,
             "hub": _member_to_dict(cluster.hub) if cluster.hub else None,
@@ -316,7 +345,7 @@ def _render_draft(draft: Any, cluster: Any) -> None:
 
 def _create_impl(
     active_config: ZKConfig,
-    threshold: float,
+    resolution: float,
     cluster_index: int,
     max_size: int,
     title: Optional[str],
@@ -332,10 +361,11 @@ def _create_impl(
 
     report = diagnose_moc_density(
         active_config,
-        thresholds=[threshold],
+        resolutions=[resolution],
         min_size=2,
-        suggest_threshold=threshold,
+        suggest_resolution=resolution,
         top=cluster_index + 1,
+        compute_stability=False,
     )
     suggest = report.suggest
     if suggest is None or cluster_index >= len(suggest.clusters):
@@ -367,7 +397,7 @@ def _create_impl(
     if write:
         moc = write_moc(draft)
         created = {"id": moc.id, "filepath": str(moc.filepath)}
-    payload = draft_to_dict(threshold, cluster, draft, created, warnings=ghost_warnings)
+    payload = draft_to_dict(resolution, cluster, draft, created, warnings=ghost_warnings)
     return payload, moc, draft, cluster
 
 
@@ -376,9 +406,9 @@ def _create_impl(
     help="从诊断主题簇生成 MOC 笔记草稿（dry-run 默认，--yes 落盘）。",
 )
 def create_cmd(
-    threshold: float = typer.Option(0.75, "--threshold"),
+    resolution: float = typer.Option(DEFAULT_RESOLUTION, "--resolution"),
     cluster_index: int = typer.Option(0, "--cluster"),
-    max_size: int = typer.Option(50, "--max-size"),
+    max_size: int = typer.Option(DEFAULT_MAX_SIZE, "--max-size"),
     title: Optional[str] = typer.Option(None, "--title"),
     include_orphans: bool = typer.Option(False, "--include-orphans"),
     yes: bool = typer.Option(False, "--yes"),
@@ -387,14 +417,17 @@ def create_cmd(
     json_output: bool = typer.Option(
         False, "--json", help="JSON 输出（快捷方式，等同于 --format json）"
     ),
+    legacy_threshold: Optional[str] = typer.Option(None, "--threshold", hidden=True),
 ) -> None:
     """从诊断主题簇生成 MOC 笔记草稿。"""
     if json_output:
         output_format = "json"
     if output_format not in {"table", "json"}:
         _fail("format must be table or json", output_format)
-    if not 0 < threshold < 1:
-        _fail("threshold must be strictly between 0 and 1", output_format)
+    if legacy_threshold is not None:
+        _fail("--threshold was removed in #710; use --resolution instead", output_format)
+    if not math.isfinite(resolution) or resolution <= 0:
+        _fail("resolution must be positive", output_format)
     if cluster_index < 0:
         _fail("cluster index must be >= 0", output_format)
     if max_size < 1:
@@ -407,7 +440,7 @@ def create_cmd(
             assert_kb_writable(operation="moc create")
             active_config = ZKConfig.for_kb(config.base_dir)
             payload, moc, draft, cluster = _create_impl(
-                active_config, threshold, cluster_index, max_size, title, include_orphans, yes
+                active_config, resolution, cluster_index, max_size, title, include_orphans, yes
             )
     except (MocDiagnoseError, ValueError, OSError) as exc:
         _fail(str(exc), output_format)
@@ -425,7 +458,7 @@ def create_cmd(
 def _update_impl(
     active_config: ZKConfig,
     moc_id: Optional[str],
-    threshold: float,
+    resolution: float,
     apply: bool,
 ) -> tuple[list[dict[str, Any]], list[Note]]:
     """update 核心逻辑：诊断一次 → 每个 structure 笔记匹配簇 → diff → 可选应用。
@@ -449,10 +482,11 @@ def _update_impl(
 
     report = diagnose_moc_density(
         active_config,
-        thresholds=[threshold],
+        resolutions=[resolution],
         min_size=2,
-        suggest_threshold=threshold,
+        suggest_resolution=resolution,
         top=100,
+        compute_stability=False,
     )
     clusters = report.suggest.clusters if report.suggest is not None else []
 
@@ -521,21 +555,24 @@ def _update_impl(
 )
 def update_cmd(
     moc_id: Optional[str] = typer.Option(None, "--id", help="MOC 笔记 id（缺省=全部 structure）"),
-    threshold: float = typer.Option(0.75, "--threshold"),
+    resolution: float = typer.Option(DEFAULT_RESOLUTION, "--resolution"),
     yes: bool = typer.Option(False, "--yes"),
     kb: Optional[str] = typer.Option(None, "--kb", "-k"),
     output_format: str = typer.Option("table", "--format", "-f"),
     json_output: bool = typer.Option(
         False, "--json", help="JSON 输出（快捷方式，等同于 --format json）"
     ),
+    legacy_threshold: Optional[str] = typer.Option(None, "--threshold", hidden=True),
 ) -> None:
     """重扫主题簇，diff 现有 MOC 成员。"""
     if json_output:
         output_format = "json"
     if output_format not in {"table", "json"}:
         _fail("format must be table or json", output_format)
-    if not 0 < threshold < 1:
-        _fail("threshold must be strictly between 0 and 1", output_format)
+    if legacy_threshold is not None:
+        _fail("--threshold was removed in #710; use --resolution instead", output_format)
+    if not math.isfinite(resolution) or resolution <= 0:
+        _fail("resolution must be positive", output_format)
 
     try:
         with use_kb(kb):
@@ -543,7 +580,7 @@ def update_cmd(
 
             assert_kb_writable(operation="moc update")
             active_config = ZKConfig.for_kb(config.base_dir)
-            payloads, changed = _update_impl(active_config, moc_id, threshold, yes)
+            payloads, changed = _update_impl(active_config, moc_id, resolution, yes)
     except (MocDiagnoseError, ValueError, OSError) as exc:
         _fail(str(exc), output_format)
 
@@ -893,30 +930,50 @@ def remove_member_cmd(
     help="诊断永久笔记的语义密度和 MOC 聚类建议。",
 )
 def diagnose_cmd(
-    thresholds: str = typer.Option("0.70,0.75,0.78,0.80", "--thresholds"),
+    resolutions: str = typer.Option(_DEFAULT_RESOLUTIONS_TEXT, "--resolutions"),
     min_size: int = typer.Option(3, "--min-size"),
-    suggest_threshold: float = typer.Option(0.75, "--suggest-threshold"),
+    resolution: float = typer.Option(DEFAULT_RESOLUTION, "--resolution"),
+    k: int = typer.Option(DEFAULT_K, "--k"),
+    min_sim_percentile: Optional[float] = typer.Option(None, "--min-sim-percentile"),
     top: int = typer.Option(10, "--top"),
     kb: Optional[str] = typer.Option(None, "--kb", "-k"),
     output_format: str = typer.Option("table", "--format", "-f"),
     json_output: bool = typer.Option(False, "--json"),
+    legacy_thresholds: Optional[str] = typer.Option(None, "--thresholds", hidden=True),
+    legacy_suggest_threshold: Optional[str] = typer.Option(
+        None, "--suggest-threshold", hidden=True
+    ),
 ) -> None:
     """诊断永久笔记的语义密度和 MOC 聚类建议。"""
     if json_output:
         output_format = "json"
     if output_format not in {"table", "json"}:
         _fail("format must be table or json", output_format)
+    if legacy_thresholds is not None:
+        _fail(
+            "--thresholds was removed in #710; use --resolutions / --resolution instead",
+            output_format,
+        )
+    if legacy_suggest_threshold is not None:
+        _fail("--suggest-threshold was removed in #710; use --resolution instead", output_format)
     try:
-        parsed_thresholds = _parse_thresholds(thresholds)
+        parsed_resolutions = _parse_resolutions(resolutions)
         if min_size < 2:
             raise ValueError("min_size must be at least 2")
+        if k < 1:
+            raise ValueError("k must be at least 1")
+        if not math.isfinite(resolution) or resolution <= 0:
+            raise ValueError("resolution must be positive")
+        if min_sim_percentile is not None and (
+            not math.isfinite(min_sim_percentile) or not 0 <= min_sim_percentile <= 100
+        ):
+            raise ValueError("min_sim_percentile must be between 0 and 100")
         if top < 1:
             raise ValueError("top must be at least 1")
         if not any(
-            math.isclose(suggest_threshold, threshold, abs_tol=1e-9, rel_tol=0)
-            for threshold in parsed_thresholds
+            math.isclose(resolution, value, abs_tol=1e-9, rel_tol=0) for value in parsed_resolutions
         ):
-            raise ValueError("suggest threshold must be one of the supplied thresholds")
+            raise ValueError("resolution must be one of the supplied resolutions")
     except ValueError as exc:
         _fail(str(exc), output_format)
 
@@ -925,10 +982,12 @@ def diagnose_cmd(
             active_config = ZKConfig.for_kb(config.base_dir)
             report = diagnose_moc_density(
                 active_config,
-                thresholds=parsed_thresholds,
+                resolutions=parsed_resolutions,
                 min_size=min_size,
-                suggest_threshold=suggest_threshold,
+                suggest_resolution=resolution,
                 top=top,
+                k=k,
+                min_sim_percentile=min_sim_percentile,
             )
             payload = report_to_dict(report, kb=kb)
     except (MocDiagnoseError, ValueError, OSError) as exc:

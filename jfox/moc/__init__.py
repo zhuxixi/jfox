@@ -10,6 +10,15 @@ class MocDiagnoseError(RuntimeError):
     """永久笔记向量数据无法安全诊断时抛出。"""
 
 
+# 互为近邻图 + Louvain 的默认参数（纯原生常量，不触发重依赖加载，#710）。
+DEFAULT_K = 15
+DEFAULT_RESOLUTION = 1.0
+DEFAULT_RESOLUTIONS = (1.0, 1.5, 2.0, 3.0)
+DEFAULT_MAX_SIZE = 150
+DEFAULT_SEED = 42
+STABILITY_SEEDS = (43, 44, 45, 46)
+
+
 # 保留子包公开接口，但仅在调用方访问具体聚类符号时加载重依赖。
 _CLUSTER_EXPORTS = {
     "ClusterMember",
@@ -18,11 +27,16 @@ _CLUSTER_EXPORTS = {
     "MocDiagnoseReport",
     "OrphanNote",
     "OrphanSummary",
-    "ThresholdSummary",
-    "build_threshold_summary",
+    "ResolutionSummary",
+    "SuggestedReport",
+    "adjusted_rand_index",
+    "build_knn_graph",
+    "build_resolution_summary",
+    "cluster_labels",
     "compute_similarity",
-    "find_clusters_at_threshold",
+    "find_clusters",
     "semantic_orphan_indices",
+    "similarity_floor",
 }
 
 
@@ -40,13 +54,24 @@ __all__ = [
     "ClusterMember",
     "ClusterSummary",
     "CoverageReport",
+    "DEFAULT_K",
+    "DEFAULT_MAX_SIZE",
+    "DEFAULT_RESOLUTION",
+    "DEFAULT_RESOLUTIONS",
+    "DEFAULT_SEED",
     "MocDiagnoseError",
     "MocDiagnoseReport",
     "OrphanNote",
     "OrphanSummary",
-    "ThresholdSummary",
-    "build_threshold_summary",
+    "ResolutionSummary",
+    "STABILITY_SEEDS",
+    "SuggestedReport",
+    "adjusted_rand_index",
+    "build_knn_graph",
+    "build_resolution_summary",
+    "cluster_labels",
     "compute_similarity",
-    "find_clusters_at_threshold",
+    "find_clusters",
     "semantic_orphan_indices",
+    "similarity_floor",
 ]

@@ -68,7 +68,7 @@ def test_build_draft_title_override():
 
 
 def test_build_draft_rejects_oversized_cluster():
-    with pytest.raises(ValueError, match="exceeds --max-size"):
+    with pytest.raises(ValueError, match="exceeds --max-size.*--resolution"):
         build_moc_draft(_cluster(), _tags(), max_size=4)
 
 

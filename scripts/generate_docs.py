@@ -129,8 +129,16 @@ def normalize_parameter(parameter: click.Parameter) -> NormalizedParameter:
     )
 
 
+def _visible_parameters(command: click.Command) -> tuple[NormalizedParameter, ...]:
+    return tuple(
+        normalize_parameter(param)
+        for param in command.params
+        if not getattr(param, "hidden", False)
+    )
+
+
 def _command_usage(command: click.Command, path: str) -> str:
-    parameters = tuple(normalize_parameter(param) for param in command.params)
+    parameters = _visible_parameters(command)
     options = any(parameter.kind == "option" for parameter in parameters)
     arguments = [
         parameter.syntax if parameter.required else f"[{parameter.syntax}]"
@@ -152,7 +160,7 @@ def _walk_commands(command: click.Command, path: str) -> list[NormalizedCommand]
         is_group=isinstance(command, click.Group),
         usage=_command_usage(command, path),
         description_key=path,
-        parameters=tuple(normalize_parameter(param) for param in command.params),
+        parameters=_visible_parameters(command),
     )
     records = [normalized]
     if isinstance(command, click.Group):

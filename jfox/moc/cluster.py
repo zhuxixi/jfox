@@ -16,7 +16,15 @@ from ..models import NoteType
 from ..note_index import get_note_index
 from ..similarity import classify_vector_id  # noqa: F401
 from ..vector_store import VectorStore, VectorStoreReadError
-from . import MocDiagnoseError
+from . import (
+    DEFAULT_K,
+    DEFAULT_MAX_SIZE,  # noqa: F401
+    DEFAULT_RESOLUTION,
+    DEFAULT_RESOLUTIONS,  # noqa: F401
+    DEFAULT_SEED,
+    STABILITY_SEEDS,
+    MocDiagnoseError,
+)
 
 # 当前算法会构造 N×N 稠密矩阵，限制规模以避免内存无界增长。
 MAX_DENSE_CLUSTER_NOTES = 5000
@@ -42,13 +50,14 @@ class ClusterSummary:
 
 
 @dataclass
-class ThresholdSummary:
-    """单个相似度阈值下的聚类分布。"""
+class ResolutionSummary:
+    """单个 Louvain 分辨率下的聚类分布与种子稳定性摘要。"""
 
-    threshold: float
+    resolution: float
     cluster_count: int
     max_cluster_size: int
     orphan_count: int
+    stability_ari: Optional[float] = None
     clusters: List[List[int]] = field(default_factory=list)
 
 
@@ -87,9 +96,11 @@ class OrphanSummary:
 
 @dataclass
 class SuggestedReport:
-    """建议阈值下选出的聚类详情。"""
+    """建议分辨率下选出的聚类详情。"""
 
-    threshold: float
+    resolution: float
+    k: int = DEFAULT_K
+    min_sim_percentile: Optional[float] = None
     clusters: List[ClusterSummary] = field(default_factory=list)
 
 
@@ -98,7 +109,7 @@ class MocDiagnoseReport:
     """MOC 密度诊断服务返回的完整报告。"""
 
     coverage: CoverageReport
-    threshold_sweep: List[ThresholdSummary] = field(default_factory=list)
+    resolution_sweep: List[ResolutionSummary] = field(default_factory=list)
     suggest: Optional[SuggestedReport] = None
     orphans: OrphanSummary = field(default_factory=OrphanSummary)
     warnings: List[str] = field(default_factory=list)
@@ -122,35 +133,146 @@ def compute_similarity(embeddings: np.ndarray) -> np.ndarray:
     return similarity
 
 
-def find_clusters_at_threshold(
-    similarity: np.ndarray, threshold: float, min_size: int
-) -> List[List[int]]:
-    """在阈值化加权图中用 Louvain 社区发现查找语义聚类。
+def similarity_floor(similarity: np.ndarray, percentile: float) -> float:
+    """返回相似度矩阵上三角（不含对角线）元素的百分位值。
 
-    仅当 ``similarity > threshold`` 时建立边，相似度作为边权重参与模块度优化。
-    固定 ``seed=42`` 使相同输入的社区划分可复现。社区成员数至少达到 ``min_size``
-    才会报告，因此较小社区会成为语义孤儿。
+    用作互为近邻图的可选边权下限，含义与 S2 查重的百分位校准一致（#586）。
+    少于两篇笔记时没有笔记对，返回 ``-inf``（即不过滤）。
     """
-    if min_size < 2:
-        raise ValueError("min_size must be at least 2")
-
+    if not np.isfinite(percentile) or not 0 <= percentile <= 100:
+        raise ValueError("percentile must be between 0 and 100")
     matrix = np.asarray(similarity)
     if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
         raise ValueError("similarity must be a square matrix")
+    count = matrix.shape[0]
+    if count < 2:
+        return float("-inf")
+    mask = np.triu(np.ones((count, count), dtype=bool), k=1)
+    return float(np.percentile(matrix[mask], percentile))
 
+
+def build_knn_graph(similarity: np.ndarray, k: int, min_sim: Optional[float] = None) -> nx.Graph:
+    """构造互为近邻（mutual-kNN）加权图。
+
+    每篇笔记取相似度最高的 ``k`` 个邻居（同分按索引稳定排序，排除自身），
+    A、B 互在对方前 ``k`` 名时才连边，边权为相似度。相似度 ``<= 0`` 的边丢弃，
+    设置 ``min_sim`` 时再丢弃低于下限的边。``k`` 超过 ``n-1`` 时自动截断。
+    """
+    if k < 1:
+        raise ValueError("k must be at least 1")
+    matrix = np.asarray(similarity, dtype=np.float64)
+    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+        raise ValueError("similarity must be a square matrix")
+
+    count = matrix.shape[0]
     graph = nx.Graph()
-    graph.add_nodes_from(range(matrix.shape[0]))
-    rows, columns = np.where(np.triu(matrix > threshold, k=1))
-    weighted_edges = [
+    graph.add_nodes_from(range(count))
+    effective_k = min(k, count - 1)
+    if effective_k < 1:
+        return graph
+
+    ranking = matrix.copy()
+    np.fill_diagonal(ranking, -np.inf)
+    neighbors = np.argsort(-ranking, axis=1, kind="stable")[:, :effective_k]
+    is_neighbor = np.zeros((count, count), dtype=bool)
+    is_neighbor[np.repeat(np.arange(count), effective_k), neighbors.ravel()] = True
+
+    keep = is_neighbor & is_neighbor.T & (matrix > 0)
+    if min_sim is not None:
+        keep &= matrix >= min_sim
+    rows, columns = np.where(np.triu(keep, k=1))
+    graph.add_weighted_edges_from(
         (int(row), int(column), float(matrix[row, column]))
         for row, column in zip(rows.tolist(), columns.tolist())
-    ]
-    graph.add_weighted_edges_from(weighted_edges)
+    )
+    return graph
 
-    communities = community.louvain_communities(graph, weight="weight", resolution=1.0, seed=42)
-    clusters = [sorted(members) for members in communities]
-    clusters = [component for component in clusters if len(component) >= min_size]
-    return sorted(clusters, key=lambda component: (-len(component), component[0]))
+
+def _sorted_communities(
+    graph: nx.Graph, resolution: float, seed: int, nodes: Optional[Sequence[int]] = None
+) -> List[List[int]]:
+    """在（子）图上运行 Louvain，按 (-规模, 最小索引) 排序返回社区。"""
+    target = graph if nodes is None else graph.subgraph(nodes)
+    if target.number_of_nodes() == 0:
+        return []
+    communities = community.louvain_communities(
+        target, weight="weight", resolution=resolution, seed=seed
+    )
+    return sorted(
+        (sorted(members) for members in communities),
+        key=lambda members: (-len(members), members[0]),
+    )
+
+
+def find_clusters(
+    similarity: np.ndarray,
+    k: int = DEFAULT_K,
+    resolution: float = DEFAULT_RESOLUTION,
+    min_size: int = 3,
+    seed: int = DEFAULT_SEED,
+    min_sim: Optional[float] = None,
+    graph: Optional[nx.Graph] = None,
+) -> List[List[int]]:
+    """互为近邻图 + Louvain 扁平聚类。
+
+    仅当 A、B 互在对方相似度前 ``k`` 名且相似度 ``> 0``（并满足可选 ``min_sim``）时建边，
+    边权为余弦相似度。固定 ``seed=42`` 使相同输入的社区划分可复现。成员数少于
+    ``min_size`` 的社区不报告，其节点成为语义孤儿。可传入预构建的 ``graph`` 以便
+    在多分辨率扫描或稳定性复算中复用建图结果。
+    """
+    if min_size < 2:
+        raise ValueError("min_size must be at least 2")
+    if not np.isfinite(resolution) or resolution <= 0:
+        raise ValueError("resolution must be positive")
+
+    if graph is None:
+        graph = build_knn_graph(similarity, k, min_sim=min_sim)
+    return [
+        members
+        for members in _sorted_communities(graph, resolution, seed)
+        if len(members) >= min_size
+    ]
+
+
+def cluster_labels(node_count: int, clusters: Sequence[Sequence[int]]) -> np.ndarray:
+    """把簇列表转成逐节点标签；孤儿各自获得唯一标签（视为单点簇）。"""
+    labels = np.arange(node_count, dtype=np.int64) + node_count
+    for label, members in enumerate(clusters):
+        labels[list(members)] = label
+    return labels
+
+
+def adjusted_rand_index(labels_a: Sequence[int], labels_b: Sequence[int]) -> float:
+    """计算两组标签的 Adjusted Rand Index（1.0 表示分组完全一致）。
+
+    纯 numpy 实现，避免核心路径依赖 scikit-learn。两组划分都退化
+    （期望值等于上界）时返回 1.0，与 scikit-learn 约定一致。
+    """
+    first = np.asarray(labels_a)
+    second = np.asarray(labels_b)
+    if first.shape != second.shape or first.ndim != 1:
+        raise ValueError("labels must be one-dimensional sequences of equal length")
+    count = first.shape[0]
+    if count < 2:
+        return 1.0
+
+    _, first_index = np.unique(first, return_inverse=True)
+    _, second_index = np.unique(second, return_inverse=True)
+    contingency = np.zeros((first_index.max() + 1, second_index.max() + 1), dtype=np.int64)
+    np.add.at(contingency, (first_index, second_index), 1)
+
+    def pairs(values: np.ndarray) -> float:
+        values = values.astype(np.float64)
+        return float(np.sum(values * (values - 1) / 2))
+
+    index = pairs(contingency)
+    first_pairs = pairs(contingency.sum(axis=1))
+    second_pairs = pairs(contingency.sum(axis=0))
+    expected = first_pairs * second_pairs / (count * (count - 1) / 2)
+    maximum = (first_pairs + second_pairs) / 2
+    if np.isclose(maximum, expected):
+        return 1.0
+    return float((index - expected) / (maximum - expected))
 
 
 def semantic_orphan_indices(node_count: int, clusters: Sequence[Sequence[int]]) -> List[int]:
@@ -162,21 +284,64 @@ def semantic_orphan_indices(node_count: int, clusters: Sequence[Sequence[int]]) 
     return [index for index in range(node_count) if index not in clustered]
 
 
-def build_threshold_summary(
-    similarity: np.ndarray, threshold: float, min_size: int
-) -> ThresholdSummary:
-    """构建单个阈值的精简分布摘要。"""
+def build_resolution_summary(
+    similarity: np.ndarray,
+    resolution: float,
+    min_size: int,
+    *,
+    k: int = DEFAULT_K,
+    min_sim: Optional[float] = None,
+    graph: Optional[nx.Graph] = None,
+    compute_stability: bool = True,
+) -> ResolutionSummary:
+    """构建单个分辨率的分布与种子稳定性摘要。"""
     matrix = np.asarray(similarity)
     if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
         raise ValueError("similarity must be a square matrix")
 
-    clusters = find_clusters_at_threshold(matrix, threshold, min_size)
-    orphan_count = len(semantic_orphan_indices(matrix.shape[0], clusters))
-    return ThresholdSummary(
-        threshold=float(threshold),
+    node_count = matrix.shape[0]
+    if graph is None:
+        graph = build_knn_graph(matrix, k, min_sim=min_sim)
+    clusters = find_clusters(
+        matrix,
+        k=k,
+        resolution=resolution,
+        min_size=min_size,
+        seed=DEFAULT_SEED,
+        min_sim=min_sim,
+        graph=graph,
+    )
+    orphan_count = len(semantic_orphan_indices(node_count, clusters))
+
+    stability_ari: Optional[float] = None
+    if compute_stability and node_count > 0:
+        base_labels = cluster_labels(node_count, clusters)
+        scores = [
+            adjusted_rand_index(
+                base_labels,
+                cluster_labels(
+                    node_count,
+                    find_clusters(
+                        matrix,
+                        k=k,
+                        resolution=resolution,
+                        min_size=min_size,
+                        seed=seed,
+                        min_sim=min_sim,
+                        graph=graph,
+                    ),
+                ),
+            )
+            for seed in STABILITY_SEEDS
+        ]
+        stability_ari = float(np.mean(scores))
+
+    return ResolutionSummary(
+        resolution=float(resolution),
         cluster_count=len(clusters),
         max_cluster_size=max((len(cluster) for cluster in clusters), default=0),
         orphan_count=orphan_count,
+        stability_ari=stability_ari,
         clusters=clusters,
     )
 
@@ -216,10 +381,14 @@ def _cluster_members(
 
 def diagnose_moc_density(
     config: ZKConfig,
-    thresholds: Sequence[float],
+    resolutions: Sequence[float],
     min_size: int,
-    suggest_threshold: float,
+    suggest_resolution: float,
     top: int,
+    *,
+    k: int = DEFAULT_K,
+    min_sim_percentile: Optional[float] = None,
+    compute_stability: bool = True,
 ) -> MocDiagnoseReport:
     """诊断活跃永久笔记之间的语义密度。
 
@@ -229,6 +398,20 @@ def diagnose_moc_density(
         raise ValueError("min_size must be at least 2")
     if top < 1:
         raise ValueError("top must be at least 1")
+    if k < 1:
+        raise ValueError("k must be at least 1")
+    if not resolutions:
+        raise ValueError("resolutions must not be empty")
+    if any(not np.isfinite(value) or value <= 0 for value in resolutions):
+        raise ValueError("resolutions must be positive")
+    if not np.isfinite(suggest_resolution) or suggest_resolution <= 0:
+        raise ValueError("suggest_resolution must be positive")
+    if not any(np.isclose(value, suggest_resolution, atol=1e-9) for value in resolutions):
+        raise ValueError("suggest_resolution must be included in resolutions")
+    if min_sim_percentile is not None and (
+        not np.isfinite(min_sim_percentile) or not 0 <= min_sim_percentile <= 100
+    ):
+        raise ValueError("min_sim_percentile must be between 0 and 100")
 
     warnings: List[str] = []
     try:
@@ -348,16 +531,27 @@ def diagnose_moc_density(
         warnings.append(f"Vector index contains {coverage.vector_orphans} permanent orphan(s)")
     coverage.warnings = list(warnings)
 
-    threshold_sweep = [
-        build_threshold_summary(similarity, threshold, min_size) for threshold in thresholds
+    min_sim = (
+        similarity_floor(similarity, min_sim_percentile) if min_sim_percentile is not None else None
+    )
+    knn_graph = build_knn_graph(similarity, k=k, min_sim=min_sim)
+    resolution_sweep = [
+        build_resolution_summary(
+            similarity,
+            resolution,
+            min_size,
+            k=k,
+            min_sim=min_sim,
+            graph=knn_graph,
+            compute_stability=compute_stability,
+        )
+        for resolution in resolutions
     ]
     matching = [
         summary
-        for summary in threshold_sweep
-        if np.isclose(summary.threshold, suggest_threshold, atol=1e-9)
+        for summary in resolution_sweep
+        if np.isclose(summary.resolution, suggest_resolution, atol=1e-9)
     ]
-    if not matching:
-        raise ValueError("suggest_threshold must be included in thresholds")
     suggested_summary = matching[0]
 
     graph_available = False
@@ -393,7 +587,9 @@ def diagnose_moc_density(
         )
     )
     suggested = SuggestedReport(
-        threshold=suggested_summary.threshold,
+        resolution=suggested_summary.resolution,
+        k=k,
+        min_sim_percentile=min_sim_percentile,
         clusters=detailed_clusters[:top],
     )
 
@@ -423,7 +619,7 @@ def diagnose_moc_density(
 
     return MocDiagnoseReport(
         coverage=coverage,
-        threshold_sweep=threshold_sweep,
+        resolution_sweep=resolution_sweep,
         suggest=suggested,
         orphans=OrphanSummary(count=len(orphan_notes), notes=orphan_notes),
         warnings=warnings,

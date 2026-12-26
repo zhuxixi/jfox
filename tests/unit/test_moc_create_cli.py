@@ -16,8 +16,8 @@ from jfox.moc.cluster import (
     CoverageReport,
     MocDiagnoseReport,
     OrphanSummary,
+    ResolutionSummary,
     SuggestedReport,
-    ThresholdSummary,
 )
 from jfox.models import Note, NoteType
 from jfox.note_index import NoteMeta
@@ -39,9 +39,9 @@ def _report() -> MocDiagnoseReport:
     member = ClusterMember(id="2", title="Zima CR Flow", link_degree=5, mean_similarity=0.9)
     return MocDiagnoseReport(
         coverage=CoverageReport(filesystem=2, vector=2, vector_orphans=0, bm25=2),
-        threshold_sweep=[ThresholdSummary(0.65, 1, 2, 0)],
+        resolution_sweep=[ResolutionSummary(1.0, 1, 2, 0)],
         suggest=SuggestedReport(
-            threshold=0.65,
+            resolution=1.0,
             clusters=[ClusterSummary(size=2, members=[hub, member], hub=hub)],
         ),
         orphans=OrphanSummary(count=0),
@@ -117,6 +117,7 @@ def test_create_yes_writes_moc():
     assert result.exit_code == 0
     payload = json.loads(_strip_ansi(result.output))
     assert payload["success"] is True
+    assert payload["resolution"] == 1.0
     assert payload["created"]["id"] == "20260822000001"
     assert mock_write.call_count == 1
 
@@ -163,6 +164,7 @@ def test_create_rejects_oversized_cluster():
     payload = json.loads(_strip_ansi(result.output))
     assert payload["success"] is False
     assert "exceeds --max-size" in payload["error"]
+    assert "--resolution" in payload["error"]
 
 
 def test_create_dry_run_shows_ghost_warnings_in_table():
@@ -220,5 +222,20 @@ def test_create_json_shorthand_matches_format_json():
     assert result.exit_code == 0
     payload = json.loads(_strip_ansi(result.output))
     assert payload["success"] is True
+    assert payload["resolution"] == 1.0
     assert payload["created"]["id"] == "20260822000001"
     assert mock_write.call_count == 1
+
+
+def test_create_propagates_resolution_and_skips_stability():
+    """create --resolution 透传给 diagnose_moc_density，并关闭 sweep 稳定性重跑。"""
+    with patch("jfox.moc.cli.diagnose_moc_density", return_value=_report()) as diagnose:
+        with patch("jfox.moc.cli.get_note_index") as mock_index:
+            mock_index.return_value.get_all_meta.return_value = _mock_meta()
+            with patch("jfox.moc.cli.verify_members_on_disk", return_value=({"1", "2"}, [])):
+                result = runner.invoke(app, ["moc", "create", "--resolution", "2.0", "--json"])
+
+    assert result.exit_code == 0
+    assert diagnose.call_args.kwargs["resolutions"] == [2.0]
+    assert diagnose.call_args.kwargs["suggest_resolution"] == 2.0
+    assert diagnose.call_args.kwargs["compute_stability"] is False

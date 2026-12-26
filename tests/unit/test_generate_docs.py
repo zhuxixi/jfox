@@ -137,6 +137,27 @@ def test_command_usage_marks_optional_positional_arguments():
     assert command_record.usage == "jfox command REQUIRED [OPTIONAL]"
 
 
+def test_extract_commands_excludes_hidden_options():
+    @click.command()
+    @click.option("--resolution", type=float, default=1.0)
+    @click.option("--threshold", type=str, default=None, hidden=True)
+    def diagnose(resolution, threshold):
+        return resolution, threshold
+
+    @click.command()
+    @click.option("--legacy", type=str, default=None, hidden=True)
+    def hidden_only(legacy):
+        return legacy
+
+    root = click.Group("root", commands={"diagnose": diagnose, "hidden-only": hidden_only})
+    commands = {item.path: item for item in extract_commands(root)}
+
+    assert [param.name for param in commands["jfox diagnose"].parameters] == ["resolution"]
+    assert commands["jfox diagnose"].usage == "jfox diagnose [OPTIONS]"
+    assert commands["jfox hidden-only"].parameters == ()
+    assert commands["jfox hidden-only"].usage == "jfox hidden-only"
+
+
 def test_description_load_reads_prose_only_catalog(tmp_path: Path):
     catalog = tmp_path / "descriptions.yaml"
     catalog.write_text(

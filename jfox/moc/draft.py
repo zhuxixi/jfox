@@ -48,7 +48,7 @@ def build_moc_draft(
     """把诊断簇渲染成 MOC 草稿。
 
     规则：
-    - 簇 size 超过 max_size 时拒绝（ValueError），提示提高阈值拆分。
+    - 簇 size 超过 max_size 时拒绝（ValueError），提示提高分辨率拆分。
     - 成员按共享 tag 分组：tag 计数 >= max(2, 10% * size) 成组，余下「其他」。
     - 组内 hub 置顶，其余按 mean_similarity 降序。
     """
@@ -56,7 +56,7 @@ def build_moc_draft(
     if len(members) > max_size:
         raise ValueError(
             f"Cluster size {len(members)} exceeds --max-size {max_size}; "
-            "raise --threshold to split the cluster or pass a larger --max-size explicitly"
+            "raise --resolution to split the cluster or pass a larger --max-size explicitly"
         )
 
     hub = cluster.hub
