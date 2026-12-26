@@ -159,7 +159,7 @@ else:
 
 ### moc
 
-`moc` 全部命令（`diagnose / create / update / add-member / remove-member`）本就带 `success`，本轮未改动：成功均为 `success` + 各自业务字段（`diagnose` 含 `coverage{...}, threshold_sweep[], orphans{...}`；`create` 含 `cluster{...}, draft{...}, created`；`update` 含 `updates[], applied`；`add-member/remove-member` 平铺操作结果），失败为 `{success, error}`。
+`moc` 全部命令（`diagnose / create / update / add-member / remove-member`）均带顶层 `success`：成功均为 `success` + 各自业务字段（`diagnose` 含 `coverage{...}, resolution_sweep[](resolution, cluster_count, max_cluster_size, orphan_count, stability_ari), suggest{resolution, k, min_sim_percentile, clusters[]}, orphans{...}`；`create` 含 `resolution, cluster{...}, draft{...}, created`；`update` 含 `updates[], applied`；`add-member/remove-member` 平铺操作结果），失败（含传入已移除的 `--threshold` / `--thresholds` / `--suggest-threshold` 迁移报错）为 `{success: false, error}` + 退出码 1。
 
 ### similarity
 

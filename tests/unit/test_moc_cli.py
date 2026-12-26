@@ -22,8 +22,8 @@ from jfox.moc.cluster import (
     MocDiagnoseReport,
     OrphanNote,
     OrphanSummary,
+    ResolutionSummary,
     SuggestedReport,
-    ThresholdSummary,
 )
 
 runner = CliRunner()
@@ -42,14 +42,16 @@ def _report() -> MocDiagnoseReport:
             bm25_coverage_ratio=0.8,
             warnings=["Vector index contains 2 permanent orphan(s)"],
         ),
-        threshold_sweep=[
-            ThresholdSummary(0.55, 1, 3, 2),
-            ThresholdSummary(0.6, 1, 3, 2),
-            ThresholdSummary(0.65, 1, 3, 2),
-            ThresholdSummary(0.7, 0, 0, 5),
+        resolution_sweep=[
+            ResolutionSummary(1.0, 1, 3, 2, stability_ari=0.82),
+            ResolutionSummary(1.5, 1, 3, 2, stability_ari=0.78),
+            ResolutionSummary(2.0, 1, 3, 2, stability_ari=0.73),
+            ResolutionSummary(3.0, 0, 0, 5, stability_ari=1.0),
         ],
         suggest=SuggestedReport(
-            threshold=0.65,
+            resolution=1.0,
+            k=15,
+            min_sim_percentile=None,
             clusters=[ClusterSummary(size=1, members=[member], hub=member)],
         ),
         orphans=OrphanSummary(count=2, notes=[OrphanNote("1", "Alpha", True, True)]),
@@ -96,26 +98,38 @@ def test_moc_diagnose_help_preserves_exact_baseline_contract():
     assert lines.count("诊断永久笔记的语义密度和 MOC 聚类建议。") == 1
 
 
-def test_moc_create_help_uses_louvain_default_threshold():
+def test_moc_create_help_uses_knn_resolution_and_relaxed_max_size_defaults():
     result = root_runner.invoke(app, ["moc", "create", "--help"])
 
     assert result.exit_code == 0
-    assert "[default: 0.75]" in result.output
+    output = _strip_ansi(result.output)
+    assert "--resolution" in output
+    assert "[default: 1.0]" in output
+    assert "[default: 150]" in output
+    assert "--threshold" not in output
 
 
-def test_moc_update_help_uses_louvain_default_threshold():
+def test_moc_update_help_uses_knn_resolution_default():
     result = root_runner.invoke(app, ["moc", "update", "--help"])
 
     assert result.exit_code == 0
-    assert "[default: 0.75]" in result.output
+    output = _strip_ansi(result.output)
+    assert "--resolution" in output
+    assert "[default: 1.0]" in output
+    assert "--threshold" not in output
 
 
-def test_moc_diagnose_help_uses_louvain_defaults():
+def test_moc_diagnose_help_uses_knn_defaults_and_hides_legacy_options():
     result = root_runner.invoke(app, ["moc", "diagnose", "--help"])
 
     assert result.exit_code == 0
-    assert "[default: 0.70,0.75,0.78,0.80]" in result.output
-    assert result.output.count("[default: 0.75]") == 1
+    output = _strip_ansi(result.output)
+    assert "[default: 1.0,1.5,2.0,3.0]" in output
+    assert "[default: 1.0]" in output
+    assert "[default: 15]" in output
+    assert "--min-sim-percentile" in output
+    assert "--thresholds" not in output
+    assert "--suggest-threshold" not in output
 
 
 def test_import_root_cli_keeps_moc_registered_without_heavy_dependencies():
@@ -160,22 +174,25 @@ def test_diagnose_json_contract():
     assert payload["success"] is True
     assert payload["coverage"]["vector_orphans"] == 2
     assert payload["coverage"]["archived_in_index"] == 2
-    assert payload["suggest"]["threshold"] == 0.65
+    assert payload["suggest"]["resolution"] == 1.0
+    assert payload["suggest"]["k"] == 15
+    assert payload["suggest"]["min_sim_percentile"] is None
+    assert payload["resolution_sweep"][0]["stability_ari"] == 0.82
     assert set(payload) == {
         "success",
         "kb",
         "coverage",
-        "threshold_sweep",
+        "resolution_sweep",
         "suggest",
         "orphans",
         "warnings",
     }
 
 
-def test_suggest_threshold_must_be_in_sweep():
+def test_suggest_resolution_must_be_in_sweep():
     result = runner.invoke(
         moc_app,
-        ["diagnose", "--thresholds", "0.6,0.7", "--suggest-threshold", "0.65"],
+        ["diagnose", "--resolutions", "1.0,2.0", "--resolution", "1.5"],
     )
     assert result.exit_code == 1
     assert "must be one of" in _strip_ansi(result.output)
@@ -250,13 +267,15 @@ def test_diagnose_table_has_four_sections_and_permanent_only_coverage():
     assert result.exit_code == 0, result.output
     for heading in (
         "Permanent coverage",
-        "Threshold sensitivity",
+        "Resolution sensitivity",
         "Suggested MOC clusters",
         "Permanent orphans",
     ):
         assert result.output.count(heading) == 1
+    assert "stability_ari" in result.output
+    assert "0.820" in result.output
     coverage_output = result.output.split("Permanent coverage", 1)[1].split(
-        "Threshold sensitivity", 1
+        "Resolution sensitivity", 1
     )[0]
     for note_type in ("candidate", "session", "fleeting"):
         assert note_type not in coverage_output.lower()
@@ -281,17 +300,17 @@ def test_diagnose_table_hides_archived_info_line_when_zero():
 
 
 @pytest.mark.parametrize(
-    "thresholds, message",
+    "resolutions, message",
     [
-        ("0.5,nope", "invalid threshold"),
-        ("0.5,,0.7", "must not be empty"),
-        ("0.5,0.5", "duplicate"),
-        ("0,0.7", "strictly between"),
-        ("0.5,1", "strictly between"),
+        ("1.0,nope", "invalid resolution"),
+        ("1.0,,2.0", "must not be empty"),
+        ("1.0,1.0", "duplicate"),
+        ("0,1.0", "must be positive"),
+        ("-0.5,1.0", "must be positive"),
     ],
 )
-def test_threshold_validation(thresholds, message):
-    result = runner.invoke(moc_app, ["diagnose", "--thresholds", thresholds])
+def test_resolution_validation(resolutions, message):
+    result = runner.invoke(moc_app, ["diagnose", "--resolutions", resolutions])
     assert result.exit_code == 1
     assert message in _strip_ansi(result.output)
 
@@ -300,6 +319,10 @@ def test_threshold_validation(thresholds, message):
     "args, message",
     [
         (["--min-size", "1"], "min_size must be at least 2"),
+        (["--k", "0"], "k must be at least 1"),
+        (["--resolution", "0"], "resolution must be positive"),
+        (["--min-sim-percentile", "-1"], "min_sim_percentile must be between 0 and 100"),
+        (["--min-sim-percentile", "101"], "min_sim_percentile must be between 0 and 100"),
         (["--top", "0"], "top must be at least 1"),
         (["--format", "yaml"], "format must be table or json"),
     ],
@@ -308,6 +331,50 @@ def test_option_validation(args, message):
     result = runner.invoke(moc_app, ["diagnose", *args])
     assert result.exit_code == 1
     assert message in _strip_ansi(result.output)
+
+
+@pytest.mark.parametrize(
+    "cli_args",
+    [
+        ["diagnose", "--thresholds", "0.7,0.75"],
+        ["diagnose", "--suggest-threshold", "0.75"],
+        ["create", "--threshold", "0.75"],
+        ["update", "--threshold", "0.75"],
+    ],
+)
+@pytest.mark.parametrize("as_json", [False, True])
+def test_legacy_threshold_options_fail_with_migration_hint(cli_args, as_json):
+    args = [*cli_args, "--json"] if as_json else list(cli_args)
+    result = runner.invoke(moc_app, args)
+    assert result.exit_code == 1
+    if as_json:
+        payload = json.loads(result.output)
+        assert payload["success"] is False
+        assert "--resolution" in payload["error"]
+        assert "#710" in payload["error"]
+    else:
+        output = _strip_ansi(result.output)
+        assert "--resolution" in output
+        assert "#710" in output
+
+
+def test_diagnose_k_and_short_kb_flags_do_not_collide():
+    context = MagicMock()
+    context.__enter__.return_value = None
+    context.__exit__.return_value = False
+    with (
+        patch("jfox.moc.cli.use_kb", return_value=context) as use_kb,
+        patch("jfox.moc.cli.config.base_dir", MagicMock(name="work")),
+        patch("jfox.moc.cli.diagnose_moc_density", return_value=_report()) as diagnose,
+    ):
+        result = runner.invoke(
+            moc_app,
+            ["diagnose", "--k", "10", "-k", "work", "--min-sim-percentile", "90", "--json"],
+        )
+    assert result.exit_code == 0, result.output
+    use_kb.assert_called_once_with("work")
+    assert diagnose.call_args.kwargs["k"] == 10
+    assert diagnose.call_args.kwargs["min_sim_percentile"] == 90.0
 
 
 def test_kb_is_propagated_and_active_config_is_used():

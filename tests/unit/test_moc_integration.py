@@ -15,8 +15,8 @@ from jfox.moc.cluster import (
     CoverageReport,
     MocDiagnoseReport,
     OrphanSummary,
+    ResolutionSummary,
     SuggestedReport,
-    ThresholdSummary,
 )
 from jfox.models import Note, NoteType
 from jfox.note import _atomic_write, list_notes, load_note_by_id, update_note
@@ -95,8 +95,8 @@ def _report(member_ids):
     cluster = ClusterSummary(size=len(members), members=members, hub=members[0])
     return MocDiagnoseReport(
         coverage=CoverageReport(filesystem=2, vector=2, vector_orphans=0, bm25=2),
-        threshold_sweep=[ThresholdSummary(0.65, 1, len(members), 0)],
-        suggest=SuggestedReport(threshold=0.65, clusters=[cluster]),
+        resolution_sweep=[ResolutionSummary(1.0, 1, len(members), 0)],
+        suggest=SuggestedReport(resolution=1.0, clusters=[cluster]),
         orphans=OrphanSummary(count=0),
         warnings=[],
     )
@@ -109,7 +109,7 @@ def test_create_then_update_end_to_end(seeded_kb):
         return_value=_report(["20260820000001", "20260820000002"]),
     ):
         payload, moc, _draft_obj, _cluster_obj = _create_impl(
-            seeded_kb, 0.65, 0, 50, None, False, True
+            seeded_kb, 1.0, 0, 150, None, False, True
         )
 
     assert moc is not None
@@ -144,7 +144,7 @@ def test_create_then_update_end_to_end(seeded_kb):
         "jfox.moc.cli.diagnose_moc_density",
         return_value=_report(["20260820000001", "20260820000002", "20260820000003"]),
     ):
-        payloads, changed = _update_impl(seeded_kb, moc.id, 0.65, True)
+        payloads, changed = _update_impl(seeded_kb, moc.id, 1.0, True)
 
     assert len(payloads) == 1
     assert [m["id"] for m in payloads[0]["add"]] == ["20260820000003"]

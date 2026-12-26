@@ -16,8 +16,8 @@ from jfox.moc.cluster import (
     CoverageReport,
     MocDiagnoseReport,
     OrphanSummary,
+    ResolutionSummary,
     SuggestedReport,
-    ThresholdSummary,
 )
 from jfox.models import Note, NoteType
 from jfox.note_index import NoteMeta
@@ -41,9 +41,9 @@ def _report() -> MocDiagnoseReport:
     three = ClusterMember(id="3", title="Zima Gem V2", link_degree=3, mean_similarity=0.85)
     return MocDiagnoseReport(
         coverage=CoverageReport(filesystem=3, vector=3, vector_orphans=0, bm25=3),
-        threshold_sweep=[ThresholdSummary(0.65, 1, 3, 0)],
+        resolution_sweep=[ResolutionSummary(1.0, 1, 3, 0)],
         suggest=SuggestedReport(
-            threshold=0.65,
+            resolution=1.0,
             clusters=[ClusterSummary(size=3, members=[hub, two, three], hub=hub)],
         ),
         orphans=OrphanSummary(count=0),
@@ -142,9 +142,9 @@ def test_update_skips_moc_with_no_matching_cluster():
     hub = ClusterMember(id="1", title="Zima Hub", link_degree=10, mean_similarity=0.95)
     report = MocDiagnoseReport(
         coverage=CoverageReport(filesystem=1, vector=1, vector_orphans=0, bm25=1),
-        threshold_sweep=[ThresholdSummary(0.65, 1, 1, 0)],
+        resolution_sweep=[ResolutionSummary(1.0, 1, 1, 0)],
         suggest=SuggestedReport(
-            threshold=0.65,
+            resolution=1.0,
             clusters=[ClusterSummary(size=1, members=[hub], hub=hub)],
         ),
         orphans=OrphanSummary(count=0),
@@ -268,3 +268,20 @@ def test_update_json_shorthand_matches_format_json():
     assert [m["id"] for m in first["add"]] == ["3"]
     assert first["remove"] == ["99"]
     assert first["kept"] == 2
+
+
+def test_update_propagates_resolution_and_skips_stability():
+    """update --resolution 透传给 diagnose_moc_density，并关闭 sweep 稳定性重跑。"""
+    with patch("jfox.moc.cli.diagnose_moc_density", return_value=_report()) as diagnose:
+        with patch("jfox.moc.cli.list_notes", return_value=[_moc_note()]):
+            with patch("jfox.moc.cli.get_note_index") as mock_index:
+                mock_index.return_value.get_all_meta.return_value = _mock_meta()
+                with patch(
+                    "jfox.moc.cli.verify_members_on_disk", return_value=({"1", "2", "3"}, [])
+                ):
+                    result = runner.invoke(app, ["moc", "update", "--resolution", "1.5", "--json"])
+
+    assert result.exit_code == 0
+    assert diagnose.call_args.kwargs["resolutions"] == [1.5]
+    assert diagnose.call_args.kwargs["suggest_resolution"] == 1.5
+    assert diagnose.call_args.kwargs["compute_stability"] is False

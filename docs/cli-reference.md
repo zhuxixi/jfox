@@ -960,9 +960,9 @@ jfox moc create [OPTIONS]
 
 | Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
 |---|---|---|---|---|---|---|---|
-| `threshold` | `--threshold` | FLOAT | no | `0.75` | — | no | no |
+| `resolution` | `--resolution` | FLOAT | no | `1.0` | — | no | no |
 | `cluster_index` | `--cluster` | INTEGER | no | `0` | — | no | no |
-| `max_size` | `--max-size` | INTEGER | no | `50` | — | no | no |
+| `max_size` | `--max-size` | INTEGER | no | `150` | — | no | no |
 | `title` | `--title` | TEXT | no | — | — | no | no |
 | `include_orphans` | `--include-orphans` | BOOL | no | `false` | — | no | yes |
 | `yes` | `--yes` | BOOL | no | `false` | — | no | yes |
@@ -982,9 +982,11 @@ jfox moc diagnose [OPTIONS]
 
 | Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
 |---|---|---|---|---|---|---|---|
-| `thresholds` | `--thresholds` | TEXT | no | `0.70,0.75,0.78,0.80` | — | no | no |
+| `resolutions` | `--resolutions` | TEXT | no | `1.0,1.5,2.0,3.0` | — | no | no |
 | `min_size` | `--min-size` | INTEGER | no | `3` | — | no | no |
-| `suggest_threshold` | `--suggest-threshold` | FLOAT | no | `0.75` | — | no | no |
+| `resolution` | `--resolution` | FLOAT | no | `1.0` | — | no | no |
+| `k` | `--k` | INTEGER | no | `15` | — | no | no |
+| `min_sim_percentile` | `--min-sim-percentile` | FLOAT | no | — | — | no | no |
 | `top` | `--top` | INTEGER | no | `10` | — | no | no |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
@@ -1021,7 +1023,7 @@ jfox moc update [OPTIONS]
 | Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
 |---|---|---|---|---|---|---|---|
 | `moc_id` | `--id` | TEXT | no | — | — | no | no |
-| `threshold` | `--threshold` | FLOAT | no | `0.75` | — | no | no |
+| `resolution` | `--resolution` | FLOAT | no | `1.0` | — | no | no |
 | `yes` | `--yes` | BOOL | no | `false` | — | no | yes |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |

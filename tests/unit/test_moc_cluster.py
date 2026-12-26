@@ -10,14 +10,21 @@ import pytest
 from jfox.bm25_index import BM25Index
 from jfox.config import ZKConfig
 from jfox.moc.cluster import (
+    DEFAULT_K,
+    DEFAULT_RESOLUTION,
     MAX_DENSE_CLUSTER_NOTES,
     MocDiagnoseError,
-    build_threshold_summary,
+    ResolutionSummary,
+    adjusted_rand_index,
+    build_knn_graph,
+    build_resolution_summary,
     classify_vector_id,
+    cluster_labels,
     compute_similarity,
     diagnose_moc_density,
-    find_clusters_at_threshold,
+    find_clusters,
     semantic_orphan_indices,
+    similarity_floor,
 )
 from jfox.models import NoteType
 from jfox.note_index import NoteMeta
@@ -46,16 +53,88 @@ def test_compute_similarity_normalizes_rows_and_zeros_diagonal():
     assert similarity[0, 2] < 0.1
 
 
+def test_similarity_floor_computes_upper_triangle_percentile():
+    similarity = np.array(
+        [
+            [0.0, 0.2, 0.8],
+            [0.2, 0.0, 0.5],
+            [0.8, 0.5, 0.0],
+        ],
+        dtype=np.float32,
+    )
+
+    assert similarity_floor(similarity, 50) == pytest.approx(0.5)
+    assert similarity_floor(similarity, 0) == pytest.approx(0.2)
+    assert similarity_floor(similarity, 100) == pytest.approx(0.8)
+
+
+def test_similarity_floor_handles_small_matrix_and_invalid_inputs():
+    assert similarity_floor(np.zeros((0, 0), dtype=np.float32), 90) == float("-inf")
+    assert similarity_floor(np.zeros((1, 1), dtype=np.float32), 90) == float("-inf")
+    with pytest.raises(ValueError, match="between 0 and 100"):
+        similarity_floor(np.eye(2), -1)
+    with pytest.raises(ValueError, match="between 0 and 100"):
+        similarity_floor(np.eye(2), 101)
+    with pytest.raises(ValueError, match="square"):
+        similarity_floor(np.zeros((2, 3)), 50)
+
+
+def test_build_knn_graph_requires_mutual_neighbors():
+    # 0、1、2 构成紧密小团，3 的唯一近邻是 0，但 0 的 top-2 是 {1, 2} 不含 3 -> (0, 3) 不应连边。
+    similarity = np.array(
+        [
+            [0.0, 0.9, 0.85, 0.4],
+            [0.9, 0.0, 0.88, 0.1],
+            [0.85, 0.88, 0.0, 0.1],
+            [0.4, 0.1, 0.1, 0.0],
+        ],
+        dtype=np.float32,
+    )
+
+    graph = build_knn_graph(similarity, k=2)
+
+    assert sorted(graph.edges()) == [(0, 1), (0, 2), (1, 2)]
+    assert graph.degree(3) == 0
+
+
+def test_build_knn_graph_clamps_k_and_filters_min_sim_and_non_positive():
+    similarity = np.array(
+        [
+            [0.0, 0.9, 0.3, -0.5, 0.0],
+            [0.9, 0.0, 0.2, 0.0, 0.0],
+            [0.3, 0.2, 0.0, 0.0, 0.0],
+            [-0.5, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+
+    graph = build_knn_graph(similarity, k=50)
+    assert sorted(graph.edges()) == [(0, 1), (0, 2), (1, 2)]
+    assert graph.degree(3) == 0
+    assert graph.degree(4) == 0
+
+    filtered = build_knn_graph(similarity, k=50, min_sim=0.5)
+    assert sorted(filtered.edges()) == [(0, 1)]
+
+
+def test_build_knn_graph_rejects_invalid_inputs():
+    with pytest.raises(ValueError, match="at least 1"):
+        build_knn_graph(np.eye(2), k=0)
+    with pytest.raises(ValueError, match="square"):
+        build_knn_graph(np.zeros((2, 3)), k=1)
+
+
 def test_find_clusters_returns_two_pairs_and_one_semantic_orphan():
     similarity = compute_similarity(VECTORS)
 
-    clusters = find_clusters_at_threshold(similarity, threshold=0.9, min_size=2)
+    clusters = find_clusters(similarity, k=2, resolution=1.0, min_size=2)
 
     assert clusters == [[0, 1], [2, 3]]
     assert semantic_orphan_indices(5, clusters) == [4]
 
 
-def test_clusters_are_sorted_by_size_then_first_member():
+def test_find_clusters_sorted_by_size_then_first_member():
     similarity = compute_similarity(
         np.array(
             [
@@ -69,7 +148,7 @@ def test_clusters_are_sorted_by_size_then_first_member():
         )
     )
 
-    assert find_clusters_at_threshold(similarity, threshold=0.9, min_size=2) == [
+    assert find_clusters(similarity, k=2, resolution=1.0, min_size=2) == [
         [0, 1, 2],
         [3, 4],
     ]
@@ -96,16 +175,22 @@ def test_compute_similarity_rejects_non_matrix_input():
 
 def test_find_clusters_rejects_invalid_inputs():
     with pytest.raises(ValueError, match="at least 2"):
-        find_clusters_at_threshold(np.eye(2), threshold=0.5, min_size=1)
+        find_clusters(np.eye(2), k=1, resolution=1.0, min_size=1)
+
+    with pytest.raises(ValueError, match="positive"):
+        find_clusters(np.eye(2), k=1, resolution=0.0, min_size=2)
+
+    with pytest.raises(ValueError, match="at least 1"):
+        find_clusters(np.eye(2), k=0, resolution=1.0, min_size=2)
 
     with pytest.raises(ValueError, match="square"):
-        find_clusters_at_threshold(np.zeros((2, 3)), threshold=0.5, min_size=2)
+        find_clusters(np.zeros((2, 3)), k=1, resolution=1.0, min_size=2)
 
 
 def test_find_clusters_all_unrelated_returns_no_clusters():
     similarity = np.zeros((3, 3), dtype=np.float32)
 
-    assert find_clusters_at_threshold(similarity, threshold=0.5, min_size=2) == []
+    assert find_clusters(similarity, k=2, resolution=1.0, min_size=2) == []
     assert semantic_orphan_indices(3, []) == [0, 1, 2]
 
 
@@ -113,19 +198,64 @@ def test_find_clusters_all_similar_returns_one_cluster():
     similarity = np.full((3, 3), 0.9, dtype=np.float32)
     np.fill_diagonal(similarity, 0.0)
 
-    assert find_clusters_at_threshold(similarity, threshold=0.5, min_size=2) == [[0, 1, 2]]
+    assert find_clusters(similarity, k=2, resolution=1.0, min_size=2) == [[0, 1, 2]]
 
 
-def test_build_threshold_summary_reports_cluster_and_orphan_counts():
+def test_find_clusters_reuses_precomputed_graph():
+    similarity = compute_similarity(VECTORS)
+    graph = build_knn_graph(similarity, k=2)
+
+    with patch("jfox.moc.cluster.build_knn_graph") as builder:
+        clusters = find_clusters(similarity, k=2, resolution=1.0, min_size=2, graph=graph)
+
+    builder.assert_not_called()
+    assert clusters == [[0, 1], [2, 3]]
+
+
+def test_ari_identical_and_relabeled_partitions_equal_one():
+    assert adjusted_rand_index([0, 0, 1, 1, 2], [0, 0, 1, 1, 2]) == pytest.approx(1.0)
+    assert adjusted_rand_index([0, 0, 1, 1, 2], [5, 5, 7, 7, 9]) == pytest.approx(1.0)
+
+
+def test_ari_matches_hand_calculated_values():
+    assert adjusted_rand_index([0, 0, 1, 1], [0, 0, 1, 2]) == pytest.approx(4 / 7)
+    assert adjusted_rand_index([0, 0, 1, 1], [0, 1, 0, 1]) == pytest.approx(-0.5)
+    assert adjusted_rand_index([0, 0, 0], [1, 2, 3]) == pytest.approx(0.0)
+
+
+def test_ari_handles_degenerate_short_and_invalid_inputs():
+    assert adjusted_rand_index([], []) == pytest.approx(1.0)
+    assert adjusted_rand_index([0], [9]) == pytest.approx(1.0)
+    assert adjusted_rand_index([0, 1, 2], [7, 8, 9]) == pytest.approx(1.0)
+    assert adjusted_rand_index([0, 0, 0], [5, 5, 5]) == pytest.approx(1.0)
+    with pytest.raises(ValueError, match="equal length"):
+        adjusted_rand_index([0, 1], [0, 1, 2])
+
+
+def test_cluster_labels_assigns_unique_labels_to_orphans():
+    labels = cluster_labels(5, [[0, 1]])
+    assert labels[0] == labels[1]
+    assert len(set(labels[2:].tolist())) == 3
+    assert labels[0] not in set(labels[2:].tolist())
+
+
+def test_build_resolution_summary_reports_cluster_orphan_and_stability():
     similarity = compute_similarity(VECTORS)
 
-    summary = build_threshold_summary(similarity, threshold=0.9, min_size=2)
+    summary = build_resolution_summary(similarity, resolution=1.0, min_size=2, k=2)
 
-    assert summary.threshold == 0.9
+    assert isinstance(summary, ResolutionSummary)
+    assert summary.resolution == 1.0
     assert summary.cluster_count == 2
     assert summary.max_cluster_size == 2
     assert summary.orphan_count == 1
     assert summary.clusters == [[0, 1], [2, 3]]
+    assert summary.stability_ari == pytest.approx(1.0)
+
+    no_stability = build_resolution_summary(
+        similarity, resolution=1.0, min_size=2, k=2, compute_stability=False
+    )
+    assert no_stability.stability_ari is None
 
 
 def _permanent_meta(note_id: str, title: str, *, archived: bool = False) -> NoteMeta:
@@ -181,7 +311,7 @@ def test_diagnose_sorting_is_independent_of_vector_store_order():
             patch("jfox.moc.cluster.BM25Index", return_value=bm25),
             patch("jfox.moc.cluster.KnowledgeGraph", return_value=graph),
         ):
-            report = diagnose_moc_density(config, [0.9], 2, 0.9, 10)
+            report = diagnose_moc_density(config, [1.0], 2, 1.0, 10)
         from jfox.moc.cli import report_to_dict
 
         return report_to_dict(report, kb="test")
@@ -238,10 +368,11 @@ def test_diagnose_filters_archived_and_orphan_vectors_and_enriches_graph():
     ):
         report = diagnose_moc_density(
             config,
-            thresholds=[0.9],
+            resolutions=[1.0],
             min_size=2,
-            suggest_threshold=0.9,
+            suggest_resolution=1.0,
             top=10,
+            k=2,
         )
 
     assert report.coverage.filesystem == 5
@@ -292,9 +423,9 @@ def test_diagnose_graph_failure_falls_back_to_mean_similarity():
     ):
         report = diagnose_moc_density(
             config,
-            thresholds=[0.9],
+            resolutions=[1.0],
             min_size=2,
-            suggest_threshold=0.9,
+            suggest_resolution=1.0,
             top=10,
         )
 
@@ -330,13 +461,14 @@ def test_diagnose_all_orphan_vectors_returns_empty_clusters():
         ),
         patch("jfox.moc.cluster.KnowledgeGraph", return_value=graph),
     ):
-        report = diagnose_moc_density(config, [0.65], 2, 0.65, 10)
+        report = diagnose_moc_density(config, [1.0], 2, 1.0, 10)
 
     assert report.coverage.vector_orphans == 1  # 仅 ghost；p0 是 archived
     assert report.coverage.archived_in_index == 1
     assert report.suggest is not None
     assert report.suggest.clusters == []
-    assert report.threshold_sweep[0].orphan_count == 0
+    assert report.resolution_sweep[0].orphan_count == 0
+    assert report.resolution_sweep[0].stability_ari is None
 
 
 def test_diagnose_counts_duplicate_live_rows_as_orphans():
@@ -364,7 +496,7 @@ def test_diagnose_counts_duplicate_live_rows_as_orphans():
         ),
         patch("jfox.moc.cluster.KnowledgeGraph", return_value=graph),
     ):
-        report = diagnose_moc_density(config, [0.65], 2, 0.65, 10)
+        report = diagnose_moc_density(config, [1.0], 2, 1.0, 10)
 
     assert report.coverage.vector_orphans == 1
     assert report.coverage.archived_in_index == 0
@@ -395,7 +527,7 @@ def test_diagnose_archived_only_rows_emit_no_orphan_warning():
         ),
         patch("jfox.moc.cluster.KnowledgeGraph", return_value=graph),
     ):
-        report = diagnose_moc_density(config, [0.65], 2, 0.65, 10)
+        report = diagnose_moc_density(config, [1.0], 2, 1.0, 10)
 
     assert report.coverage.vector_orphans == 0
     assert report.coverage.archived_in_index == 1
@@ -427,7 +559,7 @@ def test_diagnose_includes_missing_vector_link_orphan_and_flags():
         patch("jfox.moc.cluster.BM25Index", return_value=bm25),
         patch("jfox.moc.cluster.KnowledgeGraph", return_value=graph),
     ):
-        report = diagnose_moc_density(config, [0.65], 2, 0.65, 10)
+        report = diagnose_moc_density(config, [1.0], 2, 1.0, 10, k=1)
 
     orphan = {note.id: note for note in report.orphans.notes}
     assert orphan["p2"].semantic_orphan is True
@@ -470,7 +602,7 @@ def test_diagnose_graph_degree_covers_missing_vector_notes():
         patch("jfox.moc.cluster.BM25Index", return_value=bm25),
         patch("jfox.moc.cluster.KnowledgeGraph", return_value=graph),
     ):
-        report = diagnose_moc_density(config, [0.65], 2, 0.65, 10)
+        report = diagnose_moc_density(config, [1.0], 2, 1.0, 10)
 
     orphan = {note.id: note for note in report.orphans.notes}
     assert "linked-no-vector" not in orphan
@@ -492,14 +624,15 @@ def test_diagnose_filesystem_failure_skips_unverified_semantic_clusters():
         patch("jfox.moc.cluster.VectorStore", return_value=vector_store),
         patch("jfox.moc.cluster.BM25Index", side_effect=OSError("bm25 unreadable")),
     ):
-        report = diagnose_moc_density(config, [0.65], 2, 0.65, 10)
+        report = diagnose_moc_density(config, [1.0], 2, 1.0, 10)
 
     assert report.coverage.filesystem is None
     assert report.suggest is not None
     assert report.suggest.clusters == []
-    assert report.threshold_sweep[0].cluster_count == 0
-    assert report.threshold_sweep[0].max_cluster_size == 0
-    assert report.threshold_sweep[0].orphan_count == 0
+    assert report.resolution_sweep[0].cluster_count == 0
+    assert report.resolution_sweep[0].max_cluster_size == 0
+    assert report.resolution_sweep[0].orphan_count == 0
+    assert report.resolution_sweep[0].stability_ari is None
     assert report.orphans.notes == []
     assert any("permanent scope unavailable" in warning.lower() for warning in report.warnings)
     assert any("semantic clustering was skipped" in warning.lower() for warning in report.warnings)
@@ -530,7 +663,7 @@ def test_diagnose_malformed_bm25_metadata_reports_invalid_and_na_coverage(tmp_pa
         patch("jfox.moc.cluster.get_note_index", return_value=note_index),
         patch("jfox.moc.cluster.VectorStore", return_value=vector_store),
     ):
-        report = diagnose_moc_density(config, [0.65], 2, 0.65, 10)
+        report = diagnose_moc_density(config, [1.0], 2, 1.0, 10)
 
     assert report.coverage.bm25 is None
     assert report.coverage.bm25_coverage_ratio is None
@@ -552,7 +685,7 @@ def test_diagnose_rejects_vector_length_mismatch():
         patch("jfox.moc.cluster.VectorStore", return_value=vector_store),
     ):
         with pytest.raises(MocDiagnoseError, match="embeddings_shape"):
-            diagnose_moc_density(config, [0.65], 2, 0.65, 10)
+            diagnose_moc_density(config, [1.0], 2, 1.0, 10)
 
 
 def _run_diagnose_with_vector_count(note_count: int, dense_limit: int):
@@ -579,14 +712,14 @@ def _run_diagnose_with_vector_count(note_count: int, dense_limit: int):
         patch("jfox.moc.cluster.BM25Index", return_value=bm25),
         patch("jfox.moc.cluster.KnowledgeGraph", return_value=graph),
     ):
-        return diagnose_moc_density(config, [0.65], 2, 0.65, 10)
+        return diagnose_moc_density(config, [1.0], 2, 1.0, 10)
 
 
 def test_diagnose_dense_limit_includes_exact_boundary():
     report = _run_diagnose_with_vector_count(note_count=2, dense_limit=2)
 
     assert report.coverage.filesystem == 2
-    assert report.threshold_sweep[0].cluster_count == 1
+    assert report.resolution_sweep[0].cluster_count == 1
 
 
 def test_diagnose_dense_limit_rejects_above_boundary_without_truncation():
@@ -628,13 +761,13 @@ def test_diagnose_dense_limit_counts_only_verified_unique_live_rows():
         patch("jfox.moc.cluster.KnowledgeGraph", return_value=graph),
         patch("jfox.moc.cluster.compute_similarity", wraps=compute_similarity) as compute,
     ):
-        report = diagnose_moc_density(config, [0.65], 2, 0.65, 10)
+        report = diagnose_moc_density(config, [1.0], 2, 1.0, 10)
 
     assert report.coverage.vector == len(vector_ids)
     assert report.coverage.vector_orphans == 6  # 1 live duplicate + 5 ghost
     assert report.coverage.archived_in_index == 4  # archived 重复 4 行如实计数
     assert compute.call_args.args[0].shape == (2, 2)
-    assert report.threshold_sweep[0].cluster_count == 1
+    assert report.resolution_sweep[0].cluster_count == 1
 
 
 def test_diagnose_empty_vectors_raises_rebuild_hint():
@@ -651,15 +784,15 @@ def test_diagnose_empty_vectors_raises_rebuild_hint():
         with pytest.raises(MocDiagnoseError, match="rebuild"):
             diagnose_moc_density(
                 config,
-                thresholds=[0.9],
+                resolutions=[1.0],
                 min_size=2,
-                suggest_threshold=0.9,
+                suggest_resolution=1.0,
                 top=10,
             )
 
 
-def test_louvain_splits_dense_cores_with_weak_bridge():
-    """Louvain must split dense cores that a weak bridge only connects transitively."""
+def test_find_clusters_splits_dense_cores_with_weak_bridge():
+    """Louvain on mutual-kNN must split dense cores joined by a weak bridge."""
     similarity = np.zeros((10, 10), dtype=np.float32)
     for start in (0, 5):
         for left in range(start, start + 5):
@@ -669,22 +802,22 @@ def test_louvain_splits_dense_cores_with_weak_bridge():
     similarity[2, 7] = 0.66
     similarity[7, 2] = 0.66
 
-    clusters = find_clusters_at_threshold(similarity, threshold=0.65, min_size=3)
+    clusters = find_clusters(similarity, k=DEFAULT_K, resolution=DEFAULT_RESOLUTION, min_size=3)
 
     assert clusters == [list(range(5)), list(range(5, 10))]
 
 
-def test_louvain_complete_graph_stays_one_cluster():
+def test_find_clusters_complete_graph_stays_one_cluster():
     """A fully and strongly connected graph must not be over-split."""
     similarity = np.full((6, 6), 0.85, dtype=np.float32)
     np.fill_diagonal(similarity, 0.0)
 
-    clusters = find_clusters_at_threshold(similarity, threshold=0.65, min_size=3)
+    clusters = find_clusters(similarity, k=DEFAULT_K, resolution=DEFAULT_RESOLUTION, min_size=3)
 
     assert clusters == [list(range(6))]
 
 
-def test_louvain_is_deterministic_and_uses_fixed_parameters():
+def test_find_clusters_is_deterministic_and_uses_fixed_parameters():
     """The production call must be deterministic and use the selected Louvain settings."""
     similarity = np.zeros((10, 10), dtype=np.float32)
     for start in (0, 5):
@@ -700,7 +833,8 @@ def test_louvain_is_deterministic_and_uses_fixed_parameters():
         wraps=nx.community.louvain_communities,
     ) as louvain:
         runs = [
-            find_clusters_at_threshold(similarity, threshold=0.65, min_size=3) for _ in range(3)
+            find_clusters(similarity, k=DEFAULT_K, resolution=DEFAULT_RESOLUTION, min_size=3)
+            for _ in range(3)
         ]
 
     assert runs[0] == runs[1] == runs[2]
