@@ -6,9 +6,10 @@ description: |
   reusable knowledge (tool usage, gotchas, debug patterns). Unlike session-summary
   (a log of actions: what you did) and organize (refine notes already piled in the
   inbox), this skill distills current-state facts from the live conversation into
-  permanent notes, dedups against existing ones, and writes after explicit user
-  review.
-  支持会话内授权后对高确信度笔记免人工确认自动落库（分级闸门，默认关）。
+  permanent notes, dedups against existing ones, and defaults to confidence-gated
+  auto-write with post-hoc audit while pausing for user review on low-confidence
+  or ambiguous items.
+  默认开启置信度驱动分级闸门（高确信度自动落库并输出事后审计清单；低确信度、冲突或显式要求时人工确认）。
   Triggers on: "session to permanent", "提炼到永久笔记", "会话沉淀永久笔记",
   "把这次对话沉淀成永久笔记", "提炼会话知识", "distill session to permanent",
   "会话提炼", "沉淀永久笔记", "提炼永久笔记".
@@ -45,7 +46,7 @@ permanent 和 session 的本质要分清：**session 记「行为历史」**（�
 
 ## 五步流程
 
-按顺序走：提取 → 去重 → 起草 → 审阅 → 落库。其中**去重**和**审阅**是两条硬约束，跳过任何一条都算违规。
+按顺序走：提取 → 去重 → 起草 → 分级闸门（Step 3.5，默认开启）→ 审阅（仅低确信度汇总或显式全手动模式）→ 落库与事后审计。其中**去重**和**闸门/审阅检查点**是两条硬约束，跳过任何一条都算违规。
 
 ### Step 1: 会话知识提取
 
@@ -178,37 +179,40 @@ jfox suggest-links "<知识点一句话摘要>" --kb <target_kb> --json   # 阈�
 
 **嵌入 wiki links**：把 Step 2 在**同一目标库 `<target_kb>`** 内查到的关联笔记用 `[[精确标题]]` 嵌进正文（wiki link 必须精确匹配目标库内笔记标题，严禁跨库引用其他库或只读挂载库的笔记，短链或跨库链会悬空——见 `jfox-promote` §6）。
 
-### Step 3.5: 高确信度闸门（默认关，仅当用户会话内授权时启用）
+### Step 3.5: 高确信度闸门（默认开启，支持显式全手动逃生口）
 
-**默认行为不变**：除非用户在当前会话明确授权（如「本次高置信度笔记直接写」），本步骤整节省略，所有草稿照旧走 Step 4 人工确认；授权仅对当前会话生效，后续会话需重新授权。
+**默认开启与逃生口（#709）**：本步骤**默认开启**——不再要求用户每次会话先口头授权，也不再对高确信度条目逐条弹窗打断；仅当用户在本会话明确要求全手动模式（如「逐条审阅」「全部手动确认」「关闭自动档」）时，本步骤整节跳过，所有草稿直接走 Step 4 人工确认。上游编排技能（如 `session-finalize`）默认沿用本步的高确信度自动放行口径。
 
-授权后，对本批每条草稿逐一评估五个信号；**全部通过 = 高确信度**，可直接落库；任一不通过按表中规则降级。判定只用可核验的机械信号，**不采信任何自评置信度**（自评值至多作报告字段，不参与分档）。
+对本批每条草稿逐一评估五个机械信号；**全部通过 = 高确信度**，直接进入 Step 5 自动档落库；任一不通过按表中规则降入人工档汇总队列。判定只用可核验的机械信号，**不采信任何模型自评置信度**（自评值至多作报告字段，不参与分档）。
 
 | 信号 | 判定标准 | 失败时 |
 |------|----------|--------|
-| S1 证据锚点 | 每条核心事实有出处：文件路径类事实用 `test -e <path>` 实测存在；命令类须本会话实际执行过；issue/PR 号真实可查；用户原话会话中有 | 降人工档 |
-| S2 去重余量 | ① `jfox search --type permanent --all-kb` 无「已覆盖」或跨库重叠命中；② 追加 `jfox similarity check --kb <target_kb> --title "<草稿标题>" --content-file <草稿正文文件> --json`：`verdict=new` 通过；`gray` 灰色区降人工；`covered` 降人工并按「可补充/已覆盖」走原流程；`unavailable` / 命令不存在 / 无 verdict 字段 / 非零退出 = 信号缺失 → 降人工（fail-closed，不得退回 0.5/0.65）；分位阈值由 `jfox similarity stats --kb <target_kb>` 暴露，初始 20/90（#586 dogfood 校准）；③ 补查 `jfox search --type candidate --kb <target_kb>` 无同主题 pending；④ 落库前重跑一次 `jfox similarity check`（带 `--kb <target_kb>`，防并行会话窗口，基线有缓存） | 灰色区/异常降人工 |
-| S3 类型白名单 | 仅放行：现状快照（文件/脚本/配置位置）、工具/命令用法、已发生且可验证的事实。排除：ADR/决策、偏好、推测、待办、概念解释、冲突信息——**S3 排除 ≠ 不沉淀**，这些照常提炼并走 Step 4 人工确认，只是不进自动档 | 降人工档 |
-| S4 只新增不覆盖 | 仅 `jfox add` 新笔记可自动；`jfox edit` 追加存量一律人工 | edit 类永远人工 |
-| S5 fail-closed | 任一通道退化/异常/拿不准 → 降人工。检测动作：跑 `jfox daemon status` 确认 embedding daemon 在跑；抽查 `jfox search --json` 结果的 `search_mode` 是否全为 `keyword`（健康态为 `hybrid`）；**多库模式下若 `<target_kb>` 存在路由歧义（无法由显式规则或唯一匹配的库描述确定）或命中测试库/只读库，必须降回 Step 4 人工确认**。注意：`--json` 的 `warnings` 仅在组件缺失时写入，「成功且无 warnings」≠ 通道健康 | 降人工档 |
+| S1 证据锚点 | 每条核心事实或决策有明确出处：文件路径类事实用 `test -e <path>` 实测存在；命令类须本会话实际执行过；issue/PR 号真实可查；ADR/概念结论须有本会话用户明确确认或已落盘/提交的实证 | 降人工档 |
+| S2 去重余量 | ① `jfox search --type permanent --all-kb` 无「已覆盖」或跨库重叠命中（仅 `可补充` 走下方 S4 校验）；② 新笔记追加 `jfox similarity check --kb <target_kb> --title "<草稿标题>" --content-file <草稿正文文件> --json`：`verdict=new` 通过；`gray` 灰色区降人工；`covered` 降人工并按「可补充/已覆盖」走原流程；`unavailable` / 命令不存在 / 无 verdict 字段 / 非零退出 = 信号缺失 → 降人工（fail-closed，不得退回 0.5/0.65）；分位阈值由 `jfox similarity stats --kb <target_kb>` 暴露，初始 20/90（#586 dogfood 校准）；③ 补查 `jfox search --type candidate --kb <target_kb>` 无同主题 pending；④ 落库前重跑一次 `jfox similarity check`（带 `--kb <target_kb>`，防并行会话窗口，基线有缓存） | 灰色区/异常降人工 |
+| S3 类型白名单 | 放行：① 现状快照（文件/脚本/配置位置）、工具/命令用法、已发生且可验证的事实；② **会话内已落定且有明确依据的 ADR / 设计决策**（满足 S1 证据锚点，无待定措辞）；③ **清晰的概念/机制结论**（基于本会话代码、文档或实测得出，与已有 permanent 无矛盾）。排除：未验证推测、未决待办（含「待定 / 建议 / 后续再定 / 假设」等未落定信号）、个人临时偏好、与已有笔记冲突或矛盾的信息——**S3 排除 ≠ 不沉淀**，这些照常提炼并汇总到 Step 4 人工确认，只是不进自动档 | 降人工档 |
+| S4 安全变更边界 | 放行两类：① `jfox add` 新增笔记；② **同库末尾增量追加的 `jfox edit`**——必须已在 Step 2 精确命中同目标库 `<target_kb>` 已有 permanent ID，仅在正文末尾追加带日期的增量段落（`## 更新（YYYY-MM-DD）` + `## 依据`），不修改或删除原有正文结构，且写入前必须先经 `jfox show <id> --kb <target_kb> --json` 核对 `updated` 未晚于 Step 2 基线并全量读取原 `tags`（`jfox edit --tag` 会替换全部标签，严禁只传 `--tag auto-distilled` 导致原标签丢失）。涉及重写、改标题、结构大改或跨库补充的一律走人工确认 | 重写/冲突走人工 |
+| S5 fail-closed | 任一通道退化/异常/拿不准 → 降人工。检测动作：跑 `jfox daemon status` 确认 embedding daemon 在跑；抽查 `jfox search --json` 结果的 `search_mode` 是否全为 `keyword`（健康态为 `hybrid`）；自动追加前 `jfox show` 失败或无法解析原 `tags` → 降人工；**多库模式下若 `<target_kb>` 存在路由歧义（无法由显式规则或唯一匹配的库描述确定）或命中测试库/只读库，必须降回 Step 4 人工确认**。注意：`--json` 的 `warnings` 仅在组件缺失时写入，「成功且无 warnings」≠ 通道健康 | 降人工档 |
 
 三级分流：
 
 | 档位 | 条件 | 处置 |
 |------|------|------|
-| 高确信 | S1–S5 全过 | 直接落库（见 Step 5「自动档落库」），不弹确认 |
-| 中确信 | S1/S3/S4 过，S2 灰色区或证据偏弱 | 走 Step 4 人工确认 |
-| 低/排除 | S3 排除类、S1/S2 失败、S5 触发 | 走 Step 4 人工确认 |
+| 高确信 | S1–S5 全过（含安全新增与同库末尾增量追加） | 直接落库（见 Step 5「自动档落库」），不弹确认 |
+| 中确信 | S1/S3/S4 过，S2 灰色区或证据偏弱 | 加入人工档汇总队列，末尾统一走 Step 4 确认 |
+| 低/排除 | S3 排除类、S1/S2/S4 失败、S5 触发 | 加入人工档汇总队列，末尾统一走 Step 4 确认 |
 
-审计与熔断：自动落库笔记必须带 `--tag auto-distilled`，会话末输出审计清单（每条一行：标题 | ID | 档位依据摘要）。用户 veto 或要求修改任一自动放行条 → **本会话剩余候选全部降回人工确认**。veto 路径：`jfox edit` / `jfox delete`。随时回查：`jfox list --tag auto-distilled`。
+审计与熔断：自动新增与自动追加的笔记均须带 `--tag auto-distilled`（自动追加须先全量保留原 `tags` 再去重合并，严禁覆盖清空原标签），并在全部批次结束后统一输出事后审计清单（每条一行：`动作 | 标题 | ID | 目标库 | MOC 挂载 | 放行依据摘要`，附可直接执行的 `jfox edit` / `jfox delete` 撤回命令）。用户 veto 或要求修改任一自动放行条 → **本会话剩余候选全部降回人工确认**。veto 路径：`jfox edit` / `jfox delete`。随时回查：`jfox list --tag auto-distilled`。
 
-> 支持 `codemode` 工具的宿主（如 Pi）可用 §codemode 加速 把 S2 的去重检查合并为一次调用（S1 的 `test -e`、S5 的 `daemon status` 仍按本节要求自行执行）；无此工具时直接跳过。
+> 支持 `codemode` 工具的宿主（如 Pi）可用 §codemode 加速 的模板二把自动新增的去重检查与写入合并为一次调用（S1 的 `test -e`、S5 的 `daemon status` 与自动追加的 `jfox show` 核对仍按本节要求执行）；无此工具时直接跳过。
 
-### Step 4: 用户审阅（硬约束）
+### Step 4: 用户审阅（低确信度汇总与全手动路径）
 
-**默认严禁未经审阅直接 `jfox add`。** 仅当当前会话已获用户明确授权、且该条经 Step 3.5 判定为高确信度时，可免确认自动落库（须带 `auto-distilled` tag 并入审计清单）；其余草稿一律把草稿完整展示给用户、等明确确认。这是本技能和 `jfox-session-summary`（直接写入）最大的区别——session 笔记是存档可以存完再改，permanent 是知识沉淀，落库前必须过眼。确认环节按当前宿主能力自适应调用原生选择题工具（见下方「审阅交互」），无选择题工具时退化为纯文本确认。
+**严禁跳过闸门评估直接 `jfox add`。** 默认模式下，经 Step 3.5 判定为高确信度的草稿免弹窗直接进入 Step 5 自动落库（带 `auto-distilled` 标签并记入事后审计清单）；**仅当草稿被 Step 3.5 降级到中/低确信度，或用户在当前会话显式要求全手动模式（「逐条审阅 / 全部手动确认」）时**，才进入本步完整展示草稿并等待用户确认。这是本技能与 `jfox-session-summary`（纯存档直写）的核心区别——permanent 落库始终保留机械闸门或人工审阅检查点。确认环节按当前宿主能力自适应调用原生选择题工具（见下方「审阅交互」），无选择题工具时退化为纯文本确认。
 
-**分批审阅规则**：候选分批过，**每批最多 5 条**。会话短、候选只有 1–2 条就一批过完；候选超过 5 条时，第一批只取 5 条走完 Step 2–5，落库后再回到 Step 1–2 处理剩余候选、启动第二批……直到某一批不足 5 条（即没有额外可记的知识了）才算挖完结束。这样避免一次甩出十几条草稿把用户淹没，也让用户能逐批消化。
+**跨批连续推进与分批审阅规则（#709）**：提取、去重与起草在内部仍按**每批最多 5 条**推进，以控制工具并发与上下文体积。
+
+- **默认置信度驱动模式**：候选超过 5 条时，**跨批自动连续推进，不在批次之间中途弹窗问「继续下一批」**；每批的高确信度草稿立即落库，被降级到人工档的草稿暂存进人工档汇总队列；全部批次跑完后，仅在人工档汇总队列非空时进入本步**合并集中确认**（若汇总队列为空，则全程 0 次审阅弹窗、直接输出 Step 5 事后审计清单；若汇总队列本身超过 5 条，再按每批 ≤5 条分批确认）。
+- **显式全手动模式**：沿用逐批确认——每批最多 5 条走完 Step 2–5 后，再通过下方选择题确认是否继续下一批，避免一次甩出十几条草稿把用户淹没。
 
 展示格式（每批最多 5 条，让用户一眼看到去重结论、目标库与草稿内容；**多库环境下必须逐条展示 `目标库` 行与预判依据**，单库环境可省略）：
 
@@ -284,20 +288,20 @@ question(
 - **其他**（含 Antigravity UI 自带的「其他」输入） → 选项覆盖不了的场景（混合处置、批量改目标库、想调整标题/标签、临时改主意等），按用户自由说明处置，处置完再回到本选择题收尾。
 - 用户对某条明确说「不要了」→ 等同跳过，不写入；若本批全部被跳过/否决 → 不写入任何内容，按「错误处理」结束。
 
-**MOC 归属确认（仅「新笔记」候选）**
+**MOC 归属确认（仅「新笔记」候选，默认零弹窗）**
 
-草稿处置确认后，对本批每条新笔记逐条确认 MOC 归属。「补充已有笔记」的候选不做归属——存量笔记的 MOC 归属归 `moc update` 批量兜底或手动 `jfox moc add-member` 管理。
+- **默认模式（高/低确信度均适用，#709）**：**默认跳过每条新笔记的逐条 MOC 归属弹窗**，不在 Pi 单选或 Antigravity 多选交互中逐条打断用户。落库后由 Step 5 按「唯一高分语义 MOC 自动挂载」规则处理——命中唯一高分活跃 `type: structure` 信号时直接调用 `jfox moc add-member`，其余情况跳过并在末尾审计清单提示用 `jfox moc update --kb <target_kb>` 批量兜底。「补充已有笔记」的候选不做归属——存量笔记的 MOC 归属归 `moc update` 批量兜底或手动 `jfox moc add-member` 管理。
+- **显式全手动模式（或用户显式要求「逐条确认 MOC」）**：草稿处置确认后，对本批每条新笔记逐条确认 MOC 归属：
+  - Step 2 采集的信号里没有活跃 structure → 不问，直接进 Step 5，不打扰用户。
+  - 一条笔记可挂 0 个、1 个或多个 MOC（MOC 成员天然多对多），按宿主交互工具是否支持多选采取不同问法：
+    - **支持多选的宿主（如 Antigravity 的 `ask_question`，设 `is_multi_select: true`）**：对每条新笔记一次列出所有信号 MOC（含标题、ID 和 score）以及「不挂」，用户一次勾选全部目标 MOC，无需循环追问；选择「不挂」或未勾选任何 MOC 时不挂载。
+    - **仅支持单选的宿主（如 Pi 的 `question`）**：追问「挂到哪个 MOC？」（`label` 用标题，`description` 带 ID 和 score，附「不挂」）；选了 MOC 就再追问「继续挂到其他 MOC 吗？」，直到用户选完。
+    - **无选择题工具的宿主**：用纯文本列出候选 MOC（标题 + ID + score）并请用户回复编号或「不挂」。
+  - 手动指定路径保留：用户通过「其他」输入 MOC ID 后，先用 `jfox show <MOC_ID> --kb <target_kb> --json` 核对是**该笔记同一目标库内**未归档的 structure，无效或跨库就重新询问或选「不挂」。
+  - 每条新笔记独立确认，允许不同笔记挂不同 MOC；不要把一次选择套用到整批。
+  - 用户改过新笔记草稿或改过目标库的，必须对最终草稿与最终目标库重新跑 `suggest-links --kb <target_kb>` 采集 MOC 信号，不能复用修改前的结果。
 
-- Step 2 采集的信号里没有活跃 structure → 不问，直接进 Step 5，不打扰用户。
-- 一条笔记可挂 0 个、1 个或多个 MOC（MOC 成员天然多对多），按宿主交互工具是否支持多选采取不同问法：
-  - **支持多选的宿主（如 Antigravity 的 `ask_question`，设 `is_multi_select: true`）**：对每条新笔记一次列出所有信号 MOC（含标题、ID 和 score）以及「不挂」，用户一次勾选全部目标 MOC，无需循环追问；选择「不挂」或未勾选任何 MOC 时不挂载。
-  - **仅支持单选的宿主（如 Pi 的 `question`）**：追问「挂到哪个 MOC？」（`label` 用标题，`description` 带 ID 和 score，附「不挂」）；选了 MOC 就再追问「继续挂到其他 MOC 吗？」，直到用户选完。
-  - **无选择题工具的宿主**：用纯文本列出候选 MOC（标题 + ID + score）并请用户回复编号或「不挂」。
-- 手动指定路径保留：用户通过「其他」输入 MOC ID 后，先用 `jfox show <MOC_ID> --kb <target_kb> --json` 核对是**该笔记同一目标库内**未归档的 structure，无效或跨库就重新询问或选「不挂」。
-- 每条新笔记独立确认，允许不同笔记挂不同 MOC；不要把一次选择套用到整批。
-- 用户改过新笔记草稿或改过目标库的，必须对最终草稿与最终目标库重新跑 `suggest-links --kb <target_kb>` 采集 MOC 信号，不能复用修改前的结果。
-
-一批落库后，若仍有剩余候选，继续下一批同样按当前宿主交互工具确认（Antigravity 用 `ask_question`，Pi 用 `question`，无工具则纯文本询问）：
+**显式全手动模式（或人工档汇总超 5 条）下的续批确认**：默认自动模式下跨批自动连续推进，不弹此问；仅在显式全手动模式（或人工档汇总队列超过 5 条）中，一批落库后若仍有剩余待审草稿，按当前宿主交互工具确认（Antigravity 用 `ask_question`，Pi 用 `question`，无工具则纯文本询问）：
 
 ```python
 # Antigravity
@@ -373,7 +377,9 @@ EOF
 jfox edit <已有笔记_id> --kb <target_kb> --content-file /tmp/existing.md
 ```
 
-**自动档落库（仅 Step 3.5 判定为高确信且目标库无歧义的笔记）**
+**自动档落库（Step 3.5 判定为高确信且目标库无歧义的笔记）**
+
+**方式一：自动新增（`jfox add`）**
 
 ```bash
 # 落库前重跑一次 similarity check 复核去重结论（S2④，显式带 --kb 防并行会话窗口）
@@ -384,14 +390,53 @@ jfox add --content-file /tmp/note-draft.md --title "<标题>" --type permanent \
   --kb <target_kb> --tag auto-distilled --tag <主题tag> --json
 ```
 
-- **不传 `--force`**：若返回 `skipped: duplicate`（#383 防重闸门命中），该条降级人工确认，其余候选不受影响。自动档的并发窗口由上方落库前重跑的 `jfox similarity check`（S2④）与 `#383` 服务端防重闸门共同覆盖，无需重复执行人工路径的二次轻复核。
-- 自动档正文必须含「## 依据」锚点段（记录核心事实的出处，与 S1 对应）；审计清单须注明每条落入的目标库（标题 | ID | 目标库 | 档位依据摘要）。
-- 自动档跳过 MOC 归属问询；落库后在审计清单里提示用户可用 `jfox moc update --kb <target_kb>` 批量兜底归属。
+**方式二：自动末尾增量追加（`jfox edit`，仅限同库精确命中已有 permanent ID）**
+
+```bash
+# 1. 先读取原笔记元数据（校验 updated 未晚于 Step 2 基线，并提取全部原 tags）
+jfox show <已有笔记_id> --kb <target_kb> --json
+
+# 2. 导出原正文并在末尾拼接带日期的增量段落（含 ## 依据）
+jfox show <已有笔记_id> --kb <target_kb> > /tmp/existing-auto.md
+cat >> /tmp/existing-auto.md << 'EOF'
+
+## 更新（YYYY-MM-DD）
+
+<增量内容>
+
+## 依据
+
+- <出处锚点>
+EOF
+
+# 3. 回写时必须传入全部原 tags + 去重追加 --tag auto-distilled
+# 注意：jfox edit --tag 语义为「替换全部标签」，严禁只传 --tag auto-distilled 导致原标签丢失
+jfox edit <已有笔记_id> --kb <target_kb> --content-file /tmp/existing-auto.md \
+  --tag <原tag1> --tag <原tag2> --tag auto-distilled --json
+```
+
+- **不传 `--force`**：自动新增若返回 `skipped: duplicate`（#383 防重闸门命中），该条降级进人工档汇总队列，其余候选不受影响。自动新增的并发窗口由上方落库前重跑的 `jfox similarity check`（S2④）与 `#383` 服务端防重闸门共同覆盖，无需重复执行人工路径的二次轻复核。
+- **自动追加的并发与标签守卫**：`jfox show <id> --kb <target_kb> --json` 失败、无法解析 `tags`，或 `updated` 晚于 Step 2 基线（排除本会话自身写入）时，立即触发 S5 `fail-closed`，将该条降回 Step 4 人工档汇总队列，不得静默写入；回写时必须全量传入原有标签再去重追加 `--tag auto-distilled`，严禁只传 `--tag auto-distilled` 导致原标签丢失。
+- **自动档正文锚点**：自动新增与自动追加的正文均须含「## 依据」锚点段（记录核心事实或决策出处，与 S1 对应）。
+- **唯一高分语义 MOC 自动挂载（免弹窗，#709）**：对每条自动落库（或默认模式人工确认落库）的新笔记，检查 Step 2 采集的同目标库 `<target_kb>` 活跃 `type: structure` 信号——仅当存在**唯一高分语义命中**（`match_type == "semantic"`、`score >= 0.75`，且仅有 1 条候选或最高分领先次高分 `>= 0.08`）时，落库后直接执行 `jfox moc add-member <MOC_ID> <NEW_NOTE_ID> --kb <target_kb> --json` 并记入审计清单；挂载失败不回滚已写入的笔记，照实报告失败 note ID、MOC ID、目标库与重试命令。其余情况（0 个、仅 keyword 命中、低分或存在近分歧义）直接跳过挂载，在审计清单末尾提示用户可用 `jfox moc update --kb <target_kb>` 批量兜底。
+- **统一事后审计清单**：全部批次结束且自动落库条目数 ≥ 1 时，必须输出一张汇总审计清单（含自动新增与自动追加），格式为：
+
+```markdown
+#### 本次自动沉淀审计清单（共 N 条）
+
+| 动作 | 标题 | ID | 目标库 | MOC 挂载 | 放行依据摘要 |
+|------|------|----|--------|----------|--------------|
+| 新增 | <标题> | <ID> | <target_kb> | <MOC 标题或「跳过，可 moc update 兜底」> | S1 路径/命令实测 + S2 verdict=new |
+| 追加 | <已有标题> | <ID> | <target_kb> | — | S1 依据 + S4 同库末尾追加（保留原 tags） |
+
+> 如需撤回或微调，可直接执行：`jfox edit <ID> --kb <target_kb>` / `jfox delete <ID> --kb <target_kb>`；随时回查所有自动沉淀：`jfox list --tag auto-distilled --kb <target_kb>`。
+```
+
 - 判断不了档位或目标库有歧义时按中/低档处理（fail-closed）。
 
-> 支持 `codemode` 工具的宿主（如 Pi）可用 §codemode 加速 的模板二把「重查 → 写入」压进同一脚本；无此工具时直接跳过。
+> 支持 `codemode` 工具的宿主（如 Pi）可用 §codemode 加速 的模板二把自动新增的「重查 → 写入」压进同一脚本；自动末尾追加走上方 bash 流程；无 `codemode` 工具时直接跳过。
 
-**MOC 归属挂载（Step 4 确认过归属的新笔记）**
+**MOC 归属挂载（唯一高分自动命中或显式全手动模式确认的新笔记）**
 
 `jfox add` 成功拿到新笔记 ID 后，对每个选定的同库 MOC 执行挂载：
 
@@ -482,7 +527,7 @@ return settled.map((s, i) =>
 );
 ```
 
-### 模板二：自动档原子落库（Step 5，仅高确信 + 已授权 + 目标库无歧义）
+### 模板二：自动档原子落库（Step 5，高确信自动新增且目标库无歧义）
 
 每条候选内部严格按「写盘 → `similarity check --kb` → 读 `verdict` → `add --kb`」执行，候选之间并行；脚本只消费 `verdict`，不内嵌任何判定阈值或分档规则。
 
@@ -601,7 +646,7 @@ jfox graph --stats --kb <target_kb> --json                       # 落库后看�
 ## 关键约束
 
 - **去重是硬约束**：起草前必须先 `jfox search --type permanent` 查已有，已覆盖的跳过、可补充的标记；人工确认路径落库前必须执行二次轻复核（`jfox search --type permanent` + `jfox list --type permanent --limit 10 --json` 与 Step 2 基线做 ID diff，补充已有笔记另以 `jfox show --json` 核对 `updated`），命中新增重叠时暂停并报告用户；自动档由落库前重跑 `jfox similarity check`（S2④）覆盖并发窗口；两条路径均默认不传 `--force` 绕过 #383 防重闸门。不查就写等于重复造笔记。
-- **审阅默认是硬约束**：仅 Step 3.5 高确信度（S1–S5 全过）且用户会话内明确授权的笔记可免确认自动落库（必须带 `auto-distilled` 并输出审计清单）；其余一律完整展示并等用户确认，严禁直接 `jfox add`。
+- **分级闸门与审阅检查点（#709）**：Step 3.5 默认开启——通过 S1–S5 的高确信度条目（含安全新增与同库末尾增量追加）可免确认自动落库（须带 `auto-distilled`、自动追加须全量保留原 `tags`，并在会话末输出含撤回指引的统一事后审计清单）；任一信号不通过、路由歧义、通道退化或用户显式要求全手动模式时，一律完整展示并汇总交人工确认，严禁绕过闸门直接 `jfox add`。
 - **一事实一笔记**：一条 permanent 只讲一个知识点，多个知识点分多条写。
 - **wiki link 精确标题与同库隔离**：`[[xxx]]` 必须精确匹配**同一目标库内**笔记标题，严禁跨库引用或跨库挂载 MOC。
 - **多知识库显式路由（#694）**：Step 1 先跑 `jfox kb list --json` 识别本机 `current`（作 `<default_kb>` 兜底，不硬编码 `"default"`）并排除 `readonly: true` 只读挂载库；全程严禁 `jfox kb switch`，多库审阅卡片逐条展示 `目标库`，落库、复核与 MOC 挂载一律显式传 `--kb <target_kb>`。
