@@ -1,4 +1,4 @@
-"""Static contracts for default confidence-driven auto-write gate (#709).
+"""Static contracts for default confidence-driven auto-write gate (#709, #712).
 
 Naming discipline: conftest auto-marks nodeids containing search/suggest/query or
 bulk/batch/large/many as slow, and vector/semantic/embedding as embedding+very_slow.
@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SKILL_PATH = REPO_ROOT / "skills-recommend" / "pi" / "jfox-session-to-permanent" / "SKILL.md"
 OVERVIEW_PATH = REPO_ROOT / "skills-recommend" / "pi" / "jfox-overview" / "SKILL.md"
 SKILLS_README_PATH = REPO_ROOT / "skills-recommend" / "README.md"
+CLAUDE_MD_PATH = REPO_ROOT / "CLAUDE.md"
 
 
 def _read_text(path: Path) -> str:
@@ -107,8 +108,70 @@ def test_auto_mode_advances_chunks_continuously_and_aggregates_manual_items() ->
     assert "本次自动沉淀审计清单" in step5
     assert "| 动作 | 标题 | ID | 目标库 | MOC 挂载 | 放行依据摘要 |" in step5
     assert "jfox edit <ID> --kb <target_kb>" in step5
-    assert "jfox delete <ID> --kb <target_kb>" in step5
+    assert "jfox archive <ID> --kb <target_kb>" in step5
     assert "jfox list --tag auto-distilled --kb <target_kb>" in step5
+
+
+def test_audit_rollback_prefers_archive_and_handles_moc_links() -> None:
+    """Rollback guidance must prefer reversible archive and unlink MOC before forced delete (#712)."""
+    text = _read_text(SKILL_PATH)
+    step35 = _section(text, "### Step 3.5:")
+    assert "jfox archive" in step35
+    assert "jfox unarchive" in step35
+    assert "jfox moc remove-member" in step35
+    assert "jfox delete --force" in step35
+
+    step5 = _section(text, "### Step 5:")
+    audit_block = step5[step5.index("#### 本次自动沉淀审计清单") :]
+    archive_cmd = "jfox archive <ID> --kb <target_kb>"
+    unarchive_cmd = "jfox unarchive <ID> --kb <target_kb>"
+    remove_cmd = "jfox moc remove-member <MOC_ID> <ID> --kb <target_kb>"
+    delete_cmd = "jfox delete <ID> --kb <target_kb> --force"
+
+    assert archive_cmd in audit_block
+    assert unarchive_cmd in audit_block
+    assert remove_cmd in audit_block
+    assert delete_cmd in audit_block
+    assert "--allow-dangling" not in audit_block
+    assert audit_block.index(archive_cmd) < audit_block.index(delete_cmd)
+    assert audit_block.index(remove_cmd) < audit_block.index(delete_cmd)
+
+
+def test_edited_draft_moc_guard_applies_to_default_mode() -> None:
+    """MOC signal refresh/skip guard after editing a draft must cover default mode as well (#712)."""
+    text = _read_text(SKILL_PATH)
+    step4 = _section(text, "### Step 4:")
+    moc_block = step4[
+        step4.index("**MOC 归属确认") : step4.index("**显式全手动模式（或人工档汇总超 5 条）")
+    ]
+    before_manual, manual_only = moc_block.split("- **显式全手动模式", 1)
+
+    assert "- **改稿后 MOC 信号刷新守卫" in before_manual
+    assert "默认模式与全手动模式通用" in before_manual
+    assert "不得复用修改前的 Step 2 信号" in before_manual
+    assert "suggest-links" in before_manual
+    assert "--kb <target_kb>" in before_manual
+    assert "jfox moc update --kb <target_kb>" in before_manual
+    assert "重新跑 `suggest-links" not in manual_only
+
+    step5 = _section(text, "### Step 5:")
+    auto_mount_lines = [line for line in step5.splitlines() if "唯一高分语义 MOC 自动挂载" in line]
+    assert len(auto_mount_lines) == 1
+    auto_mount = auto_mount_lines[0]
+    assert "改某条" in auto_mount
+    assert "严禁复用修改前的旧信号" in auto_mount
+    assert "jfox suggest-links --kb <target_kb>" in auto_mount
+    assert "跳过自动挂载" in auto_mount
+    assert "jfox moc update --kb <target_kb>" in auto_mount
+
+
+def test_claude_md_registers_auto_gate_contract_test() -> None:
+    """CLAUDE.md Agent Integrations & Skills section must list this static contract test (#712)."""
+    claude_text = _read_text(CLAUDE_MD_PATH)
+    skills_section = _section(claude_text, "## Agent Integrations & Skills")
+    assert "tests/unit/test_confidence_auto_gate_skill_docs.py" in skills_section
+    assert "jfox-session-to-permanent" in skills_section
+    assert "#709" in skills_section
 
 
 def test_overview_and_readme_sync_auto_gate_summary() -> None:

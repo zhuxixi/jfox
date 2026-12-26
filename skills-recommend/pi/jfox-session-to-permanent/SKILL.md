@@ -201,7 +201,7 @@ jfox suggest-links "<知识点一句话摘要>" --kb <target_kb> --json   # 阈�
 | 中确信 | S1/S3/S4 过，S2 灰色区或证据偏弱 | 加入人工档汇总队列，末尾统一走 Step 4 确认 |
 | 低/排除 | S3 排除类、S1/S2/S4 失败、S5 触发 | 加入人工档汇总队列，末尾统一走 Step 4 确认 |
 
-审计与熔断：自动新增与自动追加的笔记均须带 `--tag auto-distilled`（自动追加须先全量保留原 `tags` 再去重合并，严禁覆盖清空原标签），并在全部批次结束后统一输出事后审计清单（每条一行：`动作 | 标题 | ID | 目标库 | MOC 挂载 | 放行依据摘要`，附可直接执行的 `jfox edit` / `jfox delete` 撤回命令）。用户 veto 或要求修改任一自动放行条 → **本会话剩余候选全部降回人工确认**。veto 路径：`jfox edit` / `jfox delete`。随时回查：`jfox list --tag auto-distilled`。
+审计与熔断：自动新增与自动追加的笔记均须带 `--tag auto-distilled`（自动追加须先全量保留原 `tags` 再去重合并，严禁覆盖清空原标签），并在全部批次结束后统一输出事后审计清单（每条一行：`动作 | 标题 | ID | 目标库 | MOC 挂载 | 放行依据摘要`，附可直接执行的 `jfox edit` / 首选可逆软删除 `jfox archive` 撤回命令，以及已挂 MOC 笔记的解绑删除指引）。用户 veto 或要求修改任一自动放行条 → **本会话剩余候选全部降回人工确认**。veto 路径：`jfox edit` / `jfox archive`（可用 `jfox unarchive` 恢复；彻底删除已挂 MOC 笔记须先 `jfox moc remove-member` 再 `jfox delete --force`）。随时回查：`jfox list --tag auto-distilled`。
 
 > 支持 `codemode` 工具的宿主（如 Pi）可用 §codemode 加速 的模板二把自动新增的去重检查与写入合并为一次调用（S1 的 `test -e`、S5 的 `daemon status` 与自动追加的 `jfox show` 核对仍按本节要求执行）；无此工具时直接跳过。
 
@@ -291,6 +291,7 @@ question(
 **MOC 归属确认（仅「新笔记」候选，默认零弹窗）**
 
 - **默认模式（高/低确信度均适用，#709）**：**默认跳过每条新笔记的逐条 MOC 归属弹窗**，不在 Pi 单选或 Antigravity 多选交互中逐条打断用户。落库后由 Step 5 按「唯一高分语义 MOC 自动挂载」规则处理——命中唯一高分活跃 `type: structure` 信号时直接调用 `jfox moc add-member`，其余情况跳过并在末尾审计清单提示用 `jfox moc update --kb <target_kb>` 批量兜底。「补充已有笔记」的候选不做归属——存量笔记的 MOC 归属归 `moc update` 批量兜底或手动 `jfox moc add-member` 管理。
+- **改稿后 MOC 信号刷新守卫（默认模式与全手动模式通用，#712）**：用户经「改某条」改过新笔记草稿（正文或标题）或改过目标库的，**不得复用修改前的 Step 2 信号**——必须对最终草稿与最终目标库重新跑 `jfox suggest-links "<最终摘要>" --kb <target_kb> --json` 刷新 MOC 信号（或在默认模式下直接跳过自动挂载，交由 `jfox moc update --kb <target_kb>` 批量兜底）。
 - **显式全手动模式（或用户显式要求「逐条确认 MOC」）**：草稿处置确认后，对本批每条新笔记逐条确认 MOC 归属：
   - Step 2 采集的信号里没有活跃 structure → 不问，直接进 Step 5，不打扰用户。
   - 一条笔记可挂 0 个、1 个或多个 MOC（MOC 成员天然多对多），按宿主交互工具是否支持多选采取不同问法：
@@ -299,7 +300,6 @@ question(
     - **无选择题工具的宿主**：用纯文本列出候选 MOC（标题 + ID + score）并请用户回复编号或「不挂」。
   - 手动指定路径保留：用户通过「其他」输入 MOC ID 后，先用 `jfox show <MOC_ID> --kb <target_kb> --json` 核对是**该笔记同一目标库内**未归档的 structure，无效或跨库就重新询问或选「不挂」。
   - 每条新笔记独立确认，允许不同笔记挂不同 MOC；不要把一次选择套用到整批。
-  - 用户改过新笔记草稿或改过目标库的，必须对最终草稿与最终目标库重新跑 `suggest-links --kb <target_kb>` 采集 MOC 信号，不能复用修改前的结果。
 
 **显式全手动模式（或人工档汇总超 5 条）下的续批确认**：默认自动模式下跨批自动连续推进，不弹此问；仅在显式全手动模式（或人工档汇总队列超过 5 条）中，一批落库后若仍有剩余待审草稿，按当前宿主交互工具确认（Antigravity 用 `ask_question`，Pi 用 `question`，无工具则纯文本询问）：
 
@@ -418,7 +418,7 @@ jfox edit <已有笔记_id> --kb <target_kb> --content-file /tmp/existing-auto.m
 - **不传 `--force`**：自动新增若返回 `skipped: duplicate`（#383 防重闸门命中），该条降级进人工档汇总队列，其余候选不受影响。自动新增的并发窗口由上方落库前重跑的 `jfox similarity check`（S2④）与 `#383` 服务端防重闸门共同覆盖，无需重复执行人工路径的二次轻复核。
 - **自动追加的并发与标签守卫**：`jfox show <id> --kb <target_kb> --json` 失败、无法解析 `tags`，或 `updated` 晚于 Step 2 基线（排除本会话自身写入）时，立即触发 S5 `fail-closed`，将该条降回 Step 4 人工档汇总队列，不得静默写入；回写时必须全量传入原有标签再去重追加 `--tag auto-distilled`，严禁只传 `--tag auto-distilled` 导致原标签丢失。
 - **自动档正文锚点**：自动新增与自动追加的正文均须含「## 依据」锚点段（记录核心事实或决策出处，与 S1 对应）。
-- **唯一高分语义 MOC 自动挂载（免弹窗，#709）**：对每条自动落库（或默认模式人工确认落库）的新笔记，检查 Step 2 采集的同目标库 `<target_kb>` 活跃 `type: structure` 信号——仅当存在**唯一高分语义命中**（`match_type == "semantic"`、`score >= 0.75`，且仅有 1 条候选或最高分领先次高分 `>= 0.08`）时，落库后直接执行 `jfox moc add-member <MOC_ID> <NEW_NOTE_ID> --kb <target_kb> --json` 并记入审计清单；挂载失败不回滚已写入的笔记，照实报告失败 note ID、MOC ID、目标库与重试命令。其余情况（0 个、仅 keyword 命中、低分或存在近分歧义）直接跳过挂载，在审计清单末尾提示用户可用 `jfox moc update --kb <target_kb>` 批量兜底。
+- **唯一高分语义 MOC 自动挂载（免弹窗，#709）**：对每条自动落库（或默认模式人工确认落库）的新笔记，检查 Step 2 采集的同目标库 `<target_kb>` 活跃 `type: structure` 信号（若该新笔记在 Step 4 经「改某条」改过正文/标题或目标库，严禁复用修改前的旧信号——须先以最终草稿与最终目标库重跑 `jfox suggest-links --kb <target_kb>` 刷新信号，或直接跳过自动挂载交 `jfox moc update --kb <target_kb>` 兜底）——仅当存在**唯一高分语义命中**（`match_type == "semantic"`、`score >= 0.75`，且仅有 1 条候选或最高分领先次高分 `>= 0.08`）时，落库后直接执行 `jfox moc add-member <MOC_ID> <NEW_NOTE_ID> --kb <target_kb> --json` 并记入审计清单；挂载失败不回滚已写入的笔记，照实报告失败 note ID、MOC ID、目标库与重试命令。其余情况（0 个、仅 keyword 命中、低分或存在近分歧义）直接跳过挂载，在审计清单末尾提示用户可用 `jfox moc update --kb <target_kb>` 批量兜底。
 - **统一事后审计清单**：全部批次结束且自动落库条目数 ≥ 1 时，必须输出一张汇总审计清单（含自动新增与自动追加），格式为：
 
 ```markdown
@@ -429,7 +429,7 @@ jfox edit <已有笔记_id> --kb <target_kb> --content-file /tmp/existing-auto.m
 | 新增 | <标题> | <ID> | <target_kb> | <MOC 标题或「跳过，可 moc update 兜底」> | S1 路径/命令实测 + S2 verdict=new |
 | 追加 | <已有标题> | <ID> | <target_kb> | — | S1 依据 + S4 同库末尾追加（保留原 tags） |
 
-> 如需撤回或微调，可直接执行：`jfox edit <ID> --kb <target_kb>` / `jfox delete <ID> --kb <target_kb>`；随时回查所有自动沉淀：`jfox list --tag auto-distilled --kb <target_kb>`。
+> 如需撤回或微调，首选编辑或可逆软删除：`jfox edit <ID> --kb <target_kb>` / `jfox archive <ID> --kb <target_kb>`（可用 `jfox unarchive <ID> --kb <target_kb>` 恢复）；如需彻底删除已挂 MOC 的笔记，先执行 `jfox moc remove-member <MOC_ID> <ID> --kb <target_kb>` 解除入链，再执行 `jfox delete <ID> --kb <target_kb> --force`；随时回查所有自动沉淀：`jfox list --tag auto-distilled --kb <target_kb>`。
 ```
 
 - 判断不了档位或目标库有歧义时按中/低档处理（fail-closed）。
