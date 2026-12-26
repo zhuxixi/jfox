@@ -65,7 +65,7 @@ Antigravity 同样支持 Agent Skills 标准，可直接通过 `skills.json` 注
 - **jfox-judge** — 评判采集的 prompt、起草候选笔记并确认晋升
 - **jfox-promote** — 过审 candidate 候选宝石、晋升为 permanent 或拒绝归档
 - **jfox-session-summary** — 将会话总结写入知识库
-- **jfox-session-to-permanent** — 从当前会话提炼当前现状（事实/决策/ADR）为 permanent 笔记（强制去重 + 落库前审阅）
+- **jfox-session-to-permanent** — 从当前会话提炼当前现状（事实/决策/ADR）为 permanent 笔记（强制去重 + 高确信度默认自动落库，低确信度人工审阅）
 - **jfox-bookshelf** — 书架资产管理（PDF + scan2book bundle，纯文件不进索引）
 - **jfox-overview** — jfox 总览与 skill 路由（判断该用哪个 skill）
 - **jfox-ci** — 触发 GitHub Actions CI 工作流
