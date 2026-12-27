@@ -105,6 +105,9 @@ def test_moc_create_help_uses_knn_resolution_and_relaxed_max_size_defaults():
     output = _strip_ansi(result.output)
     assert "--resolution" in output
     assert "[default: 1.0]" in output
+    assert "--k" in output
+    assert "[default: 15]" in output
+    assert "--min-sim-percentile" in output
     assert "[default: 150]" in output
     assert "--threshold" not in output
 
@@ -116,6 +119,9 @@ def test_moc_update_help_uses_knn_resolution_default():
     output = _strip_ansi(result.output)
     assert "--resolution" in output
     assert "[default: 1.0]" in output
+    assert "--k" in output
+    assert "[default: 15]" in output
+    assert "--min-sim-percentile" in output
     assert "--threshold" not in output
 
 

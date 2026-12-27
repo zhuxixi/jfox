@@ -1,5 +1,6 @@
 """纯语义聚类辅助函数的测试。"""
 
+import tracemalloc
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +16,7 @@ from jfox.moc.cluster import (
     MAX_DENSE_CLUSTER_NOTES,
     MocDiagnoseError,
     ResolutionSummary,
+    _select_top_k_neighbors,
     adjusted_rand_index,
     build_knn_graph,
     build_resolution_summary,
@@ -123,6 +125,109 @@ def test_build_knn_graph_rejects_invalid_inputs():
         build_knn_graph(np.eye(2), k=0)
     with pytest.raises(ValueError, match="square"):
         build_knn_graph(np.zeros((2, 3)), k=1)
+
+
+def _reference_build_knn_graph(
+    similarity: np.ndarray, k: int, min_sim: float | None = None
+) -> nx.Graph:
+    """PR #713 原版全量稳定排序实现，仅作为逐边等价性测试基线。"""
+    matrix = np.asarray(similarity, dtype=np.float64)
+    count = matrix.shape[0]
+    graph = nx.Graph()
+    graph.add_nodes_from(range(count))
+    effective_k = min(k, count - 1)
+    if effective_k < 1:
+        return graph
+    ranking = matrix.copy()
+    np.fill_diagonal(ranking, -np.inf)
+    neighbors = np.argsort(-ranking, axis=1, kind="stable")[:, :effective_k]
+    is_neighbor = np.zeros((count, count), dtype=bool)
+    is_neighbor[np.repeat(np.arange(count), effective_k), neighbors.ravel()] = True
+    keep = is_neighbor & is_neighbor.T & (matrix > 0)
+    if min_sim is not None:
+        keep &= matrix >= min_sim
+    rows, columns = np.where(np.triu(keep, k=1))
+    graph.add_weighted_edges_from(
+        (int(row), int(column), float(matrix[row, column]))
+        for row, column in zip(rows.tolist(), columns.tolist())
+    )
+    return graph
+
+
+def test_select_top_k_neighbors_matches_stable_argsort_with_dense_ties_and_small_chunks():
+    """密集同分与跨块边界下，_select_top_k_neighbors 与全量稳定 argsort 逐元素一致。"""
+    rng = np.random.default_rng(716)
+    matrix = rng.choice([-0.2, 0.0, 0.4, 0.6, 0.6, 0.6, 0.9], size=(25, 25)).astype(np.float32)
+    np.fill_diagonal(matrix, 0.0)
+    ranking = matrix.copy()
+    np.fill_diagonal(ranking, -np.inf)
+
+    for k in (1, 3, 7, 15):
+        expected = np.argsort(-ranking, axis=1, kind="stable")[:, :k]
+        actual = _select_top_k_neighbors(matrix, k, chunk_size=3)
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_build_knn_graph_matches_reference_on_tie_heavy_asymmetric_nan_and_float64():
+    """同分矩阵、不对称矩阵、含 NaN 矩阵与 float64 边界输入均与原全量排序逐边一致。"""
+    rng = np.random.default_rng(42)
+    sym = rng.choice([-0.5, 0.0, 0.3, 0.5, 0.5, 0.7, 0.9], size=(80, 80)).astype(np.float32)
+    sym = np.triu(sym, 1)
+    sym = sym + sym.T
+    for k in (1, 4, 15, 79, 200):
+        for min_sim in (None, 0.3, 0.5, 0.7):
+            ref = _reference_build_knn_graph(sym, k=k, min_sim=min_sim)
+            got = build_knn_graph(sym, k=k, min_sim=min_sim)
+            assert sorted(got.edges(data=True)) == sorted(ref.edges(data=True))
+
+    # 全同分边界：每个节点只保留列索引最小的前 k 个邻居，验证 tie-breaking 精确性
+    all_tied = np.full((6, 6), 0.8, dtype=np.float32)
+    np.fill_diagonal(all_tied, 0.0)
+    assert sorted(build_knn_graph(all_tied, k=2).edges()) == sorted(
+        _reference_build_knn_graph(all_tied, k=2).edges()
+    )
+
+    # 不对称与含 NaN 矩阵边界
+    asym = np.array(
+        [
+            [0.0, 0.8, np.nan, 0.8],
+            [0.8, 0.0, 0.8, 0.2],
+            [0.9, 0.8, 0.0, np.nan],
+            [0.8, 0.2, 0.1, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    for k in (2, 3):
+        assert sorted(build_knn_graph(asym, k=k).edges(data=True)) == sorted(
+            _reference_build_knn_graph(asym, k=k).edges(data=True)
+        )
+
+    # float64 输入精确边界（0.7 >= 0.7 不能因强降 float32 被误删）
+    f64 = np.array([[0.0, 0.7, 0.69999999], [0.7, 0.0, 0.5], [0.69999999, 0.5, 0.0]], dtype=float)
+    assert sorted(build_knn_graph(f64, k=1, min_sim=0.7).edges(data=True)) == sorted(
+        _reference_build_knn_graph(f64, k=1, min_sim=0.7).edges(data=True)
+    )
+
+
+def test_build_knn_graph_n5000_peak_memory_is_bounded():
+    """n=5000 合成 float32 矩阵上峰值内存增量较原 +764 MB 下降 ≥70%（<= 229 MB）。"""
+    rng = np.random.default_rng(123)
+    embeddings = rng.standard_normal((MAX_DENSE_CLUSTER_NOTES, 32)).astype(np.float32)
+    similarity = compute_similarity(embeddings)
+    del embeddings
+
+    tracemalloc.start()
+    try:
+        graph = build_knn_graph(similarity, k=DEFAULT_K)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    peak_mb = peak_bytes / (1024 * 1024)
+    assert graph.number_of_nodes() == MAX_DENSE_CLUSTER_NOTES
+    assert graph.number_of_edges() > 0
+    # 原实现 n=5000 峰值约 764 MB，验收要求下降 >= 70%（即 <= 229.2 MB）
+    assert peak_mb <= 229.0, f"expected peak <= 229 MB, got {peak_mb:.1f} MB"
 
 
 def test_find_clusters_returns_two_pairs_and_one_semantic_orphan():
