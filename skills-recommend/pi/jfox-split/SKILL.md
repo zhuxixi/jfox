@@ -205,7 +205,43 @@ rg --no-ignore --hidden -n -i \
 
 ### 3.4 `1 L0 + N L1` 知识地图重构（按需）
 
-当子库旧 MOC 存在篇幅臃肿、主题混杂或夹杂「自动聚类/补录」倾倒小节时，将地图层重整为 **1 张 L0 入口总览 + N 张正交 L1 专题地图**（日常单 MOC 增删见 `jfox-moc` 技能）：
+当子库旧 MOC 存在篇幅臃肿、主题混杂或夹杂「自动聚类/补录」倾倒小节时，将地图层重整为 **1 张 L0 入口总览 + N 张正交 L1 专题地图**（日常单 MOC 增删见 `jfox-moc` 技能）。重构前先做索引前置检查与版本/能力探测，优先复用新版聚类算法生成客观社区骨架，再交由人工确认收口：
+
+**步骤 1（索引前置检查与规模护栏）**：
+
+- 先确认阶段 2.5 已通过 `jfox index verify --kb <target> --json`；若后续 `diagnose` 返回的 `coverage.warnings` 非空或 `filesystem`/`vector`/`bm25` 三口径不一致，必须先执行 `jfox index rebuild --backlinks --kb <target> --json`（或 `jfox index repair --kb <target> --json`）修复，禁止在过期索引上重构地图。
+- 若子库活跃 `permanent` 超过 `5,000` 篇（dense 聚类上限），停止一次性全库 `diagnose`，改按子领域二次切分或人工分治。
+
+**步骤 2（版本与能力探测，以 `--help` 为主、`--version` 对照为辅）**：
+
+```bash
+jfox --version
+jfox moc diagnose --help
+```
+
+**步骤 3（按能力分三档产出最新 MOC 重构建议）**：
+
+- **`jfox >= 1.26.0`（`diagnose --help` 含 `--link-weight`）**：采用 `#710/#732` 互为近邻图（`mutual-kNN`，默认 `k=15`）+ 活跃 `permanent ↔ permanent` 显式链接融合（`sem_degsqrt`，默认 `--link-weight 0.5`，严格剔除 `structure`/`session`/`archived` 防自循环）。先跑默认融合诊断读取 `resolution_sweep`，综合 `stability_ari`（跨随机种子划分吻合度）、`max_cluster_size` 与 `orphan_count` 挑选甜点 `--resolution`（通常为 `1.0` 或 `1.5`），若甜点非默认 `1.0` 则以选定分辨率重跑获取最终簇清单（冷启动无显式链接时自动等价退化为纯 mKNN）：
+
+```bash
+# 1. 默认融合诊断（--link-weight 0.5），查看 resolution_sweep 各档稳定性与簇规模
+jfox moc diagnose --kb <target> --json --top 15
+
+# 2. 选定甜点分辨率后重跑（示例 --resolution 1.5），获取各簇 Hub 与成员列表
+jfox moc diagnose --kb <target> --resolution 1.5 --link-weight 0.5 --json --top 15
+
+# 可选对照：传 --link-weight 0 退回纯语义 mKNN 对比 stability_ari 与孤儿数
+jfox moc diagnose --kb <target> --link-weight 0 --json --top 15
+```
+
+- **`v1.24.0 <= jfox < 1.26.0`（`diagnose --help` 含 `--resolutions` 但无 `--link-weight`）**：运行纯 mKNN 诊断 `jfox moc diagnose --kb <target> --json --top 15`，同样根据 `resolution_sweep` 的 `stability_ari` 与簇体量挑选甜点 `--resolution` 重跑，同时提示用户升级至 `jfox >= 1.26.0` 可获得显式双链融合增益。
+- **`jfox < 1.24.0`（无 `--resolutions` 与 `--link-weight`）**：显式提示当前版本未包含新版 mKNN/Louvain 分辨率扫描能力，回退至既有 MOC、标签与图谱连通分量的人工归纳路径（不要使用已移除的旧版全局阈值参数）。
+
+**步骤 4（透明提案与确认门禁，落盘前必须获用户确认）**：
+
+- 基于上述簇清单起草 `1 L0 + N L1` 方案并停下等待用户拍板；汇报时须明确区分两部分——**① 算法自动聚类产出**（原始簇号、篇数、枢纽 Hub 笔记与 `stability_ari`）；**② 人工收口建议**（相邻小簇合并、中文专题命名、旧 MOC ID 复用，以及将 `orphans` 未入簇稀疏节点逐条归位到最匹配的 L1）。
+
+确认方案后按以下四条纪律落盘与验收：
 
 - **层级职责**：L0 只做总览入口与 N 张 L1 地图导航（可附核心阅读路线），不堆砌全部叶子笔记；每张 L1 负责一个互斥子专题，收纳该专题下全部活跃 `permanent` 笔记。
 - **ID 复用与旧 MOC 退场**：优先复用原有最核心老 MOC 的 ID 作为 L0（或对应主 L1）以保持既有引用不断；被拆并的薄旧 MOC 先重定向入链，再按 3.3 规则归档（本地私有库）或退役删除（Git 共享库）。
@@ -370,6 +406,6 @@ jfox git-sync run --mounts --json           # 消费侧即时验证（按需）
 ## 与其他 JFox 技能的分工
 
 - **`jfox-common`**：单库生命周期、笔记 CRUD 权威参考、`jfox mount` 命令速查、单库健康检查与 daemon 基础运维。
-- **`jfox-moc`**：单库主题簇密度诊断（Louvain）与日常 MOC 建图/维护（`moc create` / `moc update` / `moc add-member` / `moc remove-member`）。
+- **`jfox-moc`**：单库主题簇密度诊断（`jfox moc diagnose`）与日常 MOC 建图/维护（`moc create` / `moc update` / `moc add-member` / `moc remove-member`）。
 - **`jfox-organize`**：收件箱 `fleeting -> permanent` 提炼、日常单条补链与图谱整理。
-- **`jfox-split`（本技能）**：千篇级大库领域切分、零写入边界审计、跨库安全迁移与差异化修索引、推仓脱敏、`1 L0 + N L1` 专题地图重构，以及 Git 共享仓与 `jfox git-sync` 自动同步切换。
+- **`jfox-split`（本技能）**：千篇级大库领域切分、零写入边界审计、跨库安全迁移与差异化修索引、推仓脱敏、在阶段 3.4 复用 `jfox moc diagnose`（`#710/#732` mKNN + 显式链接融合算法）驱动 `1 L0 + N L1` 专题地图重构，以及 Git 共享仓与 `jfox git-sync` 自动同步切换。

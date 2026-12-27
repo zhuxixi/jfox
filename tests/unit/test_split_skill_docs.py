@@ -70,6 +70,16 @@ def find_private_leaks(text: str, patterns: Sequence[str]) -> list[str]:
     return hits
 
 
+def find_missing_tokens(text: str, required: Sequence[str]) -> list[str]:
+    """检查 `text` 中缺失的必需片段，返回缺失列表（纯函数）。"""
+    return [token for token in required if token not in text]
+
+
+def find_forbidden_tokens(text: str, forbidden: Sequence[str]) -> list[str]:
+    """检查 `text` 中误现的禁用片段，返回命中列表（纯函数）。"""
+    return [token for token in forbidden if token in text]
+
+
 def test_frontmatter_parser_is_pure() -> None:
     """验证 frontmatter 解析器能正常解码有效块并拒绝畸形输入。"""
     sample = "---\nname: demo-skill\ndescription: |\n  Hello world\n---\n\n# Body\n"
@@ -113,6 +123,17 @@ def test_private_leak_scanner_is_pure() -> None:
     patterns = (r"/home/alice\b", r"\bCorpInternal\b")
     assert find_private_leaks("use ~/.zettelkasten/<target>", patterns) == []
     assert find_private_leaks("see /home/alice/notes and corpinternal", patterns) == list(patterns)
+
+
+def test_token_contract_helpers_are_pure() -> None:
+    """验证必需/禁用片段校验器的缺失检出与禁用拦截语义。"""
+    sample = "use --link-weight 0.5 with resolution_sweep"
+    assert find_missing_tokens(sample, ("--link-weight", "resolution_sweep")) == []
+    assert find_missing_tokens(sample, ("--link-weight", "stability_ari")) == ["stability_ari"]
+    assert find_forbidden_tokens(sample, ("--threshold", "--thresholds")) == []
+    assert find_forbidden_tokens(sample + " --threshold 0.7", ("--threshold", "--thresholds")) == [
+        "--threshold"
+    ]
 
 
 def test_split_skill_frontmatter_and_triggers() -> None:
@@ -283,6 +304,52 @@ def test_split_skill_covers_git_publish_mount_and_git_sync() -> None:
     assert stage4.index("### 4.1 先写 `.gitignore` 与 `README.md`") < stage4.index(
         "git add .gitignore README.md"
     )
+
+
+def test_split_skill_covers_moc_algo_version_tiers() -> None:
+    """校验阶段 3.4 接入新版 MOC 聚类算法、版本/能力三档分层与透明汇报门禁（#748）。"""
+    text = SPLIT_SKILL_PATH.read_text(encoding="utf-8")
+    sec34 = extract_markdown_section(text, "### 3.4")
+
+    required = (
+        "coverage.warnings",
+        "5,000",
+        "jfox --version",
+        "jfox moc diagnose --help",
+        "jfox >= 1.26.0",
+        "--link-weight",
+        "mutual-kNN",
+        "sem_degsqrt",
+        "--link-weight 0.5",
+        "--link-weight 0",
+        "resolution_sweep",
+        "stability_ari",
+        "--resolution 1.5",
+        "v1.24.0 <= jfox < 1.26.0",
+        "--resolutions",
+        "jfox < 1.24.0",
+        "算法自动聚类产出",
+        "人工收口建议",
+        "orphans",
+    )
+    missing = find_missing_tokens(sec34, required)
+    assert missing == [], f"阶段 3.4 缺少新版 MOC 算法或版本分层条目: {missing}"
+
+    # #710 已移除旧版全局阈值参数，禁止在 §3.4 回潮。
+    forbidden = ("--threshold", "--thresholds", "--suggest-threshold")
+    leaked = find_forbidden_tokens(sec34, forbidden)
+    assert leaked == [], f"阶段 3.4 不得出现已废弃的旧阈值参数: {leaked}"
+
+
+def test_split_skill_division_mentions_moc_diagnose() -> None:
+    """校验技能分工节明确 jfox-split 阶段 3.4 复用 jfox moc diagnose（#748）。"""
+    text = SPLIT_SKILL_PATH.read_text(encoding="utf-8")
+    division = extract_markdown_section(text, "## 与其他 JFox 技能的分工")
+    missing = find_missing_tokens(
+        division,
+        ("jfox moc diagnose", "#710/#732", "1 L0 + N L1"),
+    )
+    assert missing == [], f"技能分工节缺少 MOC 算法衔接说明: {missing}"
 
 
 def test_split_skill_has_no_private_or_host_specific_leaks() -> None:
