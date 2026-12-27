@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime as dt
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import pytest
 from typer.testing import CliRunner
 
 from jfox.cli import app
@@ -238,4 +239,65 @@ def test_create_propagates_resolution_and_skips_stability():
     assert result.exit_code == 0
     assert diagnose.call_args.kwargs["resolutions"] == [2.0]
     assert diagnose.call_args.kwargs["suggest_resolution"] == 2.0
+    assert diagnose.call_args.kwargs["k"] == 15
+    assert diagnose.call_args.kwargs["min_sim_percentile"] is None
     assert diagnose.call_args.kwargs["compute_stability"] is False
+    payload = json.loads(_strip_ansi(result.output))
+    assert payload["resolution"] == 2.0
+    assert payload["k"] == 15
+    assert payload["min_sim_percentile"] is None
+
+
+def test_create_propagates_k_and_min_sim_percentile_without_kb_collision():
+    """create 同时传 --k、--min-sim-percentile 与 -k（--kb）无冲突且透出 JSON 字段。"""
+    context = MagicMock()
+    context.__enter__.return_value = None
+    context.__exit__.return_value = False
+    with (
+        patch("jfox.moc.cli.use_kb", return_value=context) as mock_use_kb,
+        patch("jfox.mount.guard.assert_kb_writable"),
+        patch("jfox.moc.cli.diagnose_moc_density", return_value=_report()) as diagnose,
+        patch("jfox.moc.cli.get_note_index") as mock_index,
+        patch("jfox.moc.cli.verify_members_on_disk", return_value=({"1", "2"}, [])),
+    ):
+        mock_index.return_value.get_all_meta.return_value = _mock_meta()
+        result = runner.invoke(
+            app,
+            [
+                "moc",
+                "create",
+                "--k",
+                "10",
+                "--min-sim-percentile",
+                "85",
+                "-k",
+                "work",
+                "--json",
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    mock_use_kb.assert_called_once_with("work")
+    assert diagnose.call_args.kwargs["k"] == 10
+    assert diagnose.call_args.kwargs["min_sim_percentile"] == 85.0
+    payload = json.loads(_strip_ansi(result.output))
+    assert payload["k"] == 10
+    assert payload["min_sim_percentile"] == 85.0
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        (["--k", "0"], "k must be at least 1"),
+        (["--min-sim-percentile", "-1"], "min_sim_percentile must be between 0 and 100"),
+        (["--min-sim-percentile", "101"], "min_sim_percentile must be between 0 and 100"),
+    ],
+)
+def test_create_validates_knn_options_in_json_mode(args, message):
+    """create 对非法 --k / --min-sim-percentile 返回退出码 1 与标准 JSON 错误。"""
+    result = runner.invoke(app, ["moc", "create", *args, "--json"])
+
+    assert result.exit_code == 1
+    payload = json.loads(_strip_ansi(result.output))
+    assert payload["success"] is False
+    assert message in payload["error"]

@@ -53,6 +53,7 @@ jfox moc create --cluster <i> --resolution <r> --title "<主题名>" --json
 
 - `--cluster`：簇序号（从 0 起，对应 diagnose 输出顺序）
 - `--resolution`：默认 `1.0`；簇过大被拒或希望细分主题时调高分辨率（如 `1.5` / `2.0`）再建
+- `--k` / `--min-sim-percentile`：默认 `k=15`、不设下限；若 `diagnose` 使用了非默认值，执行 `create` 时须传入相同的 `--k` 与 `--min-sim-percentile`，否则会基于另一张近邻图取簇导致 `--cluster` 序号错位
 - `--title`：MOC 标题（缺省自动从簇内归纳）
 
 展示草稿给用户确认（hub 置顶、按共享 tag 分组、成员清单）。**人工确认主题名与成员取舍**，需修改时用 `--title` / 换簇 / 调 `--resolution` 重跑 dry-run。
@@ -84,7 +85,7 @@ jfox moc create --cluster <i> --resolution <r> --title "<主题名>" --yes
 
 ```bash
 jfox moc update --json                # 全部 structure note 与最新簇 diff（dry-run 默认）
-jfox moc update --id <moc_id> --json  # 单条 MOC
+jfox moc update --id <moc_id> --json  # 单条 MOC（可按需透传 --resolution / --k / --min-sim-percentile）
 ```
 
 - diff 语义：`add` 新增成员、`remove` 死链（仅以磁盘存在性判定，防 stale index）、`kept` 保留

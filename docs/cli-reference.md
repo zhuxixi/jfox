@@ -961,6 +961,8 @@ jfox moc create [OPTIONS]
 | Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
 |---|---|---|---|---|---|---|---|
 | `resolution` | `--resolution` | FLOAT | no | `1.0` | — | no | no |
+| `k` | `--k` | INTEGER | no | `15` | — | no | no |
+| `min_sim_percentile` | `--min-sim-percentile` | FLOAT | no | — | — | no | no |
 | `cluster_index` | `--cluster` | INTEGER | no | `0` | — | no | no |
 | `max_size` | `--max-size` | INTEGER | no | `150` | — | no | no |
 | `title` | `--title` | TEXT | no | — | — | no | no |
@@ -1024,6 +1026,8 @@ jfox moc update [OPTIONS]
 |---|---|---|---|---|---|---|---|
 | `moc_id` | `--id` | TEXT | no | — | — | no | no |
 | `resolution` | `--resolution` | FLOAT | no | `1.0` | — | no | no |
+| `k` | `--k` | INTEGER | no | `15` | — | no | no |
+| `min_sim_percentile` | `--min-sim-percentile` | FLOAT | no | — | — | no | no |
 | `yes` | `--yes` | BOOL | no | `false` | — | no | yes |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |

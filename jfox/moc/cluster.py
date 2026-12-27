@@ -28,6 +28,9 @@ from . import (
 
 # 当前算法会构造 N×N 稠密矩阵，限制规模以避免内存无界增长。
 MAX_DENSE_CLUSTER_NOTES = 5000
+# 按行分块构建互为近邻图的默认块大小与单批互近邻比对元素预算（控制临时张量约 <= 8 MB）。
+_KNN_CHUNK_SIZE = 256
+_MUTUAL_CHECK_ELEMENT_BUDGET = 2 * 1024 * 1024
 
 
 @dataclass
@@ -151,18 +154,135 @@ def similarity_floor(similarity: np.ndarray, percentile: float) -> float:
     return float(np.percentile(matrix[mask], percentile))
 
 
+def _select_top_k_neighbors(
+    matrix: np.ndarray,
+    effective_k: int,
+    *,
+    chunk_size: int = _KNN_CHUNK_SIZE,
+) -> np.ndarray:
+    """按行分块提取每行前 ``effective_k`` 个邻居索引（同分按列索引升序）。
+
+    语义与 ``np.argsort(-ranking, axis=1, kind="stable")[:, :effective_k]``（对角线置
+    ``-inf``）逐元素完全一致，但不构造 ``N×N`` 浮点副本或 ``int64`` 全量排序矩阵。
+    """
+    count = matrix.shape[0]
+    neighbors = np.empty((count, effective_k), dtype=np.int32)
+    for start in range(0, count, chunk_size):
+        end = min(start + chunk_size, count)
+        block = matrix[start:end].copy()
+        row_offsets = np.arange(end - start)
+        block[row_offsets, row_offsets + start] = -np.inf
+        np.negative(block, out=block)
+        cutoffs = np.partition(block, effective_k - 1, axis=1)[:, effective_k - 1]
+        for local_row in range(end - start):
+            row = block[local_row]
+            cutoff = cutoffs[local_row]
+            if np.isnan(cutoff):
+                better = np.flatnonzero(~np.isnan(row))
+                need = effective_k - better.size
+                tied = np.flatnonzero(np.isnan(row))[:need]
+            else:
+                better = np.flatnonzero(row < cutoff)
+                need = effective_k - better.size
+                tied = np.flatnonzero(row == cutoff)[:need]
+            if better.size > 1:
+                better = better[np.argsort(row[better], kind="stable")]
+            neighbors[start + local_row, : better.size] = better
+            neighbors[start + local_row, better.size :] = tied
+    return neighbors
+
+
+def _add_complete_knn_edges(
+    graph: nx.Graph,
+    matrix: np.ndarray,
+    min_sim: Optional[float],
+    *,
+    chunk_size: int = _KNN_CHUNK_SIZE,
+) -> None:
+    """全连接退化（effective_k == count - 1）的分块上三角构边快路径。"""
+    count = matrix.shape[0]
+    for start in range(0, count, chunk_size):
+        end = min(start + chunk_size, count)
+        block = matrix[start:end]
+        rows_local, cols = np.where(block > 0)
+        rows = rows_local + start
+        upper = rows < cols
+        rows = rows[upper]
+        cols = cols[upper]
+        if rows.size == 0:
+            continue
+        weights = matrix[rows, cols]
+        if min_sim is not None:
+            valid = weights.astype(np.float64, copy=False) >= min_sim
+            rows = rows[valid]
+            cols = cols[valid]
+            weights = weights[valid]
+        if rows.size > 0:
+            graph.add_weighted_edges_from(
+                (int(row), int(col), float(weight))
+                for row, col, weight in zip(rows.tolist(), cols.tolist(), weights.tolist())
+            )
+
+
+def _add_mutual_knn_edges(
+    graph: nx.Graph,
+    matrix: np.ndarray,
+    neighbors: np.ndarray,
+    min_sim: Optional[float],
+    *,
+    chunk_size: int = _KNN_CHUNK_SIZE,
+) -> None:
+    """按行分块并以内存受限批次完成互为近邻相交与构边。"""
+    count, effective_k = neighbors.shape
+    pair_batch = max(1, _MUTUAL_CHECK_ELEMENT_BUDGET // effective_k)
+    for start in range(0, count, chunk_size):
+        end = min(start + chunk_size, count)
+        u_block = np.repeat(np.arange(start, end, dtype=np.int32), effective_k)
+        v_block = neighbors[start:end].ravel()
+        upper = u_block < v_block
+        u_block = u_block[upper]
+        v_block = v_block[upper]
+        if u_block.size == 0:
+            continue
+        weights = matrix[u_block, v_block]
+        valid = weights > 0
+        if min_sim is not None:
+            valid &= weights.astype(np.float64, copy=False) >= min_sim
+        u_block = u_block[valid]
+        v_block = v_block[valid]
+        weights = weights[valid]
+        for batch_start in range(0, u_block.size, pair_batch):
+            batch_end = batch_start + pair_batch
+            u_batch = u_block[batch_start:batch_end]
+            v_batch = v_block[batch_start:batch_end]
+            w_batch = weights[batch_start:batch_end]
+            mutual = np.any(neighbors[v_batch] == u_batch[:, None], axis=1)
+            if np.any(mutual):
+                graph.add_weighted_edges_from(
+                    (int(row), int(col), float(weight))
+                    for row, col, weight in zip(
+                        u_batch[mutual].tolist(),
+                        v_batch[mutual].tolist(),
+                        w_batch[mutual].tolist(),
+                    )
+                )
+
+
 def build_knn_graph(similarity: np.ndarray, k: int, min_sim: Optional[float] = None) -> nx.Graph:
     """构造互为近邻（mutual-kNN）加权图。
 
     每篇笔记取相似度最高的 ``k`` 个邻居（同分按索引稳定排序，排除自身），
     A、B 互在对方前 ``k`` 名时才连边，边权为相似度。相似度 ``<= 0`` 的边丢弃，
     设置 ``min_sim`` 时再丢弃低于下限的边。``k`` 超过 ``n-1`` 时自动截断。
+    输入已是 ``float32`` 或 ``float64`` 时零拷贝保持原精度并按行分块构图，
+    避免在大矩阵上产生 ``N×N`` 排序或布尔临时内存峰值。
     """
     if k < 1:
         raise ValueError("k must be at least 1")
-    matrix = np.asarray(similarity, dtype=np.float64)
-    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+    raw = np.asarray(similarity)
+    if raw.ndim != 2 or raw.shape[0] != raw.shape[1]:
         raise ValueError("similarity must be a square matrix")
+    matrix = raw if raw.dtype in (np.float32, np.float64) else raw.astype(np.float32)
 
     count = matrix.shape[0]
     graph = nx.Graph()
@@ -171,20 +291,15 @@ def build_knn_graph(similarity: np.ndarray, k: int, min_sim: Optional[float] = N
     if effective_k < 1:
         return graph
 
-    ranking = matrix.copy()
-    np.fill_diagonal(ranking, -np.inf)
-    neighbors = np.argsort(-ranking, axis=1, kind="stable")[:, :effective_k]
-    is_neighbor = np.zeros((count, count), dtype=bool)
-    is_neighbor[np.repeat(np.arange(count), effective_k), neighbors.ravel()] = True
+    if effective_k == count - 1 and all(
+        bool(np.all(np.isfinite(matrix[start : start + _KNN_CHUNK_SIZE])))
+        for start in range(0, count, _KNN_CHUNK_SIZE)
+    ):
+        _add_complete_knn_edges(graph, matrix, min_sim)
+        return graph
 
-    keep = is_neighbor & is_neighbor.T & (matrix > 0)
-    if min_sim is not None:
-        keep &= matrix >= min_sim
-    rows, columns = np.where(np.triu(keep, k=1))
-    graph.add_weighted_edges_from(
-        (int(row), int(column), float(matrix[row, column]))
-        for row, column in zip(rows.tolist(), columns.tolist())
-    )
+    neighbors = _select_top_k_neighbors(matrix, effective_k)
+    _add_mutual_knn_edges(graph, matrix, neighbors, min_sim)
     return graph
 
 

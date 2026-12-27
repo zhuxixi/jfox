@@ -293,17 +293,38 @@ def _render_table(report: MocDiagnoseReport, top: int) -> None:
             _console.print(f"Warning: {warning}")
 
 
+def _validate_knn_options(
+    resolution: float,
+    k: int,
+    min_sim_percentile: Optional[float],
+) -> None:
+    """校验互为近邻图与 Louvain 分辨率参数边界（diagnose / create / update 共用）。"""
+    if k < 1:
+        raise ValueError("k must be at least 1")
+    if not math.isfinite(resolution) or resolution <= 0:
+        raise ValueError("resolution must be positive")
+    if min_sim_percentile is not None and (
+        not math.isfinite(min_sim_percentile) or not 0 <= min_sim_percentile <= 100
+    ):
+        raise ValueError("min_sim_percentile must be between 0 and 100")
+
+
 def draft_to_dict(
     resolution: float,
     cluster: Any,
     draft: Any,
     created: Optional[dict] = None,
     warnings: Optional[list[str]] = None,
+    *,
+    k: int = DEFAULT_K,
+    min_sim_percentile: Optional[float] = None,
 ) -> dict[str, Any]:
     """把创建结果转成稳定的 JSON 契约。"""
     return {
         "success": True,
         "resolution": resolution,
+        "k": k,
+        "min_sim_percentile": min_sim_percentile,
         "cluster": {
             "size": cluster.size,
             "hub": _member_to_dict(cluster.hub) if cluster.hub else None,
@@ -351,6 +372,9 @@ def _create_impl(
     title: Optional[str],
     include_orphans: bool,
     write: bool,
+    *,
+    k: int = DEFAULT_K,
+    min_sim_percentile: Optional[float] = None,
 ) -> tuple[dict[str, Any], Optional[Note], Any, Any]:
     """create 核心逻辑：诊断 → 选簇 → 草稿 → 可选落盘。
 
@@ -365,6 +389,8 @@ def _create_impl(
         min_size=2,
         suggest_resolution=resolution,
         top=cluster_index + 1,
+        k=k,
+        min_sim_percentile=min_sim_percentile,
         compute_stability=False,
     )
     suggest = report.suggest
@@ -397,7 +423,15 @@ def _create_impl(
     if write:
         moc = write_moc(draft)
         created = {"id": moc.id, "filepath": str(moc.filepath)}
-    payload = draft_to_dict(resolution, cluster, draft, created, warnings=ghost_warnings)
+    payload = draft_to_dict(
+        resolution,
+        cluster,
+        draft,
+        created,
+        warnings=ghost_warnings,
+        k=k,
+        min_sim_percentile=min_sim_percentile,
+    )
     return payload, moc, draft, cluster
 
 
@@ -407,6 +441,8 @@ def _create_impl(
 )
 def create_cmd(
     resolution: float = typer.Option(DEFAULT_RESOLUTION, "--resolution"),
+    k: int = typer.Option(DEFAULT_K, "--k"),
+    min_sim_percentile: Optional[float] = typer.Option(None, "--min-sim-percentile"),
     cluster_index: int = typer.Option(0, "--cluster"),
     max_size: int = typer.Option(DEFAULT_MAX_SIZE, "--max-size"),
     title: Optional[str] = typer.Option(None, "--title"),
@@ -426,8 +462,10 @@ def create_cmd(
         _fail("format must be table or json", output_format)
     if legacy_threshold is not None:
         _fail("--threshold was removed in #710; use --resolution instead", output_format)
-    if not math.isfinite(resolution) or resolution <= 0:
-        _fail("resolution must be positive", output_format)
+    try:
+        _validate_knn_options(resolution, k, min_sim_percentile)
+    except ValueError as exc:
+        _fail(str(exc), output_format)
     if cluster_index < 0:
         _fail("cluster index must be >= 0", output_format)
     if max_size < 1:
@@ -440,7 +478,15 @@ def create_cmd(
             assert_kb_writable(operation="moc create")
             active_config = ZKConfig.for_kb(config.base_dir)
             payload, moc, draft, cluster = _create_impl(
-                active_config, resolution, cluster_index, max_size, title, include_orphans, yes
+                active_config,
+                resolution,
+                cluster_index,
+                max_size,
+                title,
+                include_orphans,
+                yes,
+                k=k,
+                min_sim_percentile=min_sim_percentile,
             )
     except (MocDiagnoseError, ValueError, OSError) as exc:
         _fail(str(exc), output_format)
@@ -460,6 +506,9 @@ def _update_impl(
     moc_id: Optional[str],
     resolution: float,
     apply: bool,
+    *,
+    k: int = DEFAULT_K,
+    min_sim_percentile: Optional[float] = None,
 ) -> tuple[list[dict[str, Any]], list[Note]]:
     """update 核心逻辑：诊断一次 → 每个 structure 笔记匹配簇 → diff → 可选应用。
 
@@ -486,6 +535,8 @@ def _update_impl(
         min_size=2,
         suggest_resolution=resolution,
         top=100,
+        k=k,
+        min_sim_percentile=min_sim_percentile,
         compute_stability=False,
     )
     clusters = report.suggest.clusters if report.suggest is not None else []
@@ -556,6 +607,8 @@ def _update_impl(
 def update_cmd(
     moc_id: Optional[str] = typer.Option(None, "--id", help="MOC 笔记 id（缺省=全部 structure）"),
     resolution: float = typer.Option(DEFAULT_RESOLUTION, "--resolution"),
+    k: int = typer.Option(DEFAULT_K, "--k"),
+    min_sim_percentile: Optional[float] = typer.Option(None, "--min-sim-percentile"),
     yes: bool = typer.Option(False, "--yes"),
     kb: Optional[str] = typer.Option(None, "--kb", "-k"),
     output_format: str = typer.Option("table", "--format", "-f"),
@@ -571,8 +624,10 @@ def update_cmd(
         _fail("format must be table or json", output_format)
     if legacy_threshold is not None:
         _fail("--threshold was removed in #710; use --resolution instead", output_format)
-    if not math.isfinite(resolution) or resolution <= 0:
-        _fail("resolution must be positive", output_format)
+    try:
+        _validate_knn_options(resolution, k, min_sim_percentile)
+    except ValueError as exc:
+        _fail(str(exc), output_format)
 
     try:
         with use_kb(kb):
@@ -580,7 +635,14 @@ def update_cmd(
 
             assert_kb_writable(operation="moc update")
             active_config = ZKConfig.for_kb(config.base_dir)
-            payloads, changed = _update_impl(active_config, moc_id, resolution, yes)
+            payloads, changed = _update_impl(
+                active_config,
+                moc_id,
+                resolution,
+                yes,
+                k=k,
+                min_sim_percentile=min_sim_percentile,
+            )
     except (MocDiagnoseError, ValueError, OSError) as exc:
         _fail(str(exc), output_format)
 
@@ -960,14 +1022,7 @@ def diagnose_cmd(
         parsed_resolutions = _parse_resolutions(resolutions)
         if min_size < 2:
             raise ValueError("min_size must be at least 2")
-        if k < 1:
-            raise ValueError("k must be at least 1")
-        if not math.isfinite(resolution) or resolution <= 0:
-            raise ValueError("resolution must be positive")
-        if min_sim_percentile is not None and (
-            not math.isfinite(min_sim_percentile) or not 0 <= min_sim_percentile <= 100
-        ):
-            raise ValueError("min_sim_percentile must be between 0 and 100")
+        _validate_knn_options(resolution, k, min_sim_percentile)
         if top < 1:
             raise ValueError("top must be at least 1")
         if not any(
