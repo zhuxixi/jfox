@@ -952,6 +952,131 @@ class GitSyncConfig:
         )
 
 
+def _parse_optional_percentile(raw: Any, *, low: int, high: int) -> Optional[int]:
+    """解析可选百分位整数（拒绝 bool、非整数与越界值，畸形静默回 None，#714）。"""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        val = raw
+    else:
+        return None
+    if low <= val <= high:
+        return val
+    return None
+
+
+@dataclass
+class SimilarityPolicyOverride:
+    """单个知识库的 similarity S2 分位策略覆盖项（#714）。"""
+
+    pass_below: Optional[int] = None
+    gray_below: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        self.pass_below = _parse_optional_percentile(self.pass_below, low=0, high=99)
+        self.gray_below = _parse_optional_percentile(self.gray_below, low=1, high=100)
+        if (
+            self.pass_below is not None
+            and self.gray_below is not None
+            and self.pass_below >= self.gray_below
+        ):
+            logger.warning(
+                "Invalid similarity override (pass_below=%s >= gray_below=%s); ignoring override",
+                self.pass_below,
+                self.gray_below,
+            )
+            self.pass_below = None
+            self.gray_below = None
+
+    def is_empty(self) -> bool:
+        return self.pass_below is None and self.gray_below is None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "pass_below": self.pass_below,
+            "gray_below": self.gray_below,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "SimilarityPolicyOverride":
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            pass_below=data.get("pass_below"),
+            gray_below=data.get("gray_below"),
+        )
+
+
+@dataclass
+class SimilarityConfig:
+    """jfox similarity S2 分位判重策略配置（#714，默认全 None 走按维度内置校准值）。
+
+    优先级：CLI --pass-below/--gray-below > overrides[kb] > 全局 pass_below/gray_below > 维度内置校准默认。
+    """
+
+    pass_below: Optional[int] = None
+    gray_below: Optional[int] = None
+    overrides: Dict[str, SimilarityPolicyOverride] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.pass_below = _parse_optional_percentile(self.pass_below, low=0, high=99)
+        self.gray_below = _parse_optional_percentile(self.gray_below, low=1, high=100)
+        if (
+            self.pass_below is not None
+            and self.gray_below is not None
+            and self.pass_below >= self.gray_below
+        ):
+            logger.warning(
+                "Invalid global similarity policy (pass_below=%s >= gray_below=%s); "
+                "falling back to built-in defaults",
+                self.pass_below,
+                self.gray_below,
+            )
+            self.pass_below = None
+            self.gray_below = None
+        if not isinstance(self.overrides, dict):
+            self.overrides = {}
+        else:
+            cleaned: Dict[str, SimilarityPolicyOverride] = {}
+            for kb_name, ov in self.overrides.items():
+                if not isinstance(kb_name, str) or not kb_name.strip():
+                    continue
+                parsed = (
+                    ov
+                    if isinstance(ov, SimilarityPolicyOverride)
+                    else SimilarityPolicyOverride.from_dict(ov)
+                )
+                if not parsed.is_empty():
+                    cleaned[kb_name.strip()] = parsed
+            self.overrides = cleaned
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "pass_below": self.pass_below,
+            "gray_below": self.gray_below,
+            "overrides": {k: v.to_dict() for k, v in sorted(self.overrides.items())},
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "SimilarityConfig":
+        # 非 dict 值安全回默认，绝不因手改脏配置导致清空注册表（#481）
+        if not isinstance(data, dict):
+            return cls()
+        raw_overrides = data.get("overrides")
+        overrides: Dict[str, SimilarityPolicyOverride] = {}
+        if isinstance(raw_overrides, dict):
+            for kb_name, ov in raw_overrides.items():
+                if isinstance(kb_name, str) and kb_name.strip():
+                    parsed = SimilarityPolicyOverride.from_dict(ov)
+                    if not parsed.is_empty():
+                        overrides[kb_name.strip()] = parsed
+        return cls(
+            pass_below=data.get("pass_below"),
+            gray_below=data.get("gray_below"),
+            overrides=overrides,
+        )
+
+
 # GlobalConfig 已知顶层键集合与已知子节键集合（#294：未知键前向兼容保留）
 _SECTION_CONFIG_KEYS: Tuple[str, ...] = (
     "auto_summary",
@@ -962,6 +1087,7 @@ _SECTION_CONFIG_KEYS: Tuple[str, ...] = (
     "prompt_judge",
     "search",
     "git_sync",
+    "similarity",
 )
 _KNOWN_GLOBAL_CONFIG_KEYS = frozenset(("default", "knowledge_bases", *_SECTION_CONFIG_KEYS))
 
@@ -980,6 +1106,7 @@ class GlobalConfig:
     prompt_judge: PromptJudgeConfig = field(default_factory=PromptJudgeConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
     git_sync: GitSyncConfig = field(default_factory=GitSyncConfig)
+    similarity: SimilarityConfig = field(default_factory=SimilarityConfig)
     # 保留加载时遇到的未知顶层键与各已知子节内的未知键，to_dict() 回写以实现前向兼容（#294）
     _extra_fields: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     _extra_section_fields: Dict[str, Dict[str, Any]] = field(
@@ -1045,6 +1172,7 @@ class GlobalConfig:
         prompt_judge = PromptJudgeConfig.from_dict(data.get("prompt_judge"))
         search = SearchConfig.from_dict(data.get("search"))
         git_sync = GitSyncConfig.from_dict(data.get("git_sync"))
+        similarity = SimilarityConfig.from_dict(data.get("similarity"))
 
         section_objs = {
             "auto_summary": auto_summary,
@@ -1055,6 +1183,7 @@ class GlobalConfig:
             "prompt_judge": prompt_judge,
             "search": search,
             "git_sync": git_sync,
+            "similarity": similarity,
         }
         extra_fields = {
             k: copy.deepcopy(v) for k, v in data.items() if k not in _KNOWN_GLOBAL_CONFIG_KEYS
@@ -1081,6 +1210,7 @@ class GlobalConfig:
             prompt_judge=prompt_judge,
             search=search,
             git_sync=git_sync,
+            similarity=similarity,
             _extra_fields=extra_fields,
             _extra_section_fields=extra_section_fields,
         )
@@ -1576,6 +1706,19 @@ class GlobalConfigManager:
         current = config.git_sync.to_dict()
         current.update({k: v for k, v in changes.items() if k in current})
         config.git_sync = GitSyncConfig.from_dict(current)
+        self._config = config
+        return self._save()
+
+    def get_similarity_config(self) -> SimilarityConfig:
+        """获取 similarity S2 分位判重策略配置（#714）"""
+        return self._load().similarity
+
+    def update_similarity_config(self, **changes: Any) -> bool:
+        """更新 similarity S2 分位判重策略配置（#714），未传入字段保持原样。"""
+        config = self._load()
+        current = config.similarity.to_dict()
+        current.update({k: v for k, v in changes.items() if k in current})
+        config.similarity = SimilarityConfig.from_dict(current)
         self._config = config
         return self._save()
 

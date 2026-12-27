@@ -8,6 +8,7 @@ this module never loads a model or ChromaDB.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -20,6 +21,8 @@ from .config import ZKConfig
 from .index_state import load_index_state
 from .models import NoteType
 from .note_index import NoteMeta
+
+logger = logging.getLogger(__name__)
 
 
 class SimilarityError(RuntimeError):
@@ -98,11 +101,125 @@ MIN_BASELINE_NOTES = 30
 MAX_FULL_COMPUTE_NOTES = 5000
 MAX_BASELINE_QUERIES = 512
 DEFAULT_CHUNK_SIZE = 512
-# Default S2 percentile policy, calibrated by the #586 dogfood run (2026-10-28):
-# pass_below 50 -> 20 (missed true duplicates at percentile 20.8/45.2), gray_below kept.
+# Default S2 percentile policy:
+# - 512-dim CPU default (BAAI/bge-small-zh-v1.5) & uncalibrated dims: 20/90 (#586 dogfood, 2026-10-28)
+# - 1024-dim GPU default (BAAI/bge-m3): 45/90 (#714 paired benchmark, 2026-12-27)
 DEFAULT_PASS_BELOW = 20
+DEFAULT_PASS_BELOW_1024 = 45
 DEFAULT_GRAY_BELOW = 90
+DIMENSION_DEFAULT_PASS_BELOW: Mapping[int, int] = {
+    1024: DEFAULT_PASS_BELOW_1024,
+}
 QUANTILE_POINTS = (50, 75, 90, 95, 99)
+
+PolicySource = Literal["default", "dimension_default", "global_config", "kb_config", "cli"]
+
+
+@dataclass(frozen=True)
+class ResolvedPolicy:
+    """Effective S2 percentile policy and its provenance."""
+
+    pass_below: int
+    gray_below: int
+    source: PolicySource
+
+    def to_dict(self) -> Dict[str, int]:
+        return {"pass_below": self.pass_below, "gray_below": self.gray_below}
+
+
+def default_policy_for_dimension(dimension: int) -> tuple[int, int]:
+    """Return calibrated built-in ``(pass_below, gray_below)`` for an embedding dimension."""
+    return (
+        DIMENSION_DEFAULT_PASS_BELOW.get(dimension, DEFAULT_PASS_BELOW),
+        DEFAULT_GRAY_BELOW,
+    )
+
+
+def _valid_int_percentile(value: Any, *, low: int, high: int) -> Optional[int]:
+    if value is None or isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if low <= value <= high else None
+
+
+def resolve_policy(
+    *,
+    dimension: int = 0,
+    kb_name: Optional[str] = None,
+    config_policy: Optional[Any] = None,
+    cli_pass_below: Optional[int] = None,
+    cli_gray_below: Optional[int] = None,
+) -> ResolvedPolicy:
+    """Resolve effective S2 policy across CLI > KB config > global config > dimension default.
+
+    Config-layer conflicts fall back safely to the built-in dimension default with a warning.
+    Explicit CLI overrides are validated strictly and raise ``ValueError`` when invalid.
+    """
+    base_pass, base_gray = default_policy_for_dimension(dimension)
+    base_source: PolicySource = (
+        "dimension_default" if dimension in DIMENSION_DEFAULT_PASS_BELOW else "default"
+    )
+    eff_pass, eff_gray, source = base_pass, base_gray, base_source
+
+    if config_policy is not None:
+        cand_pass = base_pass
+        cand_gray = base_gray
+        used_global = False
+        used_kb = False
+
+        g_pass = _valid_int_percentile(getattr(config_policy, "pass_below", None), low=0, high=99)
+        g_gray = _valid_int_percentile(getattr(config_policy, "gray_below", None), low=1, high=100)
+        if g_pass is not None:
+            cand_pass = g_pass
+            used_global = True
+        if g_gray is not None:
+            cand_gray = g_gray
+            used_global = True
+
+        overrides = getattr(config_policy, "overrides", None)
+        if kb_name and isinstance(overrides, Mapping):
+            ov = overrides.get(kb_name)
+            if ov is not None:
+                ov_pass = _valid_int_percentile(getattr(ov, "pass_below", None), low=0, high=99)
+                ov_gray = _valid_int_percentile(getattr(ov, "gray_below", None), low=1, high=100)
+                if ov_pass is not None:
+                    cand_pass = ov_pass
+                    used_kb = True
+                if ov_gray is not None:
+                    cand_gray = ov_gray
+                    used_kb = True
+
+        if used_global or used_kb:
+            if 0 <= cand_pass < cand_gray <= 100:
+                eff_pass, eff_gray = cand_pass, cand_gray
+                source = "kb_config" if used_kb else "global_config"
+            else:
+                logger.warning(
+                    "Invalid configured similarity policy (pass_below=%s, gray_below=%s for kb=%s); "
+                    "falling back to built-in default %s/%s",
+                    cand_pass,
+                    cand_gray,
+                    kb_name,
+                    base_pass,
+                    base_gray,
+                )
+
+    if cli_pass_below is not None or cli_gray_below is not None:
+        if cli_pass_below is not None and (
+            isinstance(cli_pass_below, bool) or not isinstance(cli_pass_below, int)
+        ):
+            raise ValueError("require 0 <= pass_below < gray_below <= 100")
+        if cli_gray_below is not None and (
+            isinstance(cli_gray_below, bool) or not isinstance(cli_gray_below, int)
+        ):
+            raise ValueError("require 0 <= pass_below < gray_below <= 100")
+        final_pass = cli_pass_below if cli_pass_below is not None else eff_pass
+        final_gray = cli_gray_below if cli_gray_below is not None else eff_gray
+        if not 0 <= final_pass < final_gray <= 100:
+            raise ValueError("require 0 <= pass_below < gray_below <= 100")
+        eff_pass, eff_gray = final_pass, final_gray
+        source = "cli"
+
+    return ResolvedPolicy(pass_below=eff_pass, gray_below=eff_gray, source=source)
 
 
 def serialize_document(title: str, content: str) -> str:
@@ -445,21 +562,21 @@ def compute_baseline(
 def _unavailable(
     reason: str,
     *,
-    cfg: ZKConfig,
+    kb_name: str,
     candidate: dict,
     baseline: Optional[Baseline],
-    pass_below: int,
-    gray_below: int,
+    policy: ResolvedPolicy,
     warnings: List[str],
 ) -> dict:
     return {
         "success": True,
-        "kb": cfg.base_dir.name,
+        "kb": kb_name,
         "candidate": candidate,
         "top1": None,
         "matches": [],
         "baseline": baseline_public_dict(baseline) if baseline is not None else None,
-        "policy": {"pass_below": pass_below, "gray_below": gray_below},
+        "policy": policy.to_dict(),
+        "policy_source": policy.source,
         "verdict": "unavailable",
         "unavailable_reason": reason,
         "warnings": warnings,
@@ -473,8 +590,10 @@ def check_candidate(
     *,
     exclude_id: Optional[str] = None,
     top: int = 3,
-    pass_below: int = DEFAULT_PASS_BELOW,
-    gray_below: int = DEFAULT_GRAY_BELOW,
+    pass_below: Optional[int] = None,
+    gray_below: Optional[int] = None,
+    kb_name: Optional[str] = None,
+    policy_config: Optional[Any] = None,
     refresh: bool = False,
     records: Optional[LiveRecords] = None,
     baseline: Optional[Baseline] = None,
@@ -487,7 +606,15 @@ def check_candidate(
     """
     import math
 
-    if not 0 <= pass_below < gray_below <= 100:
+    if pass_below is not None and (
+        isinstance(pass_below, bool) or not isinstance(pass_below, int) or not 0 <= pass_below < 100
+    ):
+        raise ValueError("require 0 <= pass_below < gray_below <= 100")
+    if gray_below is not None and (
+        isinstance(gray_below, bool) or not isinstance(gray_below, int) or not 0 < gray_below <= 100
+    ):
+        raise ValueError("require 0 <= pass_below < gray_below <= 100")
+    if pass_below is not None and gray_below is not None and not pass_below < gray_below:
         raise ValueError("require 0 <= pass_below < gray_below <= 100")
     if top < 1:
         raise ValueError("top must be at least 1")
@@ -501,24 +628,36 @@ def check_candidate(
     base = (
         baseline if baseline is not None else compute_baseline(cfg, refresh=refresh, records=live)
     )
+    resolved_kb = kb_name or cfg.base_dir.name
+    dimension = (
+        int(live.matrix.shape[1])
+        if live.matrix.size
+        else (base.dimension if base is not None else 0)
+    )
+    policy = resolve_policy(
+        dimension=dimension,
+        kb_name=resolved_kb,
+        config_policy=policy_config,
+        cli_pass_below=pass_below,
+        cli_gray_below=gray_below,
+    )
+
     if base is None:
         return _unavailable(
             f"baseline needs at least {MIN_BASELINE_NOTES} permanent notes",
-            cfg=cfg,
+            kb_name=resolved_kb,
             candidate=candidate,
             baseline=None,
-            pass_below=pass_below,
-            gray_below=gray_below,
+            policy=policy,
             warnings=warnings,
         )
     if live.matrix.size == 0:
         return _unavailable(
             "no permanent notes with embeddings",
-            cfg=cfg,
+            kb_name=resolved_kb,
             candidate=candidate,
             baseline=base,
-            pass_below=pass_below,
-            gray_below=gray_below,
+            policy=policy,
             warnings=warnings,
         )
 
@@ -542,21 +681,19 @@ def check_candidate(
     except Exception as exc:
         return _unavailable(
             f"embedding unavailable: {exc}",
-            cfg=cfg,
+            kb_name=resolved_kb,
             candidate=candidate,
             baseline=base,
-            pass_below=pass_below,
-            gray_below=gray_below,
+            policy=policy,
             warnings=warnings,
         )
     if vector.ndim != 1 or vector.shape[0] != live.matrix.shape[1]:
         return _unavailable(
             "embedding dimension mismatch; run `jfox index rebuild`",
-            cfg=cfg,
+            kb_name=resolved_kb,
             candidate=candidate,
             baseline=base,
-            pass_below=pass_below,
-            gray_below=gray_below,
+            policy=policy,
             warnings=warnings,
         )
 
@@ -585,24 +722,24 @@ def check_candidate(
     if not matches:
         return _unavailable(
             "no comparable permanent notes after exclusion",
-            cfg=cfg,
+            kb_name=resolved_kb,
             candidate=candidate,
             baseline=base,
-            pass_below=pass_below,
-            gray_below=gray_below,
+            policy=policy,
             warnings=warnings,
         )
 
     top1 = matches[0]
-    verdict = classify_verdict(float(top1["percentile"]), pass_below, gray_below)
+    verdict = classify_verdict(float(top1["percentile"]), policy.pass_below, policy.gray_below)
     return {
         "success": True,
-        "kb": cfg.base_dir.name,
+        "kb": resolved_kb,
         "candidate": candidate,
         "top1": top1,
         "matches": matches,
         "baseline": baseline_public_dict(base),
-        "policy": {"pass_below": pass_below, "gray_below": gray_below},
+        "policy": policy.to_dict(),
+        "policy_source": policy.source,
         "verdict": verdict,
         "unavailable_reason": None,
         "warnings": warnings,

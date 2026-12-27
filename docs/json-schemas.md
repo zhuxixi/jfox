@@ -165,10 +165,10 @@ else:
 
 | 命令 | 成功顶层字段 | 实体位置 | 失败形状 |
 |------|--------------|----------|----------|
-| `similarity stats --json` | `success, kb, model, dimension, note_count, sampled, baseline{...}\|null, policy{pass_below,gray_below}, cached, computed_at, unavailable_reason` | 平铺 + `baseline` 嵌套 | `{success, error}` + 退出码 1 |
-| `similarity check --json` | `success, kb, candidate{title,chars}, top1{...}\|null, matches[], baseline{...}, policy{pass_below,gray_below}, verdict, unavailable_reason, warnings[]` | 平铺 + `top1`/`matches` | 输入错误 `{success, error}` + 退出码 1 |
+| `similarity stats --json` | `success, kb, model, dimension, note_count, sampled, baseline{...}\|null, policy{pass_below,gray_below}, policy_source, cached, computed_at, unavailable_reason` | 平铺 + `baseline` 嵌套 | `{success, error}` + 退出码 1 |
+| `similarity check --json` | `success, kb, candidate{title,chars}, top1{...}\|null, matches[], baseline{...}, policy{pass_below,gray_below}, policy_source, verdict, unavailable_reason, warnings[]` | 平铺 + `top1`/`matches` | 输入错误 `{success, error}` + 退出码 1 |
 
-`similarity stats` 的 `baseline` 在空库（permanent < 30 或无向量库）时为 `null`，`unavailable_reason` 给出原因；命令本身仍 `success:true`。`similarity check` 的 `verdict` 取值 `new` / `gray` / `covered` / `unavailable`；`unavailable` 表示信号缺失（空库、daemon 不可用、维度不匹配等），命令本身仍 `success:true` 且退出码 0，调用方按 fail-closed 降人工。`baseline` 字段含 `p50,p75,p90,p95,p99,note_count,sampled`；`top1`/`matches` 项含 `id,title,score,percentile`。
+`similarity stats` 的 `baseline` 在空库（permanent < 30 或无向量库）时为 `null`，`unavailable_reason` 给出原因；命令本身仍 `success:true`。`similarity check` 的 `verdict` 取值 `new` / `gray` / `covered` / `unavailable`；`unavailable` 表示信号缺失（空库、daemon 不可用、维度不匹配等），命令本身仍 `success:true` 且退出码 0，调用方按 fail-closed 降人工。`baseline` 字段含 `p50,p75,p90,p95,p99,note_count,sampled`；`top1`/`matches` 项含 `id,title,score,percentile`。`policy` 默认按向量维度解析（512 维及未校准维度 `20/90`、1024 维 `bge-m3` `45/90`），并支持 `~/.zk_config.json` `similarity` 全局/按库覆写与 CLI `--pass-below`/`--gray-below` 临时覆写；`policy_source` 标记生效来源（`default` / `dimension_default` / `global_config` / `kb_config` / `cli`）。
 
 ## 特殊语义说明
 

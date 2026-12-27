@@ -1520,8 +1520,8 @@ jfox similarity check [OPTIONS]
 | `title` | `--title` | TEXT | no | — | — | no | no |
 | `exclude_id` | `--exclude-id` | TEXT | no | — | — | no | no |
 | `top` | `--top` | INTEGER | no | `3` | — | no | no |
-| `pass_below` | `--pass-below` | INTEGER | no | `20` | — | no | no |
-| `gray_below` | `--gray-below` | INTEGER | no | `90` | — | no | no |
+| `pass_below` | `--pass-below` | INTEGER | no | — | — | no | no |
+| `gray_below` | `--gray-below` | INTEGER | no | — | — | no | no |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
 | `refresh` | `--refresh` | BOOL | no | `false` | — | no | yes |
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
