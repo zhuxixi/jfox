@@ -704,12 +704,12 @@ def encode_single(req: EncodeSingleRequest):
 
 
 def _is_chroma_handle_error(exc: BaseException) -> bool:
-    """识别已知的句柄失效失败模式（#318、#391 ledger、#609 C4）。"""
-    from ..vector_store import VectorStoreUnavailableError
+    """识别已知的句柄失效失败模式（#318、#391 ledger、#609 C4、#724）。"""
+    from ..vector_store import VectorStoreUnavailableError, _is_stale_handle_error
 
     if isinstance(exc, VectorStoreUnavailableError):
         return True
-    return "does not exist" in str(exc).lower()
+    return _is_stale_handle_error(exc)
 
 
 def _resolve_registered_kb_path(kb_name: str):
@@ -862,7 +862,11 @@ def search(req: SearchRequest):
             ) from retry_val_exc
         except Exception as retry_exc:  # noqa: BLE001
             if _is_chroma_handle_error(retry_exc):
-                logger.warning("Daemon: Chroma 句柄重建后重试仍失败，回退 500: %s", retry_exc)
+                logger.warning(
+                    "Daemon: Chroma 句柄重建后重试仍失败（可能为磁盘索引损坏，"
+                    "请执行 jfox index repair 或 jfox index rebuild），回退 500: %s",
+                    retry_exc,
+                )
                 raise HTTPException(status_code=500, detail="chroma_handle_stale") from retry_exc
             raise
 

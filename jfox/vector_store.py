@@ -38,7 +38,7 @@ class VectorStoreUnavailableError(RuntimeError):
 
 
 def _is_collection_gone(exc: BaseException) -> bool:
-    """跨 chromadb 版本识别集合缺失/句柄失效。"""
+    """跨 chromadb 版本识别集合缺失（用于 reset_collection 跳过删除等场景）。"""
     try:
         from chromadb.errors import NotFoundError  # type: ignore[attr-defined]
     except Exception:  # noqa: BLE001 - older chromadb may not export it
@@ -46,6 +46,26 @@ def _is_collection_gone(exc: BaseException) -> bool:
     if NotFoundError is not None and isinstance(exc, NotFoundError):
         return True
     return "does not exist" in str(exc).lower()
+
+
+def _is_hnsw_id_error(exc: BaseException) -> bool:
+    """识别 ChromaDB HNSW/plan 层的 'Error finding id' 句柄脱节或索引损坏错误（#724）。"""
+    return "error finding id" in str(exc).lower()
+
+
+def _is_stale_handle_error(exc: BaseException) -> bool:
+    """识别检索路径上需触发句柄重建（reopen）的 Chroma 异常（#609 / #724）。"""
+    return _is_collection_gone(exc) or _is_hnsw_id_error(exc)
+
+
+def _format_unavailable_message(exc: BaseException) -> str:
+    """构造面向调用方与 CLI 的 VectorStoreUnavailableError 错误文案（#724）。"""
+    if _is_hnsw_id_error(exc):
+        return (
+            f"向量索引查询失败（{exc}）。若重启 daemon 后仍复现，可能为磁盘索引损坏，"
+            "请执行 jfox index repair 或 jfox index rebuild 修复。"
+        )
+    return str(exc)
 
 
 class VectorStore:
@@ -153,17 +173,31 @@ class VectorStore:
 
             logger.info(f"VectorStore initialized at {self.persist_directory}")
 
+    def _get_or_init_collection(self) -> Any:
+        """线程安全获取当前非空 collection；若为空则在锁内初始化，避免并发 reopen 期间读到 None。"""
+        collection = self.collection
+        if collection is not None:
+            return collection
+        with self._reopen_lock:
+            if self.client is None or self.collection is None:
+                self.init()
+            assert self.collection is not None
+            return self.collection
+
     @property
     def handle_generation(self) -> int:
         """当前 Chroma 句柄代际，每次 reopen 成功递增。"""
         return self._handle_generation
 
     def reopen(self, *, expected_generation: Optional[int] = None) -> bool:
-        """重建 Chroma 客户端/集合句柄并释放旧句柄（#611 项 2）。
+        """重建 Chroma 客户端/集合句柄并释放旧句柄（#611 项 2 / #724）。
 
-        使用可重入锁与代际检查保证并发失效请求只重建一次；
-        先构建新句柄到局部变量、锁内一次性替换属性、锁外再关闭旧客户端，
-        避免向并发读者暴露 None；不改动 _get_existing_collection() 的只读快照读取路径。
+        ChromaDB 1.5.x 的 SharedSystemClient 按持久化目录做进程级引用计数缓存；
+        若在关闭旧客户端前新建 PersistentClient，会直接复用同一陈旧 System 导致内存
+        HNSW 索引无法从磁盘重载（#724）。因此必须在锁内先置空句柄并关闭旧客户端使引用
+        计数归零触发 system.stop()，再新建客户端；并发读者在锁释放前经由
+        _get_or_init_collection() 等待新句柄就绪，不会读到 None 或静默返回空列表。
+        不改动 _get_existing_collection() 的只读快照读取路径。
 
         Args:
             expected_generation: 调用方观测到的旧代际。若期间已有其他线程完成重建，
@@ -172,50 +206,61 @@ class VectorStore:
         Returns:
             True 表示本次实际执行了重建；False 表示已被其他并发调用提前重建。
         """
-        old_client: Any = None
         old_ro_tempdir: Optional[tempfile.TemporaryDirectory[str]] = None
-        old_owns_ro = False
 
         with self._reopen_lock:
             if expected_generation is not None and self._handle_generation != expected_generation:
                 return False
 
-            # 先构建到局部变量；若重建失败，现有句柄不会被提前置 None
-            new_client, new_collection = self._open_persistent_handles()
-
             old_client = self.client
             old_ro_tempdir = self._read_only_tempdir
             old_owns_ro = self._owns_read_only_client
 
-            self.client = new_client
-            self.collection = new_collection
+            # 先置空句柄并关闭旧客户端，使 SharedSystemClient 引用计数归零并停止旧 System；
+            # 若后续新建失败，保持句柄为空而非残留已关闭客户端，便于下次调用重新 init()。
+            self.client = None
+            self.collection = None
             self._owns_read_only_client = False
             self._read_only_snapshot = None
             self._read_only_tempdir = None
-            self._handle_generation += 1
-            new_gen = self._handle_generation
 
-        # 交换完成后在锁外释放旧句柄/旧只读快照，不阻塞读者线程
-        if old_owns_ro or old_ro_tempdir is not None:
-            if old_owns_ro:
+            if old_client is not None:
                 close_fn = getattr(old_client, "close", None)
                 if callable(close_fn):
                     try:
                         close_fn()
                     except Exception as exc:  # noqa: BLE001 - best-effort close
-                        logger.debug("VectorStore reopen 关闭旧只读客户端失败（忽略）: %s", exc)
-            if old_ro_tempdir is not None:
-                try:
-                    old_ro_tempdir.cleanup()
-                except Exception as exc:  # noqa: BLE001 - best-effort cleanup
-                    logger.debug("VectorStore reopen 清理旧只读快照目录失败（忽略）: %s", exc)
-        elif old_client is not None and old_client is not new_client:
-            close_fn = getattr(old_client, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception as exc:  # noqa: BLE001 - best-effort close
-                    logger.debug("VectorStore reopen 关闭旧客户端失败（忽略并继续）: %s", exc)
+                        if old_owns_ro:
+                            logger.debug("VectorStore reopen 关闭旧只读客户端失败（忽略）: %s", exc)
+                        else:
+                            logger.debug(
+                                "VectorStore reopen 关闭旧客户端失败（忽略并继续）: %s", exc
+                            )
+
+            try:
+                new_client, new_collection = self._open_persistent_handles()
+            except Exception:
+                if old_ro_tempdir is not None:
+                    try:
+                        old_ro_tempdir.cleanup()
+                    except Exception as cleanup_exc:  # noqa: BLE001 - best-effort cleanup
+                        logger.debug(
+                            "VectorStore reopen 失败路径清理旧只读快照目录失败（忽略）: %s",
+                            cleanup_exc,
+                        )
+                raise
+
+            self.client = new_client
+            self.collection = new_collection
+            self._handle_generation += 1
+            new_gen = self._handle_generation
+
+        # 只读快照临时目录在锁外清理，不阻塞读者线程
+        if old_ro_tempdir is not None:
+            try:
+                old_ro_tempdir.cleanup()
+            except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+                logger.debug("VectorStore reopen 清理旧只读快照目录失败（忽略）: %s", exc)
 
         logger.info(
             "VectorStore reopened at %s (generation=%d)",
@@ -318,10 +363,7 @@ class VectorStore:
         tags: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """语义搜索"""
-        collection = self.collection
-        if collection is None:
-            self.init()
-            collection = self.collection
+        collection = self._get_or_init_collection()
 
         try:
             # 获取查询向量
@@ -347,11 +389,7 @@ class VectorStore:
                     where = tag_clauses[0]
 
             # 搜索：取最新句柄引用，并在异常分支与 self.collection 比对以识别并发 reopen 切换
-            collection = self.collection
-            if collection is None:
-                self.init()
-                collection = self.collection
-            assert collection is not None
+            collection = self._get_or_init_collection()
             results = collection.query(
                 query_embeddings=[query_embedding],
                 n_results=top_k,
@@ -379,11 +417,11 @@ class VectorStore:
             self.last_embed_warning = str(e)
             raise
         except Exception as e:
-            if _is_collection_gone(e) or (
+            if _is_stale_handle_error(e) or (
                 collection is not None and self.collection is not collection
             ):
-                logger.error(f"Search failed (collection gone or handle swapped): {e}")
-                raise VectorStoreUnavailableError(str(e)) from e
+                logger.error(f"Search failed (stale handle or collection gone): {e}")
+                raise VectorStoreUnavailableError(_format_unavailable_message(e)) from e
             warning = self._dimension_warning_text(str(e))
             if warning:
                 logger.error(f"Search failed (dim mismatch): {e}")

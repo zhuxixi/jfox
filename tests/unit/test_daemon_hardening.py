@@ -3,6 +3,9 @@
 Naming avoids tests/conftest.py auto-mark substrings so CI Fast runs every test.
 """
 
+import logging
+import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -58,9 +61,14 @@ class TestDaemonResetSingletons:
 class TestChromaStoreReopen:
     """Item 2 (store layer): VectorStore.reopen() rebuilds client & collection safely."""
 
-    def test_reopen_closes_old_client_and_bumps_generation(self, tmp_path, monkeypatch):
+    def test_reopen_closes_old_client_before_opening_new_and_bumps_generation(
+        self, tmp_path, monkeypatch
+    ):
         store = VectorStore(persist_directory=tmp_path / "chroma")
+        events = []
+
         old_client = MagicMock()
+        old_client.close.side_effect = lambda: events.append("close_old")
         store.client = old_client
         store.collection = MagicMock()
         assert store.handle_generation == 0
@@ -68,15 +76,22 @@ class TestChromaStoreReopen:
         new_collection = MagicMock()
         new_client = MagicMock()
         new_client.get_or_create_collection.return_value = new_collection
+
+        def _fake_persistent_client(**kwargs):
+            events.append("open_new")
+            return new_client
+
         monkeypatch.setattr(
             "jfox.vector_store.chromadb.PersistentClient",
-            lambda **kwargs: new_client,
+            _fake_persistent_client,
         )
 
         did_reopen = store.reopen(expected_generation=0)
 
         assert did_reopen is True
         old_client.close.assert_called_once()
+        # SharedSystemClient refcount must hit 0 before creating new PersistentClient (#724)
+        assert events == ["close_old", "open_new"]
         assert store.client is new_client
         assert store.collection is new_collection
         assert store.handle_generation == 1
@@ -103,7 +118,7 @@ class TestChromaStoreReopen:
         assert len(created_clients) == 1
         first_client.close.assert_not_called()
 
-    def test_reopen_preserves_state_and_closes_new_client_on_failure(self, tmp_path, monkeypatch):
+    def test_reopen_clears_handles_and_closes_clients_on_failure(self, tmp_path, monkeypatch):
         store = VectorStore(persist_directory=tmp_path / "chroma")
         existing_client = MagicMock()
         existing_collection = MagicMock()
@@ -120,12 +135,13 @@ class TestChromaStoreReopen:
         with pytest.raises(RuntimeError, match="disk io error"):
             store.reopen()
 
-        # Existing live handles must stay intact (never cleared to None on failure),
-        # and the partially constructed bad_client must be closed best-effort.
-        assert store.client is existing_client
-        assert store.collection is existing_collection
+        # Old client was closed before open so SharedSystemClient could stop;
+        # handles must be cleared to None (not pointing at a closed client),
+        # generation stays unchanged, and the partially constructed bad_client is closed.
+        assert store.client is None
+        assert store.collection is None
         assert store.handle_generation == 0
-        existing_client.close.assert_not_called()
+        existing_client.close.assert_called_once()
         bad_client.close.assert_called_once()
 
     def test_reopen_cleans_readonly_snapshot_after_swap(self, tmp_path, monkeypatch):
@@ -157,22 +173,21 @@ class TestChromaStoreReopen:
         old_ro_client.close.assert_called_once()
         assert not ro_path.exists()
 
-    def test_reopen_keeps_live_handles_visible_during_slow_rebuild(self, tmp_path, monkeypatch):
-        """Concurrent reader during reopen() must never observe None handles or silent []."""
+    def test_reopen_blocks_concurrent_readers_until_new_handle_ready(self, tmp_path, monkeypatch):
+        """Concurrent reader during close-before-open reopen() waits on lock and reads new handle."""
         store = VectorStore(persist_directory=tmp_path / "chroma")
         old_client = MagicMock()
         old_collection = MagicMock()
-        old_collection.query.return_value = {
-            "ids": [["n-old"]],
-            "documents": [["doc"]],
-            "metadatas": [[{"title": "old"}]],
-            "distances": [[0.1]],
-        }
         store.client = old_client
         store.collection = old_collection
 
         entered_rebuild = threading.Event()
         release_rebuild = threading.Event()
+        reader_started = threading.Event()
+        reader_finished = threading.Event()
+        reader_results = []
+        reader_errors = []
+
         new_client = MagicMock()
         new_collection = MagicMock()
         new_collection.query.return_value = {
@@ -203,28 +218,99 @@ class TestChromaStoreReopen:
             except BaseException as exc:  # noqa: BLE001
                 reopen_errors.append(exc)
 
-        t = threading.Thread(target=_do_reopen)
-        t.start()
+        def _do_search():
+            reader_started.set()
+            try:
+                reader_results.extend(store.search("hello", top_k=3))
+            except BaseException as exc:  # noqa: BLE001
+                reader_errors.append(exc)
+            finally:
+                reader_finished.set()
+
+        t_reopen = threading.Thread(target=_do_reopen)
+        t_reopen.start()
+        t_reader = None
         try:
             assert entered_rebuild.wait(timeout=5.0)
-            # While reopen is blocked in PersistentClient(), live handles must stay non-None
-            # and a concurrent lookup must return results (never silent []).
-            assert store.client is old_client
-            assert store.collection is old_collection
-            old_client.close.assert_not_called()
+            # Old client must already be closed before PersistentClient() runs (#724)
+            old_client.close.assert_called_once()
+            assert store.client is None
+            assert store.collection is None
 
-            mid_results = store.search("hello", top_k=3)
-            assert [item["id"] for item in mid_results] == ["n-old"]
+            t_reader = threading.Thread(target=_do_search)
+            t_reader.start()
+            assert reader_started.wait(timeout=5.0)
+            # Reader must block waiting for _reopen_lock rather than failing or returning []
+            assert not reader_finished.wait(timeout=0.05)
         finally:
             release_rebuild.set()
-            t.join(timeout=5.0)
+            t_reopen.join(timeout=5.0)
+            if t_reader is not None:
+                t_reader.join(timeout=5.0)
 
         assert not reopen_errors
+        assert not reader_errors
         assert store.client is new_client
         assert store.collection is new_collection
-        old_client.close.assert_called_once()
-        after_results = store.search("hello", top_k=3)
-        assert [item["id"] for item in after_results] == ["n-new"]
+        assert [item["id"] for item in reader_results] == ["n-new"]
+
+    def test_real_chroma_error_finding_id_healed_by_single_reopen(self, tmp_path, monkeypatch):
+        """Real ChromaDB cross-process write triggers 'Error finding id'; single reopen() heals it."""
+        pytest.importorskip("chromadb")
+
+        chroma_dir = tmp_path / "chroma_real"
+        store = VectorStore(persist_directory=chroma_dir)
+
+        class _FakeBackend:
+            def encode_single(self, text):
+                return np.array([1.0, 0.0, 0.2, 0.3], dtype=np.float32)
+
+        monkeypatch.setattr("jfox.embedding_backend.get_backend", lambda: _FakeBackend())
+
+        try:
+            store.init()
+            old_sys = store.client._system
+            for i in range(10):
+                store.collection.add(
+                    ids=[f"n{i}"],
+                    documents=[f"doc {i}"],
+                    embeddings=[[float(i + 1), float(i % 5), 0.2, 0.3]],
+                    metadatas=[{"type": "permanent", "title": f"t{i}"}],
+                )
+            # First filtered query loads the HNSW index into memory
+            initial = store.search("hello", top_k=5, note_type="permanent")
+            assert len(initial) == 5
+
+            # External CLI process appends new permanent notes to the same chroma_dir
+            worker = (
+                "import chromadb; from chromadb.config import Settings; "
+                f"c = chromadb.PersistentClient(path={str(chroma_dir)!r}, "
+                "settings=Settings(anonymized_telemetry=False, allow_reset=True)); "
+                "col = c.get_or_create_collection('notes', metadata={'hnsw:space': 'cosine'}); "
+                "col.add("
+                "ids=[f'n{i}' for i in range(10, 25)], "
+                "documents=[f'doc {i}' for i in range(10, 25)], "
+                "embeddings=[[float(i+1), float(i%5), 0.2, 0.3] for i in range(10, 25)], "
+                "metadatas=[{'type': 'permanent', 'title': f't{i}'} for i in range(10, 25)]"
+                "); c.close()"
+            )
+            subprocess.run([sys.executable, "-c", worker], check=True)
+
+            # Stale in-memory HNSW handle raises real 'Error finding id' -> VectorStoreUnavailableError
+            gen_before = store.handle_generation
+            with pytest.raises(VectorStoreUnavailableError) as exc_info:
+                store.search("hello", top_k=5, note_type="permanent")
+            assert "error finding id" in str(exc_info.value).lower()
+            assert "jfox index repair" in str(exc_info.value)
+
+            # Single reopen() stops old SharedSystemClient System and reloads fresh HNSW from disk
+            assert store.reopen(expected_generation=gen_before) is True
+            assert store.client._system is not old_sys
+
+            healed = store.search("hello", top_k=5, note_type="permanent")
+            assert len(healed) == 5
+        finally:
+            store.close()
 
     def test_inflight_call_error_after_handle_swap_raises_unavailable(self, tmp_path, monkeypatch):
         """If reopen() swaps handles mid-flight and old handle errors without 'does not exist',
@@ -386,6 +472,56 @@ class TestDaemonEndpointStaleHeal:
 
         assert exc_info.value.status_code == 422
         assert engine.calls == 2
+
+    def test_endpoint_heals_error_finding_id_and_retries_once(self, _pin_daemon_engine):
+        store = _HealStubStore()
+        engine = _HealStubEngine(
+            [
+                RuntimeError("Error executing plan: Internal error: Error finding id"),
+                [{"id": "20260101000000", "score": 0.9, "search_mode": "hybrid"}],
+            ],
+            store=store,
+        )
+        _pin_daemon_engine(engine)
+
+        req = server.SearchRequest(query="hello", kb="default", mode="hybrid")
+        body = server.search(req)
+
+        assert body["engine"] == "daemon"
+        assert body["results"] == [{"id": "20260101000000", "score": 0.9, "search_mode": "hybrid"}]
+        assert engine.calls == 2
+        assert store.reopen_calls == [0]
+
+    def test_endpoint_aborts_when_retry_still_errors_finding_id(self, _pin_daemon_engine, caplog):
+        store = _HealStubStore()
+        engine = _HealStubEngine(
+            [
+                VectorStoreUnavailableError(
+                    "向量索引查询失败（Error executing plan: Internal error: Error finding id）。"
+                    "请执行 jfox index repair 或 jfox index rebuild 修复。"
+                ),
+                VectorStoreUnavailableError(
+                    "向量索引查询失败（Error executing plan: Internal error: Error finding id）。"
+                    "请执行 jfox index repair 或 jfox index rebuild 修复。"
+                ),
+            ],
+            store=store,
+        )
+        _pin_daemon_engine(engine)
+
+        req = server.SearchRequest(query="hello", kb="default", mode="hybrid")
+        with caplog.at_level(logging.WARNING, logger="jfox.daemon.server"):
+            with pytest.raises(HTTPException) as exc_info:
+                server.search(req)
+
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.detail == "chroma_handle_stale"
+        assert engine.calls == 2
+        assert store.reopen_calls == [0]
+        assert any(
+            "jfox index repair" in rec.message and "jfox index rebuild" in rec.message
+            for rec in caplog.records
+        )
 
 
 class TestRemoteUtf8DecodeError:
