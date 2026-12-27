@@ -963,6 +963,7 @@ jfox moc create [OPTIONS]
 | `resolution` | `--resolution` | FLOAT | no | `1.0` | — | no | no |
 | `k` | `--k` | INTEGER | no | `15` | — | no | no |
 | `min_sim_percentile` | `--min-sim-percentile` | FLOAT | no | — | — | no | no |
+| `link_weight` | `--link-weight` | FLOAT | no | `0.5` | — | no | no |
 | `cluster_index` | `--cluster` | INTEGER | no | `0` | — | no | no |
 | `max_size` | `--max-size` | INTEGER | no | `150` | — | no | no |
 | `title` | `--title` | TEXT | no | — | — | no | no |
@@ -989,6 +990,7 @@ jfox moc diagnose [OPTIONS]
 | `resolution` | `--resolution` | FLOAT | no | `1.0` | — | no | no |
 | `k` | `--k` | INTEGER | no | `15` | — | no | no |
 | `min_sim_percentile` | `--min-sim-percentile` | FLOAT | no | — | — | no | no |
+| `link_weight` | `--link-weight` | FLOAT | no | `0.5` | — | no | no |
 | `top` | `--top` | INTEGER | no | `10` | — | no | no |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
@@ -1028,6 +1030,7 @@ jfox moc update [OPTIONS]
 | `resolution` | `--resolution` | FLOAT | no | `1.0` | — | no | no |
 | `k` | `--k` | INTEGER | no | `15` | — | no | no |
 | `min_sim_percentile` | `--min-sim-percentile` | FLOAT | no | — | — | no | no |
+| `link_weight` | `--link-weight` | FLOAT | no | `0.5` | — | no | no |
 | `yes` | `--yes` | BOOL | no | `false` | — | no | yes |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |

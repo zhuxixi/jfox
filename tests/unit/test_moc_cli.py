@@ -183,6 +183,7 @@ def test_diagnose_json_contract():
     assert payload["suggest"]["resolution"] == 1.0
     assert payload["suggest"]["k"] == 15
     assert payload["suggest"]["min_sim_percentile"] is None
+    assert payload["suggest"]["link_weight"] == 0.5
     assert payload["resolution_sweep"][0]["stability_ari"] == 0.82
     assert set(payload) == {
         "success",
@@ -329,6 +330,8 @@ def test_resolution_validation(resolutions, message):
         (["--resolution", "0"], "resolution must be positive"),
         (["--min-sim-percentile", "-1"], "min_sim_percentile must be between 0 and 100"),
         (["--min-sim-percentile", "101"], "min_sim_percentile must be between 0 and 100"),
+        (["--link-weight", "-0.1"], "link_weight must be non-negative"),
+        (["--link-weight", "nan"], "link_weight must be non-negative"),
         (["--top", "0"], "top must be at least 1"),
         (["--format", "yaml"], "format must be table or json"),
     ],
@@ -375,12 +378,24 @@ def test_diagnose_k_and_short_kb_flags_do_not_collide():
     ):
         result = runner.invoke(
             moc_app,
-            ["diagnose", "--k", "10", "-k", "work", "--min-sim-percentile", "90", "--json"],
+            [
+                "diagnose",
+                "--k",
+                "10",
+                "-k",
+                "work",
+                "--min-sim-percentile",
+                "90",
+                "--link-weight",
+                "0.75",
+                "--json",
+            ],
         )
     assert result.exit_code == 0, result.output
     use_kb.assert_called_once_with("work")
     assert diagnose.call_args.kwargs["k"] == 10
     assert diagnose.call_args.kwargs["min_sim_percentile"] == 90.0
+    assert diagnose.call_args.kwargs["link_weight"] == 0.75
 
 
 def test_kb_is_propagated_and_active_config_is_used():
