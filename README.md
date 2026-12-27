@@ -214,6 +214,13 @@ The levels describe increasing maturity:
 - `normal`, `flawless`, and `perfect` represent progressively more mature knowledge.
 - Promotion to `permanent` remains a human review decision.
 
+### Permanent archetypes and lifecycle status
+
+Permanent notes support two optional, orthogonal frontmatter dimensions so notes match their knowledge shape instead of sharing a single rigid outline:
+
+- **Archetype (`subtype`)** — 9 built-in templates (`jfox template list`) covering engineering and cross-domain knowledge: `gotcha`, `playbook`, `mechanism`, `profile`, `adr`, `rule`, `eval`, `study`, and `snapshot` (paired with optional `as_of: YYYY-MM-DD`).
+- **Lifecycle status (`status`)** — `active` (default, omitted from frontmatter), `hypothesis` (unverified assumption highlighted in retrieval output), and `deprecated` (excluded from default `list`/`search`, inspectable via `--include-deprecated` or `--status deprecated`, with optional `superseded_by` and `deprecated_reason` set through `jfox deprecate`).
+
 ### File format
 
 Notes are Markdown files with YAML frontmatter followed by a generated title heading and the note body:
@@ -248,7 +255,7 @@ This is a curated overview, not an exhaustive command reference. Use it to find 
 |---|---|
 | Initialize and manage knowledge bases | `jfox init`, `jfox kb list`, `jfox kb info`, `jfox config` |
 | Create and inspect notes | `jfox add`, `jfox list`, `jfox show`, `jfox edit` |
-| Organize note lifecycle | `jfox archive`, `jfox unarchive`, `jfox delete`, `jfox redirect` |
+| Organize note lifecycle | `jfox archive`, `jfox unarchive`, `jfox deprecate`, `jfox delete`, `jfox redirect` |
 | Search and navigate | `jfox search`, `jfox query`, `jfox refs`, `jfox graph`, `jfox moc` |
 | Capture and review refinement | `jfox prompts`, `jfox candidates`, `jfox fragments` |
 | Manage books and indexes | `jfox bookshelf`, `jfox index` |

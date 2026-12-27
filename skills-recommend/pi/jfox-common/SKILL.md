@@ -167,8 +167,11 @@ jfox suggest-links "内容摘要" --json | jq -r '.results[] | "\(.id)\t\(.title
 # 快速添加（内容直接作为参数）
 jfox add "笔记内容，支持 [[其他笔记标题]] 链接" --title "笔记标题"
 
-# 指定类型和标签
-jfox add "内容" --title "标题" --type permanent --tag design --tag backend
+# 指定类型、原型（9 套之一）和标签
+jfox add "内容" --title "标题" --type permanent --subtype adr --tag design --tag backend
+
+# 创建待验证假设或带截至日期的快照
+jfox add "假设内容" --title "标题" --type permanent --subtype eval --status hypothesis --as-of 2026-12-27
 
 # 从文件读取内容（v0.2.1+，适合长文本）
 jfox add --content-file notes/draft.md --title "标题" --type literature
@@ -176,15 +179,16 @@ jfox add --content-file notes/draft.md --title "标题" --type literature
 # 从 stdin 读取
 cat notes.txt | jfox add --content-file - --title "标题"
 
-# 使用模板
-jfox add --template meeting --title "周会记录"
+# 使用内置模板（含 9 套 permanent 原型模板：gotcha/playbook/mechanism/profile/adr/rule/eval/study/snapshot）
+jfox add "核心结论" --template adr --title "某选型决策"
+jfox add "阶段摘要" --template snapshot --title "M4 里程碑现状"   # 自动写入 subtype=snapshot 与当天 as_of
 ```
 
 笔记类型：
 
 - `fleeting`（默认）— 快速捕获，稍后提炼
 - `literature` — 阅读笔记
-- `permanent` — 已提炼的知识
+- `permanent` — 已提炼的知识；支持 9 套原型 `--subtype`（`gotcha` / `playbook` / `mechanism` / `profile` / `adr` / `rule` / `eval` / `study` / `snapshot`）与正交状态轴 `--status`（`active` 缺省 / `hypothesis` 待验证假设 / `deprecated` 已过时）及 `--as-of YYYY-MM-DD`
 - `session` — AI Agent 会话记录（用法及 `--topic` 必填参数详见 `/skill:jfox-session-summary`）
 
 **session agent 溯源（#578 / #639）**：
@@ -212,30 +216,40 @@ jfox edit <note_id> --content-file updated.md
 # 修改标签和类型
 jfox edit <note_id> --tag new-tag1 --tag new-tag2 --type permanent
 
+# 修改永久笔记原型、状态与截至日期（切回 --status active 自动清空 superseded_by 与 deprecated_reason）
+jfox edit <note_id> --subtype rule --as-of 2026-12-27
+jfox edit <note_id> --status active
+
 # 在指定知识库中编辑
 jfox edit <note_id> --kb work --content "新内容"
 ```
 
 编辑会保留原始笔记 ID 和创建时间。
 
-### 4.4 删除与归档笔记
+### 4.4 删除、归档与过时标记
 
 ```bash
 jfox delete <note_id>               # 需确认
 jfox delete <note_id> --force       # 跳过确认（硬删，不可恢复）
 jfox archive <note_id>              # 归档（软删除）：文件保留，默认列表和搜索中隐藏
 jfox unarchive <note_id>            # 恢复归档笔记
+jfox deprecate <id_or_title> --by <新ID或标题> --reason "<原因>" --json  # 标记永久笔记为已过时（默认列表与搜索隐藏，不改标题）
+jfox edit <note_id> --status active # 恢复过时永久笔记为激活态（自动清空过时元信息）
 jfox list --archived --json         # 仅列出已归档笔记（配合 unarchive 找回）
+jfox list --status deprecated --json  # 仅列出已过时永久笔记
 ```
 
-> 清理已提炼的源笔记优先用 archive（软删除可恢复），delete --force 仅用于确认要永久删除的场景。
+> 清理已提炼的源笔记优先用 `archive`（软删除可恢复）；永久笔记因方案演进而过时优先用 `deprecate`（保留历史与替代链，避免手改标题前缀）；`delete --force` 仅用于确认要永久删除的场景。
 
 ### 4.5 查看笔记
 
 ```bash
 jfox show <id_or_title>                         # 查看笔记完整内容（默认 Markdown；--json 输出结构化字段）
-jfox list --json --limit 50                     # 列出笔记
+jfox list --json --limit 50                     # 列出笔记（默认隐藏 archived 与 deprecated）
 jfox list --type permanent --json               # 按类型筛选
+jfox list --subtype adr --json                  # 按永久笔记原型筛选
+jfox list --status hypothesis --json            # 查看待验证假设笔记
+jfox list --include-deprecated --json           # 包含已过时永久笔记
 jfox daily --json                               # 今天的笔记
 jfox daily --date 2026-04-01 --json             # 指定日期
 jfox refs --search "<标题>" --json              # 查看反向链接
@@ -430,8 +444,9 @@ jfox edit <id> --content-file <path>                               # 从文件�
 jfox delete <id> --force                                           # 删除笔记
 jfox archive <id>                                                  # 归档（软删除，可 unarchive 恢复）
 jfox unarchive <id>                                                # 恢复归档笔记
+jfox deprecate <id_or_title> [--by <new_id>] [--reason "<原因>"]   # 标记永久笔记为已过时（默认隐藏）
 jfox show <id_or_title>                                            # 查看笔记完整内容（--json 输出结构化字段）
-jfox list --json --limit <N>                                       # 列出笔记
+jfox list [--subtype <原型>] [--status <状态>] [--include-deprecated] --json --limit <N>  # 列出笔记
 jfox daily --json                                                  # 今天的笔记
 jfox daily --date YYYY-MM-DD --json                                # 指定日期
 jfox refs --search "<title>" --json                                # 反向链接

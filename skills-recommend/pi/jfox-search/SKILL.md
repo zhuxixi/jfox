@@ -31,6 +31,9 @@ Match search approach to user intent:
 | What links to note X | Backlinks | `jfox refs --search "<title>" --json` |
 | What should I link to | Link suggestions | `jfox suggest-links "<content>" --json` |
 | Filter by note type (e.g. permanent knowledge) | Type-filtered hybrid | `jfox search "<query>" --type permanent --mode hybrid --json` |
+| Filter by permanent archetype (9 subtypes) | Subtype-filtered hybrid | `jfox search "<query>" --subtype gotcha --mode hybrid --json` |
+| Audit unverified assumptions | Status filter (`hypothesis`) | `jfox search "<query>" --status hypothesis --json` |
+| Archeology including obsolete notes | Include deprecated | `jfox search "<query>" --include-deprecated --json` |
 
 **Default strategy**: `--mode hybrid` (best balance of precision and recall).
 
@@ -46,7 +49,7 @@ jfox search "<query>" --type permanent --mode hybrid --top 10 --json
 jfox search "<query>" --mode hybrid --top 10 --json
 ```
 
-> **Tip**: When searching for reusable knowledge or reference notes, add `--type permanent` to prevent high-volume `session` logs from diluting top results.
+> **Tip**: When searching for reusable knowledge or reference notes, add `--type permanent` to prevent high-volume `session` logs from diluting top results. Deprecated permanent notes (`status: deprecated`) are excluded by default — pass `--include-deprecated` (or `--status deprecated`) when digging into historical decisions. When a hit carries `status: "hypothesis"` (highlighted as `[hypothesis]` in table output), explicitly flag it as an unverified hypothesis and never cite it as established fact.
 
 Parse JSON output and present as:
 
@@ -97,8 +100,11 @@ Default threshold: `0.6`. Lower to `0.3-0.5` for broader suggestions; raise to `
 # Basic search
 jfox search "<query>" --mode <hybrid|keyword|semantic> --top <N> --json
 
-# Filter by note type
+# Filter by note type, permanent archetype, or lifecycle status (#736)
 jfox search "<query>" --type permanent --json
+jfox search "<query>" --subtype <gotcha|playbook|mechanism|profile|adr|rule|eval|study|snapshot> --json
+jfox search "<query>" --status <active|hypothesis|deprecated> --json
+jfox search "<query>" --include-deprecated --json
 
 # Graph query with traversal
 jfox query "<query>" --top <N> --depth <D> --json

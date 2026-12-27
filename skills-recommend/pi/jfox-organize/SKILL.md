@@ -63,18 +63,21 @@ jfox inbox --json --limit 50
    ```
 
    筛选 score >= 0.6 的关联笔记。两量纲注意：`semantic` 是 cosine 语义相似度（阈值即 `threshold`），`keyword` 是关键词重合率合成分（准入线为 `threshold × 0.5`），两量纲不可直接比较、看 `match_type` 区分；cosine 普遍偏高，`0.6` 是噪声地板非强相关——按排序取 top-N，不要只看绝对分。
-3. **生成 permanent 笔记**：将核心知识点整理为结构化内容，嵌入 `[[wiki links]]` 关联到已有笔记
+3. **选择原型并生成 permanent 笔记**：按知识形态选用 9 套原型之一（`gotcha` / `playbook` / `mechanism` / `profile` / `adr` / `rule` / `eval` / `study` / `snapshot`，骨架参考 `jfox template list` 或 `/skill:jfox-session-to-permanent` Step 3），嵌入 `[[wiki links]]` 关联到已有笔记
 4. **批量交叉链接**：如果同一批正在创建多条 permanent 笔记，在它们之间也添加 `[[links]]`
 5. **插入**：
 
    ```bash
-   jfox add "<包含 [[links]] 的内容>" --title "<标题>" --type permanent --tag <tag1> --tag <tag2> [--kb <name>]
+   jfox add "<包含 [[links]] 的内容>" --title "<标题>" --type permanent \
+     --subtype <原型> [--as-of YYYY-MM-DD] --tag <tag1> --tag <tag2> [--kb <name>]
    ```
 
-6. **归档源 fleeting**：
+6. **归档源 fleeting（或标记被替代的旧 permanent 过时）**：
 
    ```bash
    jfox archive <原始-id>
+   # 若新笔记正式替代某条旧 permanent，用 deprecate 留痕替代链（不手改旧标题）
+   jfox deprecate <旧permanent-id> --by <新permanent-id> --reason "<替代原因>" [--kb <name>]
    ```
 
    archive 是软删除（文件保留），`jfox unarchive` 可恢复；误判可回滚，清理源笔记统一用 archive 而非 delete --force。
