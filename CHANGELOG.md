@@ -2,6 +2,20 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
+## [1.26.0] - 2026-12-27
+
+### Features
+
+- **permanent**: add 9 permanent archetypes, status axis, and deprecate CLI (#736) (#738)
+- **moc**: fuse active permanent explicit links with sem_degsqrt and --link-weight (#732) (#740)
+- **index**: persist model fingerprint and guard same-dimension model switches (#718) (#735)
+
+### Changes
+
+- **skills**: upgrade permanent note skills to 9 archetypes and status axis (#736) (#739)
+
+[1.26.0]: https://github.com/zhuxixi/jfox/compare/v1.25.0...v1.26.0
+
 ## [1.25.0] - 2026-12-27
 
 ### Features
