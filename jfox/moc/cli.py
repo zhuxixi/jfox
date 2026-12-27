@@ -17,6 +17,7 @@ from ..models import Note, NoteType
 from ..note_index import NoteIndex, get_note_index
 from . import (
     DEFAULT_K,
+    DEFAULT_LINK_WEIGHT,
     DEFAULT_MAX_SIZE,
     DEFAULT_RESOLUTION,
     DEFAULT_RESOLUTIONS,
@@ -148,6 +149,7 @@ def report_to_dict(report: "MocDiagnoseReport", kb: Optional[str] = None) -> dic
             "resolution": suggested.resolution,
             "k": suggested.k,
             "min_sim_percentile": suggested.min_sim_percentile,
+            "link_weight": suggested.link_weight,
             "clusters": [
                 {
                     "size": cluster.size,
@@ -269,7 +271,10 @@ def _render_table(report: MocDiagnoseReport, top: int) -> None:
     _console.print(resolution_table)
 
     if report.suggest is not None:
-        header = f"resolution={report.suggest.resolution}, k={report.suggest.k}"
+        header = (
+            f"resolution={report.suggest.resolution}, k={report.suggest.k}, "
+            f"link_weight={report.suggest.link_weight:g}"
+        )
         if report.suggest.min_sim_percentile is not None:
             header += f", min_sim_percentile={report.suggest.min_sim_percentile:g}"
     else:
@@ -297,8 +302,9 @@ def _validate_knn_options(
     resolution: float,
     k: int,
     min_sim_percentile: Optional[float],
+    link_weight: float = DEFAULT_LINK_WEIGHT,
 ) -> None:
-    """校验互为近邻图与 Louvain 分辨率参数边界（diagnose / create / update 共用）。"""
+    """校验互为近邻图、显式链接融合权重与 Louvain 分辨率参数边界（diagnose / create / update 共用）。"""
     if k < 1:
         raise ValueError("k must be at least 1")
     if not math.isfinite(resolution) or resolution <= 0:
@@ -307,6 +313,8 @@ def _validate_knn_options(
         not math.isfinite(min_sim_percentile) or not 0 <= min_sim_percentile <= 100
     ):
         raise ValueError("min_sim_percentile must be between 0 and 100")
+    if not math.isfinite(link_weight) or link_weight < 0:
+        raise ValueError("link_weight must be non-negative")
 
 
 def draft_to_dict(
@@ -318,6 +326,7 @@ def draft_to_dict(
     *,
     k: int = DEFAULT_K,
     min_sim_percentile: Optional[float] = None,
+    link_weight: float = DEFAULT_LINK_WEIGHT,
 ) -> dict[str, Any]:
     """把创建结果转成稳定的 JSON 契约。"""
     return {
@@ -325,6 +334,7 @@ def draft_to_dict(
         "resolution": resolution,
         "k": k,
         "min_sim_percentile": min_sim_percentile,
+        "link_weight": link_weight,
         "cluster": {
             "size": cluster.size,
             "hub": _member_to_dict(cluster.hub) if cluster.hub else None,
@@ -375,6 +385,7 @@ def _create_impl(
     *,
     k: int = DEFAULT_K,
     min_sim_percentile: Optional[float] = None,
+    link_weight: float = DEFAULT_LINK_WEIGHT,
 ) -> tuple[dict[str, Any], Optional[Note], Any, Any]:
     """create 核心逻辑：诊断 → 选簇 → 草稿 → 可选落盘。
 
@@ -391,6 +402,7 @@ def _create_impl(
         top=cluster_index + 1,
         k=k,
         min_sim_percentile=min_sim_percentile,
+        link_weight=link_weight,
         compute_stability=False,
     )
     suggest = report.suggest
@@ -431,6 +443,7 @@ def _create_impl(
         warnings=ghost_warnings,
         k=k,
         min_sim_percentile=min_sim_percentile,
+        link_weight=link_weight,
     )
     return payload, moc, draft, cluster
 
@@ -443,6 +456,11 @@ def create_cmd(
     resolution: float = typer.Option(DEFAULT_RESOLUTION, "--resolution"),
     k: int = typer.Option(DEFAULT_K, "--k"),
     min_sim_percentile: Optional[float] = typer.Option(None, "--min-sim-percentile"),
+    link_weight: float = typer.Option(
+        DEFAULT_LINK_WEIGHT,
+        "--link-weight",
+        help="活跃 permanent 显式链接融合权重（0 表示仅用纯语义 mKNN）",
+    ),
     cluster_index: int = typer.Option(0, "--cluster"),
     max_size: int = typer.Option(DEFAULT_MAX_SIZE, "--max-size"),
     title: Optional[str] = typer.Option(None, "--title"),
@@ -463,7 +481,7 @@ def create_cmd(
     if legacy_threshold is not None:
         _fail("--threshold was removed in #710; use --resolution instead", output_format)
     try:
-        _validate_knn_options(resolution, k, min_sim_percentile)
+        _validate_knn_options(resolution, k, min_sim_percentile, link_weight)
     except ValueError as exc:
         _fail(str(exc), output_format)
     if cluster_index < 0:
@@ -487,6 +505,7 @@ def create_cmd(
                 yes,
                 k=k,
                 min_sim_percentile=min_sim_percentile,
+                link_weight=link_weight,
             )
     except (MocDiagnoseError, ValueError, OSError) as exc:
         _fail(str(exc), output_format)
@@ -509,6 +528,7 @@ def _update_impl(
     *,
     k: int = DEFAULT_K,
     min_sim_percentile: Optional[float] = None,
+    link_weight: float = DEFAULT_LINK_WEIGHT,
 ) -> tuple[list[dict[str, Any]], list[Note]]:
     """update 核心逻辑：诊断一次 → 每个 structure 笔记匹配簇 → diff → 可选应用。
 
@@ -537,6 +557,7 @@ def _update_impl(
         top=100,
         k=k,
         min_sim_percentile=min_sim_percentile,
+        link_weight=link_weight,
         compute_stability=False,
     )
     clusters = report.suggest.clusters if report.suggest is not None else []
@@ -609,6 +630,11 @@ def update_cmd(
     resolution: float = typer.Option(DEFAULT_RESOLUTION, "--resolution"),
     k: int = typer.Option(DEFAULT_K, "--k"),
     min_sim_percentile: Optional[float] = typer.Option(None, "--min-sim-percentile"),
+    link_weight: float = typer.Option(
+        DEFAULT_LINK_WEIGHT,
+        "--link-weight",
+        help="活跃 permanent 显式链接融合权重（0 表示仅用纯语义 mKNN）",
+    ),
     yes: bool = typer.Option(False, "--yes"),
     kb: Optional[str] = typer.Option(None, "--kb", "-k"),
     output_format: str = typer.Option("table", "--format", "-f"),
@@ -625,7 +651,7 @@ def update_cmd(
     if legacy_threshold is not None:
         _fail("--threshold was removed in #710; use --resolution instead", output_format)
     try:
-        _validate_knn_options(resolution, k, min_sim_percentile)
+        _validate_knn_options(resolution, k, min_sim_percentile, link_weight)
     except ValueError as exc:
         _fail(str(exc), output_format)
 
@@ -642,6 +668,7 @@ def update_cmd(
                 yes,
                 k=k,
                 min_sim_percentile=min_sim_percentile,
+                link_weight=link_weight,
             )
     except (MocDiagnoseError, ValueError, OSError) as exc:
         _fail(str(exc), output_format)
@@ -997,6 +1024,11 @@ def diagnose_cmd(
     resolution: float = typer.Option(DEFAULT_RESOLUTION, "--resolution"),
     k: int = typer.Option(DEFAULT_K, "--k"),
     min_sim_percentile: Optional[float] = typer.Option(None, "--min-sim-percentile"),
+    link_weight: float = typer.Option(
+        DEFAULT_LINK_WEIGHT,
+        "--link-weight",
+        help="活跃 permanent 显式链接融合权重（0 表示仅用纯语义 mKNN）",
+    ),
     top: int = typer.Option(10, "--top"),
     kb: Optional[str] = typer.Option(None, "--kb", "-k"),
     output_format: str = typer.Option("table", "--format", "-f"),
@@ -1022,7 +1054,7 @@ def diagnose_cmd(
         parsed_resolutions = _parse_resolutions(resolutions)
         if min_size < 2:
             raise ValueError("min_size must be at least 2")
-        _validate_knn_options(resolution, k, min_sim_percentile)
+        _validate_knn_options(resolution, k, min_sim_percentile, link_weight)
         if top < 1:
             raise ValueError("top must be at least 1")
         if not any(
@@ -1043,6 +1075,7 @@ def diagnose_cmd(
                 top=top,
                 k=k,
                 min_sim_percentile=min_sim_percentile,
+                link_weight=link_weight,
             )
             payload = report_to_dict(report, kb=kb)
     except (MocDiagnoseError, ValueError, OSError) as exc:

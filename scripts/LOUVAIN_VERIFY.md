@@ -53,6 +53,7 @@ uv run python scripts/louvain_verify.py --kb jfox
 | `--ks` | `15` | 新算法扫描的互为近邻数列表（逗号分隔） |
 | `--resolutions` | `1.0,1.5,2.0,3.0` | 新算法扫描的 Louvain 分辨率列表（逗号分隔） |
 | `--min-sim-percentiles` | `none` | 相似度百分位下限列表（`none` 表示不设下限） |
+| `--link-weights` | `0,0.5` | 活跃 `permanent ↔ permanent` 显式链接融合权重列表（`0` 表示纯语义 mKNN，#732） |
 | `--min-size` | `3` | 最小社区规模 |
 | `--max-size` | `150` | 统计 `over` 列的 MOC 规模护栏参考值 |
 | `--no-stability` | `false` | 跳过多 seed 稳定性重跑以加快扫描 |

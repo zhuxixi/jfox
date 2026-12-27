@@ -12,6 +12,7 @@ class MocDiagnoseError(RuntimeError):
 
 # 互为近邻图 + Louvain 的默认参数（纯原生常量，不触发重依赖加载，#710）。
 DEFAULT_K = 15
+DEFAULT_LINK_WEIGHT = 0.5
 DEFAULT_RESOLUTION = 1.0
 DEFAULT_RESOLUTIONS = (1.0, 1.5, 2.0, 3.0)
 DEFAULT_MAX_SIZE = 150
@@ -34,7 +35,9 @@ _CLUSTER_EXPORTS = {
     "build_resolution_summary",
     "cluster_labels",
     "compute_similarity",
+    "extract_permanent_link_edges",
     "find_clusters",
+    "fuse_explicit_links",
     "semantic_orphan_indices",
     "similarity_floor",
 }
@@ -55,6 +58,7 @@ __all__ = [
     "ClusterSummary",
     "CoverageReport",
     "DEFAULT_K",
+    "DEFAULT_LINK_WEIGHT",
     "DEFAULT_MAX_SIZE",
     "DEFAULT_RESOLUTION",
     "DEFAULT_RESOLUTIONS",
@@ -71,7 +75,9 @@ __all__ = [
     "build_resolution_summary",
     "cluster_labels",
     "compute_similarity",
+    "extract_permanent_link_edges",
     "find_clusters",
+    "fuse_explicit_links",
     "semantic_orphan_indices",
     "similarity_floor",
 ]

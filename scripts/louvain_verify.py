@@ -37,13 +37,21 @@ sys.path.insert(0, str(repo_root))
 
 from jfox.config import ZKConfig, use_kb  # noqa: E402
 from jfox.config import config as jfox_config  # noqa: E402
-from jfox.moc import DEFAULT_K, DEFAULT_MAX_SIZE, DEFAULT_SEED, STABILITY_SEEDS  # noqa: E402
+from jfox.moc import (  # noqa: E402
+    DEFAULT_K,
+    DEFAULT_LINK_WEIGHT,
+    DEFAULT_MAX_SIZE,
+    DEFAULT_SEED,
+    STABILITY_SEEDS,
+)
 from jfox.moc.cluster import (  # noqa: E402
     adjusted_rand_index,
     build_knn_graph,
     cluster_labels,
     compute_similarity,
+    extract_permanent_link_edges,
     find_clusters,
+    fuse_explicit_links,
     similarity_floor,
 )
 from jfox.models import NoteType  # noqa: E402
@@ -88,8 +96,8 @@ def legacy_threshold_clusters(
 
 def load_corpus(
     kb: Optional[str],
-) -> Tuple[List[str], List[str], np.ndarray, List[List[int]], List[str]]:
-    """加载在库永久笔记向量，以及每个 MOC 映射到向量行索引的成员列表。"""
+) -> Tuple[List[str], List[str], np.ndarray, List[List[int]], List[str], List[Tuple[int, int]]]:
+    """加载在库永久笔记向量、MOC 标准答案以及严格防泄漏的活跃 permanent 显式链接边。"""
     with use_kb(kb):
         active_config = ZKConfig.for_kb(jfox_config.base_dir)
         all_meta = get_note_index(active_config).get_all_meta()
@@ -99,6 +107,10 @@ def load_corpus(
         ).get_all_embeddings("permanent")
     records = filter_live_records(vector_ids, vector_meta, embeddings, permanent_meta)
     index_by_id = {note_id: index for index, note_id in enumerate(records.ids)}
+    live_permanent_meta = {
+        note_id: meta for note_id, meta in permanent_meta.items() if not meta.archived
+    }
+    perm_edges = extract_permanent_link_edges(records.ids, live_permanent_meta)
 
     moc_members: List[List[int]] = []
     moc_titles: List[str] = []
@@ -109,7 +121,7 @@ def load_corpus(
         if len(members) >= 2:
             moc_members.append(members)
             moc_titles.append(meta.title)
-    return records.ids, records.titles, records.matrix, moc_members, moc_titles
+    return records.ids, records.titles, records.matrix, moc_members, moc_titles, perm_edges
 
 
 def pair_metrics(
@@ -217,6 +229,11 @@ def main() -> None:
     parser.add_argument("--resolutions", default="1.0,1.5,2.0,3.0", help="新算法 resolution 列表")
     parser.add_argument("--ks", default=str(DEFAULT_K), help="新算法 k 列表")
     parser.add_argument("--min-sim-percentiles", default="none", help="相似度下限百分位列表")
+    parser.add_argument(
+        "--link-weights",
+        default=f"0,{DEFAULT_LINK_WEIGHT:g}",
+        help="活跃 permanent 显式链接融合权重列表（0 表示纯语义 mKNN）",
+    )
     parser.add_argument("--min-size", type=int, default=3)
     parser.add_argument("--max-size", type=int, default=DEFAULT_MAX_SIZE)
     parser.add_argument("--no-stability", action="store_true", help="跳过种子稳定性计算")
@@ -225,11 +242,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    ids, titles, matrix, moc_members, moc_titles = load_corpus(args.kb)
+    ids, titles, matrix, moc_members, moc_titles, perm_edges = load_corpus(args.kb)
     similarity = compute_similarity(matrix)
     node_count = len(ids)
     covered = len({index for members in moc_members for index in members})
-    print(f"知识库: {args.kb or 'current'} | 在库永久笔记: {node_count} | MOC: {len(moc_members)}")
+    print(
+        f"知识库: {args.kb or 'current'} | 在库永久笔记: {node_count} | "
+        f"MOC: {len(moc_members)} | 活跃 P↔P 链接: {len(perm_edges)}"
+    )
     print(
         f"MOC 覆盖笔记: {covered} | "
         + ", ".join(f"{title}({len(members)})" for title, members in zip(moc_titles, moc_members))
@@ -275,58 +295,64 @@ def main() -> None:
     )
 
     best: Optional[Tuple[float, str, List[List[int]]]] = None
+    link_weights = parse_floats(args.link_weights)
     for percentile in parse_percentiles(args.min_sim_percentiles):
         min_sim = similarity_floor(similarity, percentile) if percentile is not None else None
         for k in [int(value) for value in parse_floats(args.ks)]:
-            graph = build_knn_graph(similarity, k, min_sim=min_sim)
-            for resolution in parse_floats(args.resolutions):
-                clusters = find_clusters(
-                    similarity,
-                    k=k,
-                    resolution=resolution,
-                    min_size=args.min_size,
-                    seed=DEFAULT_SEED,
-                    min_sim=min_sim,
-                    graph=graph,
+            base_graph = build_knn_graph(similarity, k, min_sim=min_sim)
+            for link_weight in link_weights:
+                graph = fuse_explicit_links(
+                    base_graph, similarity, perm_edges, link_weight=link_weight
                 )
-                stability = None
-                if not args.no_stability and node_count > 0:
-                    base = cluster_labels(node_count, clusters)
-                    stability = float(
-                        np.mean(
-                            [
-                                adjusted_rand_index(
-                                    base,
-                                    cluster_labels(
-                                        node_count,
-                                        find_clusters(
-                                            similarity,
-                                            k=k,
-                                            resolution=resolution,
-                                            min_size=args.min_size,
-                                            seed=seed,
-                                            min_sim=min_sim,
-                                            graph=graph,
-                                        ),
-                                    ),
-                                )
-                                for seed in STABILITY_SEEDS
-                            ]
-                        )
+                for resolution in parse_floats(args.resolutions):
+                    clusters = find_clusters(
+                        similarity,
+                        k=k,
+                        resolution=resolution,
+                        min_size=args.min_size,
+                        seed=DEFAULT_SEED,
+                        min_sim=min_sim,
+                        graph=graph,
                     )
-                pct_label = f" p{percentile:g}" if percentile is not None else ""
-                label = f"mknn k={k} res={resolution:g}{pct_label}"
-                row = evaluate(
-                    label,
-                    clusters,
-                    node_count,
-                    moc_members,
-                    max_size_guard=args.max_size,
-                    stability=stability,
-                )
-                rows.append(row)
-                if best is None or row.f1 > best[0]:
-                    best = (row.f1, label, clusters)
+                    stability = None
+                    if not args.no_stability and node_count > 0:
+                        base = cluster_labels(node_count, clusters)
+                        stability = float(
+                            np.mean(
+                                [
+                                    adjusted_rand_index(
+                                        base,
+                                        cluster_labels(
+                                            node_count,
+                                            find_clusters(
+                                                similarity,
+                                                k=k,
+                                                resolution=resolution,
+                                                min_size=args.min_size,
+                                                seed=seed,
+                                                min_sim=min_sim,
+                                                graph=graph,
+                                            ),
+                                        ),
+                                    )
+                                    for seed in STABILITY_SEEDS
+                                ]
+                            )
+                        )
+                    pct_label = f" p{percentile:g}" if percentile is not None else ""
+                    lw_label = f" lw={link_weight:g}" if link_weight > 0 else ""
+                    label = f"mknn k={k} res={resolution:g}{pct_label}{lw_label}"
+                    row = evaluate(
+                        label,
+                        clusters,
+                        node_count,
+                        moc_members,
+                        max_size_guard=args.max_size,
+                        stability=stability,
+                    )
+                    rows.append(row)
+                    if best is None or row.f1 > best[0]:
+                        best = (row.f1, label, clusters)
 
     print_rows(rows)
     if best is not None and args.show_titles > 0:

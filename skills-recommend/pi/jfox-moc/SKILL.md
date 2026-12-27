@@ -36,7 +36,7 @@ jfox moc diagnose --json --top 10
 
 - `coverage`：三口径计数（filesystem / vector / bm25）+ `warnings`——口径不一致（如 `vector_orphans` 异常偏高）时先修复索引（见 jfox-common §5），别在 stale 索引上建 MOC
 - `resolution_sweep`：各 Louvain 分辨率（默认 `1.0,1.5,2.0,3.0`）下的簇数、最大簇、孤儿数与种子稳定性 `stability_ari`——用于决定是否调高 `--resolution` 拆细
-- `suggest`：建议主题簇（`resolution` / `k` / `min_sim_percentile` / `clusters[]`，每簇含 `size` / `hub` / `members`）；生产聚类使用互为近邻图（mutual-kNN，默认 `k=15`）+ 带权 Louvain 社区发现，固定 `seed=42` 与默认 `resolution=1.0`，以保证同一快照下结果可复现
+- `suggest`：建议主题簇（`resolution` / `k` / `min_sim_percentile` / `link_weight` / `clusters[]`，每簇含 `size` / `hub` / `members`）；生产聚类使用互为近邻图（mutual-kNN，默认 `k=15`）叠加活跃 `permanent ↔ permanent` 显式链接（`sem_degsqrt`，默认 `--link-weight 0.5`，传 `0` 退回纯语义 mKNN，严格剔除 `structure`/`session`/`archived` 防自循环）+ 带权 Louvain 社区发现，固定 `seed=42` 与默认 `resolution=1.0`，以保证同一快照下结果可复现
 - `orphans`：无链接孤儿清单（MOC 收纳候选）
 
 向用户呈现：哪些主题簇已达建 MOC 规模、建议主题名、孤儿情况。
@@ -53,7 +53,7 @@ jfox moc create --cluster <i> --resolution <r> --title "<主题名>" --json
 
 - `--cluster`：簇序号（从 0 起，对应 diagnose 输出顺序）
 - `--resolution`：默认 `1.0`；簇过大被拒或希望细分主题时调高分辨率（如 `1.5` / `2.0`）再建
-- `--k` / `--min-sim-percentile`：默认 `k=15`、不设下限；若 `diagnose` 使用了非默认值，执行 `create` 时须传入相同的 `--k` 与 `--min-sim-percentile`，否则会基于另一张近邻图取簇导致 `--cluster` 序号错位
+- `--k` / `--min-sim-percentile` / `--link-weight`：默认 `k=15`、不设下限、`link_weight=0.5`（传 `0` 仅用纯语义 mKNN）；若 `diagnose` 使用了非默认值，执行 `create` 时须传入相同的参数，否则会基于另一张近邻图取簇导致 `--cluster` 序号错位
 - `--title`：MOC 标题（缺省自动从簇内归纳）
 
 展示草稿给用户确认（hub 置顶、按共享 tag 分组、成员清单）。**人工确认主题名与成员取舍**，需修改时用 `--title` / 换簇 / 调 `--resolution` 重跑 dry-run。
@@ -85,7 +85,7 @@ jfox moc create --cluster <i> --resolution <r> --title "<主题名>" --yes
 
 ```bash
 jfox moc update --json                # 全部 structure note 与最新簇 diff（dry-run 默认）
-jfox moc update --id <moc_id> --json  # 单条 MOC（可按需透传 --resolution / --k / --min-sim-percentile）
+jfox moc update --id <moc_id> --json  # 单条 MOC（可按需透传 --resolution / --k / --min-sim-percentile / --link-weight）
 ```
 
 - diff 语义：`add` 新增成员、`remove` 死链（仅以磁盘存在性判定，防 stale index）、`kept` 保留
@@ -149,7 +149,7 @@ diagnose → 逐簇 dry-run + 审成员时效性（Step 2 规则）→ 落盘并
 
 ## 关键原则
 
-- MOC 互为近邻图与分辨率参数（`--resolution` / `--k` / `--min-sim-percentile`）只影响 `moc create`、`moc update`、`moc diagnose`；其他 jfox 命令不受影响。旧阈值参数（`--threshold` / `--thresholds` / `--suggest-threshold`）已在 #710 移除，传入时会报错并提示改用 `--resolution`。
+- MOC 互为近邻图、显式链接融合与分辨率参数（`--resolution` / `--k` / `--min-sim-percentile` / `--link-weight`）只影响 `moc create`、`moc update`、`moc diagnose`；其他 jfox 命令不受影响。旧阈值参数（`--threshold` / `--thresholds` / `--suggest-threshold`）已在 #710 移除，传入时会报错并提示改用 `--resolution`。
 
 - MOC 稳定骨架只链接 permanent；session 不固化进骨架（近期活动动态引用，不入 links）
 - structure 类型默认可被 hybrid search 命中——检索到 MOC 即获主题鸟瞰图，顺 links 定位具体笔记
