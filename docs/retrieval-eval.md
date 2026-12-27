@@ -117,3 +117,53 @@ uv run python scripts/eval_retrieval.py pool \
 ```
 
 `--merge-into` 会严格保留全部既有 `0/1/2` 人工标注，仅把新召回的池外笔记以 `null` 占位追加到对应查询下；只需补标新增条目并重新通过 `validate`，即可消除 pooling 偏置并继续横向对比。
+
+## 多模型隔离实测与切换决策闸门（`jfox eval bench`，`#719`）
+
+在拥有冻结语料快照与 Golden Set 之后，可以使用一等 CLI 命令 `jfox eval bench` 在同一份共享 BM25 索引上，为每个候选嵌入模型拉起独立子进程与隔离 ChromaDB 临时目录，输出四维量化成绩单与确定性切换判定，全程零写入线上 `~/.zettelkasten` 与常驻 `jfox daemon`。
+
+### 1. 快速示例
+
+单模型离线基线体检（仅使用已缓存本地权重，绝不发起网络请求）：
+
+```bash
+uv run jfox eval bench \
+  --golden tests/data/golden_set.yaml \
+  --models BAAI/bge-m3 \
+  --offline \
+  --format markdown
+```
+
+多模型横向实测（默认首项作为同跑基线，开启未入选新下载权重自动清理并输出 JSON）：
+
+```bash
+uv run jfox eval bench \
+  --golden ~/jfox-eval/golden_set.yaml \
+  --models BAAI/bge-m3,Qwen/Qwen3-Embedding-0.6B \
+  --hardware-profile gpu \
+  --cleanup-unselected-cache \
+  --json \
+  --output ~/jfox-eval/bench_result.json
+```
+
+### 2. 四维输出与 BM25 盲区归因
+
+每次 `jfox eval bench` 自动包含四维观测与 BM25 归因：
+
+- **检索质量 + BM25 盲区归因**：在主进程共享构建 BM25 时顺手跑出 `keyword` 基准，自动提取 BM25 表现不佳的盲区切片 `bm25_blindspot`（默认 `keyword NDCG@10 < 0.75` 或 `Recall@5 < 0.60`），同时输出各候选模型的 `semantic` / `hybrid` 指标、BM25 托底占比、Embedding 净增益与盲区挽回增量。
+- **硬件与耗时三维度**：冷启动加载秒数、短查询 `P50 / P95` 延迟、建索引吞吐与线性折算到 4,000 篇规模的预计重建耗时、单模型独立子进程峰值 RSS 与 GPU 峰值 VRAM。
+- **余弦相似度分位快照（联动 `#714`）**：按 `note_id` 确定性采样输出 `p50 / p75 / p90 / p95 / p99`，若维度缺少内置校准或相对基线偏移 `>= 0.05`，自动提示重校 `jfox similarity stats` 与 `dedup_threshold`。
+- **协议与架构合规元信息**：协议（`license`，支持 `--model-meta` 透传供 `#720` 使用）、实测加载 `dtype`、上下文长度、是否启用 Auto-Probe、适配指纹与 revision SHA。
+
+### 3. 决策闸门判定与巡检退出码
+
+闸门按 `gpu` / `cpu_8c` / `cpu_4c` 三档预算（支持 `--gate-config` 与 `--max-ram-mb`/`--max-vram-mb` 覆写）执行 6 步确定性裁决，采用巡检常态退出码约定：
+
+| Verdict | 退出码 | 含义 |
+| :--- | ---: | :--- |
+| `keep_current` | `0` | 维持当前模型（常态巡检无变更、单模型基线采集、质量增益不足或超资源预算） |
+| `recommend_switch` | `10` | 满足全部硬/软门槛（混合相对 ≥ +5%、或混合绝对 ≥ +0.02 且残差压缩 ≥ 20%、或 BM25 盲区提升 ≥ +0.05 且整体不降；同时纯向量与核心分层不倒退、未标注率与延迟性价比达标），建议切换 |
+| `needs_manual_review` | `20` | 需人工介入（`unjudged_rate@10 > 20%` 防 pooling 偏置、相对基线延迟 `> 2.5×`、未知/非标准协议、Auto-Probe 或外部基线漂移） |
+| `incompatible` | `30` | 协议不合规、门控受限、需要 `trust_remote_code`、离线未缓存、超时、OOM 或运行失败 |
+
+> `--cleanup-unselected-cache` 具备 4 重防误删护栏：仅删除**本轮新下载**且最终判定为 `keep_current` / `incompatible` 的精确单模型缓存目录，永久保留运行前既有缓存、基线模型、当前库配置/默认生产模型以及 `recommend_switch` / `needs_manual_review` 候选。
