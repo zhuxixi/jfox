@@ -482,7 +482,20 @@ class HybridSearchEngine:
             return []
 
     def _load_note(self, note_id: str):
-        """按引擎绑定配置加载笔记；未显式绑定 cfg 时保持单参调用兼容既有 mock 测试。"""
+        """按引擎绑定索引/配置加载笔记；未显式绑定 cfg 时保持单参调用兼容既有 mock 测试。"""
+        if self._note_index is not None:
+            meta = self._lookup_note_meta(self._note_index, note_id)
+            if meta is None or not getattr(meta, "filepath", None):
+                return None
+            filepath = Path(meta.filepath)
+            if getattr(self._cfg, "readonly", False) is True:
+                from .mount.filters import load_mounted_note
+
+                return load_mounted_note(filepath)
+            from . import note as note_module
+
+            return note_module.load_note(filepath)
+
         from . import note as note_module
 
         if self._cfg is not None:
@@ -834,22 +847,29 @@ def create_search_engine_for_kb(
     *,
     shared_singletons: bool = False,
     kb_cfg: Optional[ZKConfig] = None,
+    vector_store: Optional[Any] = None,
+    bm25_index: Optional[BM25Index] = None,
+    note_index: Optional[NoteIndex] = None,
 ) -> HybridSearchEngine:
-    """为指定知识库路径或显式 ZKConfig 构造独立的 HybridSearchEngine（#534 / #536）。
+    """为指定知识库路径或显式 ZKConfig 构造独立的 HybridSearchEngine（#534 / #536 / #452）。
 
     Args:
         kb_path: 目标知识库根目录
         rrf_k: RRF 融合常数
-        shared_singletons: True 时在当前全局 config.base_dir 与目标库一致的前提下复用
-            全局 VectorStore / BM25Index 单例，避免双 PersistentClient；若不一致则安全
-            回退独立构造分支以防静默串库。
-        kb_cfg: 可选的预构建 ZKConfig（如只读挂载库经 ZKConfig.for_entry() 构造，
-            其 zk_dir 指向本机缓存目录而 notes_dir 指向源目录）。
+        shared_singletons: True 时在当前全局 config.base_dir 与目标库一致且未显式注入组件
+            的前提下复用全局 VectorStore / BM25Index 单例，避免双 PersistentClient；
+            若不一致则安全回退独立构造分支以防静默串库。
+        kb_cfg: 可选的预构建 ZKConfig（如只读挂载库或隔离评测目录，其 zk_dir 指向
+            独立缓存目录而 notes_dir 指向只读源目录）。
+        vector_store: 可选的显式向量存储实例（或禁用哨兵），传入时不触发默认构造。
+        bm25_index: 可选的显式 BM25Index 实例。
+        note_index: 可选的显式 NoteIndex 实例（隔离评测时避免触碰全局索引缓存）。
     """
     from .config import ZKConfig, config
 
     resolved_cfg = kb_cfg if kb_cfg is not None else ZKConfig.for_kb(kb_path)
-    if shared_singletons and not resolved_cfg.readonly:
+    has_injected = vector_store is not None or bm25_index is not None or note_index is not None
+    if shared_singletons and not resolved_cfg.readonly and not has_injected:
         try:
             same_kb = Path(config.base_dir).resolve() == Path(resolved_cfg.base_dir).resolve()
         except OSError:
@@ -866,7 +886,13 @@ def create_search_engine_for_kb(
                 rrf_k=rrf_k,
                 cfg=resolved_cfg,
             )
-    return HybridSearchEngine(rrf_k=rrf_k, cfg=resolved_cfg)
+    return HybridSearchEngine(
+        vector_store=vector_store,
+        bm25_index=bm25_index,
+        rrf_k=rrf_k,
+        cfg=resolved_cfg,
+        note_index=note_index,
+    )
 
 
 def reset_search_engine():
