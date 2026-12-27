@@ -133,16 +133,19 @@ jobs:
             filename = item.get("filename", "")
             status = item.get("status", "")
             if filename not in ALLOWED_FILES:
-                emit(False, f"disallowed_file:{filename}")
+                print(f"Disallowed file: {filename}")
+                emit(False, "disallowed_file")
                 sys.exit(0)
             if status != "modified" or item.get("previous_filename"):
-                emit(False, f"disallowed_status:{filename}:{status}")
+                print(f"Disallowed status for {filename}: {status}")
+                emit(False, "disallowed_status")
                 sys.exit(0)
             pattern = VERSION_LINE_PATTERNS.get(filename)
             if pattern is not None:
                 patch = item.get("patch")
                 if not isinstance(patch, str) or not patch.strip():
-                    emit(False, f"missing_patch:{filename}")
+                    print(f"Missing patch for {filename}")
+                    emit(False, "missing_patch")
                     sys.exit(0)
                 added = [
                     line[1:]
@@ -155,10 +158,12 @@ jobs:
                     if line.startswith("-") and not line.startswith("---")
                 ]
                 if len(added) != 1 or len(removed) != 1:
-                    emit(False, f"unexpected_version_diff_count:{filename}")
+                    print(f"Unexpected diff line count for {filename}")
+                    emit(False, "unexpected_version_diff_count")
                     sys.exit(0)
                 if not pattern.match(added[0]) or not pattern.match(removed[0]):
-                    emit(False, f"non_version_change:{filename}")
+                    print(f"Non-version change in {filename}")
+                    emit(False, "non_version_change")
                     sys.exit(0)
 
         emit(True, "release_only_verified")
@@ -416,28 +421,37 @@ jobs:
     if: always()
     steps:
     - name: Check all jobs passed
+      env:
+        DETECT_RESULT: ${{ needs.detect-release-only.result }}
+        RELEASE_ONLY: ${{ needs.detect-release-only.outputs.release_only }}
+        DETECT_REASON: ${{ needs.detect-release-only.outputs.reason }}
+        LINT_RESULT: ${{ needs.lint.result }}
+        TEST_FAST_RESULT: ${{ needs.test-fast.result }}
+        EVENT_NAME: ${{ github.event_name }}
+        DISPATCH_TEST_TYPE: ${{ github.event.inputs.test_type }}
       run: |
-        echo "detect-release-only: ${{ needs.detect-release-only.result }} (release_only=${{ needs.detect-release-only.outputs.release_only }}, reason=${{ needs.detect-release-only.outputs.reason }})"
-        echo "lint: ${{ needs.lint.result }}"
-        echo "test-fast: ${{ needs.test-fast.result }}"
-        if [[ "${{ needs.detect-release-only.result }}" != "success" ]]; then
+        printf 'detect-release-only: %s (release_only=%s, reason=%s)\n' \
+          "$DETECT_RESULT" "$RELEASE_ONLY" "$DETECT_REASON"
+        printf 'lint: %s\n' "$LINT_RESULT"
+        printf 'test-fast: %s\n' "$TEST_FAST_RESULT"
+        if [[ "$DETECT_RESULT" != "success" ]]; then
           echo "Quality gate FAILED: detect-release-only did not succeed!"
           exit 1
         fi
-        if [[ "${{ needs.lint.result }}" != "success" ]]; then
+        if [[ "$LINT_RESULT" != "success" ]]; then
           echo "Quality gate FAILED: lint did not succeed!"
           exit 1
         fi
-        if [[ "${{ needs.test-fast.result }}" == "success" ]]; then
+        if [[ "$TEST_FAST_RESULT" == "success" ]]; then
           echo "Quality gate passed (full fast tests)!"
           exit 0
         fi
-        if [[ "${{ needs.test-fast.result }}" == "skipped" ]]; then
-          if [[ "${{ needs.detect-release-only.outputs.release_only }}" == "true" ]]; then
+        if [[ "$TEST_FAST_RESULT" == "skipped" ]]; then
+          if [[ "$RELEASE_ONLY" == "true" ]]; then
             echo "Quality gate passed (release-only fast track)!"
             exit 0
           fi
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ github.event.inputs.test_type }}" != "fast" ]]; then
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$DISPATCH_TEST_TYPE" != "fast" ]]; then
             echo "Quality gate passed (workflow_dispatch non-fast)!"
             exit 0
           fi

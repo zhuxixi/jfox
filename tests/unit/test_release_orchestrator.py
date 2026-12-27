@@ -425,6 +425,11 @@ class TestGitVerifyAndCheckFlow:
         qg = jobs["quality-gate"]
         assert qg["if"] == "always()"
         assert set(qg["needs"]) == {"detect-release-only", "lint", "test-fast"}
-        qg_run = "\n".join(step.get("run", "") for step in qg["steps"])
-        assert "needs.detect-release-only.result" in qg_run
-        assert "needs.detect-release-only.outputs.release_only" in qg_run
+        qg_step = qg["steps"][0]
+        qg_env = qg_step.get("env", {})
+        assert "needs.detect-release-only.result" in str(qg_env.get("DETECT_RESULT", ""))
+        assert "needs.detect-release-only.outputs.release_only" in str(
+            qg_env.get("RELEASE_ONLY", "")
+        )
+        # 防表达式注入：quality-gate 的 run 脚本不得直接内插 ${{ ... }}
+        assert "${{" not in qg_step.get("run", "")
