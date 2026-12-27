@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import yaml
 
 from .config import ZKConfig, config
-from .models import Note, NoteType
+from .models import Note, NoteType, PermanentStatus
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +95,11 @@ def create_note(
     agent: Optional[str] = None,
     session_file: Optional[str] = None,
     agent_model: Optional[str] = None,
+    subtype: Optional[str] = None,
+    status: Optional[str] = None,
+    superseded_by: Optional[str] = None,
+    deprecated_reason: Optional[str] = None,
+    as_of: Optional[str] = None,
 ) -> Note:
     """创建新笔记"""
     note_id = generate_id()
@@ -118,6 +123,11 @@ def create_note(
         agent=agent,
         session_file=session_file,
         agent_model=agent_model,
+        subtype=subtype,
+        status=status,
+        superseded_by=superseded_by,
+        deprecated_reason=deprecated_reason,
+        as_of=as_of,
     )
 
     return note
@@ -365,6 +375,9 @@ def list_notes(
     tags: Optional[List[str]] = None,
     archived_only: bool = False,
     include_archived: bool = False,
+    subtype: Optional[str] = None,
+    status: Optional[str] = None,
+    include_deprecated: bool = False,
 ) -> List[Note]:
     """
     列出笔记
@@ -378,6 +391,9 @@ def list_notes(
         tags: 标签筛选列表（AND 逻辑）
         archived_only: 仅返回已归档笔记
         include_archived: 返回时包含已归档笔记
+        subtype: 永久笔记原型筛选（#736）
+        status: 永久笔记状态筛选（active/hypothesis/deprecated，#736）
+        include_deprecated: 返回时包含已过时永久笔记，默认排除（#736）
 
     Returns:
         笔记列表
@@ -386,7 +402,7 @@ def list_notes(
 
     use_config = cfg or config
 
-    # 通过索引获取匹配的元数据列表（tags/limit 在索引层生效）
+    # 通过索引获取匹配的元数据列表（tags/limit/subtype/status 在索引层生效）
     idx = get_note_index(use_config)
     metas = idx.list_meta(
         note_type=note_type,
@@ -394,6 +410,9 @@ def list_notes(
         limit=limit,
         archived_only=archived_only,
         include_archived=include_archived,
+        subtype=subtype,
+        status=status,
+        include_deprecated=include_deprecated,
     )
 
     # 只加载匹配到的笔记文件
@@ -612,6 +631,33 @@ def unarchive_note(note_id: str) -> bool:
         # candidate reject→unarchive 应回 pending，否则 status='rejected' 残留成僵尸态
         # （默认 candidates list 看不到、--status rejected 还看得到）—— round-2 issue-12
         n.status = "pending"
+    return update_note(n)
+
+
+def deprecate_note(
+    note_id: str,
+    *,
+    superseded_by: Optional[str] = None,
+    reason: Optional[str] = None,
+) -> bool:
+    """将永久笔记标记为已过时（status=deprecated），可选记录替代笔记 ID 与原因（#736）。"""
+    from .mount.guard import assert_kb_writable
+
+    assert_kb_writable(operation="deprecate_note")
+    n = load_note_by_id(note_id)
+    if not n:
+        logger.warning(f"Note {note_id} not found")
+        return False
+    if n.type != NoteType.PERMANENT:
+        raise ValueError(
+            f"Only permanent notes can be deprecated (note {note_id} has type '{n.type.value}')"
+        )
+
+    n.status = PermanentStatus.DEPRECATED.value
+    if superseded_by is not None:
+        n.superseded_by = superseded_by.strip() or None
+    if reason is not None:
+        n.deprecated_reason = reason.strip() or None
     return update_note(n)
 
 
@@ -898,6 +944,9 @@ def search_notes(
     mode: str = "hybrid",
     tags: Optional[List[str]] = None,
     include_archived: bool = False,
+    include_deprecated: bool = False,
+    subtype: Optional[str] = None,
+    status: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     搜索笔记
@@ -909,6 +958,9 @@ def search_notes(
         mode: 搜索模式 - "hybrid"(混合), "semantic"(语义), "keyword"(关键词)
         tags: 标签筛选列表（AND 逻辑）
         include_archived: 是否包含已归档笔记，默认排除
+        include_deprecated: 是否包含已过时永久笔记，默认排除（#736）
+        subtype: 永久笔记原型筛选（#736）
+        status: 永久笔记状态筛选（#736）
 
     Returns:
         搜索结果列表
@@ -925,14 +977,18 @@ def search_notes(
     }
     search_mode = mode_map.get(mode.lower(), SearchMode.HYBRID)
 
-    return search_engine.search(
-        query,
-        top_k=top_k,
-        mode=search_mode,
-        note_type=note_type,
-        tags=tags,
-        include_archived=include_archived,
-    )
+    kwargs: Dict[str, Any] = {
+        "top_k": top_k,
+        "mode": search_mode,
+        "note_type": note_type,
+        "tags": tags,
+        "include_archived": include_archived,
+    }
+    if include_deprecated or subtype is not None or status is not None:
+        kwargs["include_deprecated"] = include_deprecated
+        kwargs["subtype"] = subtype
+        kwargs["status"] = status
+    return search_engine.search(query, **kwargs)
 
 
 def extract_keywords(content: str, max_keywords: int = 10) -> List[str]:

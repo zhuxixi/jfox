@@ -45,13 +45,23 @@ from .add_dedup import DuplicateNoteError
 from .config import config, current_kb_name
 from .global_config import TEST_KB_PREFIXES
 from .kb_manager import get_kb_manager
-from .models import NoteType
+from .models import (
+    VALID_PERMANENT_STATUSES,
+    VALID_PERMANENT_SUBTYPES,
+    NoteType,
+    PermanentStatus,
+    normalize_permanent_status,
+    normalize_permanent_subtype,
+    validate_as_of,
+)
 from .template import TemplateManager, TemplateNotFoundError, TemplateRenderError
 from .template_cli import template_app
 
 # 笔记类型动态文案（枚举驱动，新增类型自动覆盖错误消息与 help 文本）
 _NOTE_TYPE_VALUES = ", ".join(t.value for t in NoteType)
 _NOTE_TYPE_SLASH = "/".join(t.value for t in NoteType)
+_PERMANENT_SUBTYPE_SLASH = "/".join(VALID_PERMANENT_SUBTYPES)
+_PERMANENT_STATUS_SLASH = "/".join(VALID_PERMANENT_STATUSES)
 
 # 配置日志
 logging.basicConfig(
@@ -648,6 +658,58 @@ def diff_links(old_links: Iterable[str], new_links: Iterable[str]) -> Tuple[List
     return added, removed
 
 
+def _attach_permanent_meta(payload: Dict[str, Any], n: note.Note) -> Dict[str, Any]:
+    """将永久笔记的非空/非默认原型与生命周期字段附加到 JSON 响应载荷（#736）。"""
+    if n.type != NoteType.PERMANENT:
+        return payload
+    if n.subtype:
+        payload["subtype"] = n.subtype
+    if n.status and n.status != PermanentStatus.ACTIVE.value:
+        payload["status"] = n.status
+    if n.superseded_by:
+        payload["superseded_by"] = n.superseded_by
+    if n.deprecated_reason:
+        payload["deprecated_reason"] = n.deprecated_reason
+    if n.as_of:
+        payload["as_of"] = n.as_of
+    return payload
+
+
+def _validate_filter_status(status: Optional[str], note_type: Optional[str]) -> Optional[str]:
+    """校验 list/search 的 --status 筛选参数（#736，兼容 --type candidate 的 pending/rejected）。"""
+    if status is None:
+        return None
+    norm = status.strip().lower()
+    if not norm:
+        return None
+    if note_type and note_type.strip().lower() == NoteType.CANDIDATE.value:
+        if norm in ("pending", "rejected"):
+            return norm
+    return normalize_permanent_status(norm)
+
+
+def _format_search_meta_badges(r: Dict[str, Any]) -> str:
+    """构造 search table 输出的永久笔记原型与状态徽标（Rich markup 已安全转义，#736）。"""
+    from rich.markup import escape as rich_escape
+
+    meta = r.get("metadata") if isinstance(r.get("metadata"), dict) else {}
+    subtype = r.get("subtype") or meta.get("subtype")
+    status = r.get("status") or meta.get("status")
+    superseded_by = r.get("superseded_by") or meta.get("superseded_by")
+
+    parts: List[str] = []
+    if subtype:
+        parts.append(f"[blue]\\[{rich_escape(str(subtype))}][/blue]")
+    if status == PermanentStatus.HYPOTHESIS.value:
+        parts.append("[bold yellow]\\[hypothesis][/bold yellow]")
+    elif status == PermanentStatus.DEPRECATED.value:
+        if superseded_by:
+            parts.append(f"[dim]\\[deprecated → {rich_escape(str(superseded_by))}][/dim]")
+        else:
+            parts.append("[dim]\\[deprecated][/dim]")
+    return (" " + " ".join(parts)) if parts else ""
+
+
 def _edit_result_note(n: note.Note) -> Dict[str, Any]:
     """Assemble the `note` payload of edit's --json response (#577).
 
@@ -655,7 +717,7 @@ def _edit_result_note(n: note.Note) -> Dict[str, Any]:
     in a single call. Lists are copied: the caller must not be able to mutate
     the Note through the response payload.
     """
-    return {
+    payload: Dict[str, Any] = {
         "id": n.id,
         "title": n.title,
         "type": n.type.value,
@@ -663,6 +725,7 @@ def _edit_result_note(n: note.Note) -> Dict[str, Any]:
         "links": list(n.links or []),
         "backlinks": list(n.backlinks or []),
     }
+    return _attach_permanent_meta(payload, n)
 
 
 def _rebuild_backlinks_impl(output_format: str = "table") -> Dict[str, Any]:
@@ -685,7 +748,7 @@ def _rebuild_backlinks_impl(output_format: str = "table") -> Dict[str, Any]:
         console.print("[yellow]Rebuilding backlinks...[/yellow]")
 
     # 加载所有笔记（不设硬上限，#563）
-    notes = note.list_notes(limit=None)
+    notes = note.list_notes(limit=None, include_deprecated=True)
     total = len(notes)
 
     if total == 0:
@@ -838,8 +901,12 @@ def _add_note_impl(
     session_path: Optional[str] = None,
     agent_model: Optional[str] = None,
     kb_explicit: bool = False,  # #584：调用方是否显式指定 --kb（末位带默认值，兼容既有位置调用）
+    subtype: Optional[str] = None,
+    status: Optional[str] = None,
+    as_of: Optional[str] = None,
 ):
     """添加笔记的内部实现"""
+    template_subtype: Optional[str] = None
     # 如果指定了模板，使用模板渲染
     if template:
         templates_dir = config.base_dir / ".zk" / "templates"
@@ -862,6 +929,7 @@ def _add_note_impl(
             if rendered["title"]:
                 title = rendered["title"]
             note_type = rendered["note_type"]
+            template_subtype = rendered.get("subtype")
             # 合并模板的 tags 和用户提供的 tags
             template_tags = rendered["tags"]
             if tags:
@@ -883,6 +951,32 @@ def _add_note_impl(
     # session 类型必须提供 --topic
     if nt == NoteType.SESSION and not topic:
         raise ValueError("--type session 需要 --topic 参数")
+
+    # 永久笔记原型与状态轴校验（#736）
+    effective_subtype_raw = subtype if subtype is not None else template_subtype
+    norm_subtype = normalize_permanent_subtype(effective_subtype_raw)
+    norm_status = normalize_permanent_status(status)
+    norm_as_of = validate_as_of(as_of)
+
+    if nt != NoteType.PERMANENT and any(
+        v is not None for v in (norm_subtype, norm_status, norm_as_of)
+    ):
+        raise ValueError("--subtype / --status / --as-of 仅支持 --type permanent 笔记")
+
+    # snapshot / eval 原型模板创建时若未显式指定 --as-of，默认填当天日期
+    if (
+        nt == NoteType.PERMANENT
+        and template
+        and norm_subtype in ("snapshot", "eval")
+        and norm_as_of is None
+    ):
+        norm_as_of = datetime.now().strftime("%Y-%m-%d")
+
+    persisted_status = (
+        norm_status
+        if (norm_status is not None and norm_status != PermanentStatus.ACTIVE.value)
+        else None
+    )
 
     # #383 permanent 落库前防重（--force 跳过；内部故障一律放行）。
     # 无标题时用与 create_note 相同的规则先派生，防无标题短文绕过标题通道
@@ -924,6 +1018,9 @@ def _add_note_impl(
         agent=agent,
         session_file=session_file,
         agent_model=agent_model,
+        subtype=norm_subtype,
+        status=persisted_status,
+        as_of=norm_as_of,
     )
 
     # 保存笔记
@@ -1033,6 +1130,7 @@ def _add_note_impl(
             result["note"]["session_file"] = session_file
         if agent_model:
             result["note"]["agent_model"] = agent_model
+        _attach_permanent_meta(result["note"], new_note)
 
         link_warnings = _format_link_warnings(unresolved, ambiguous_links)
         if link_warnings:
@@ -1056,15 +1154,19 @@ def _add_note_impl(
             result.update(_write_path_warnings(get_vector_store()))
             print(output_json(result))
         else:
-            _print_action_table(
-                "created",
-                {
-                    "ID": new_note.id,
-                    "Title": new_note.title,
-                    "Type": new_note.type.value,
-                    "Links": str(len(resolved_links)),
-                },
-            )
+            action_rows = {
+                "ID": new_note.id,
+                "Title": new_note.title,
+                "Type": new_note.type.value,
+                "Links": str(len(resolved_links)),
+            }
+            if new_note.subtype:
+                action_rows["Subtype"] = new_note.subtype
+            if new_note.status and new_note.status != PermanentStatus.ACTIVE.value:
+                action_rows["Status"] = new_note.status
+            if new_note.as_of:
+                action_rows["As Of"] = new_note.as_of
+            _print_action_table("created", action_rows)
             if backlink_updated > 0:
                 console.print(f"[dim]  Backlinks updated: {backlink_updated} note(s)[/dim]")
             if forward_backfilled > 0:
@@ -1121,7 +1223,19 @@ def add(
     tags: Optional[List[str]] = typer.Option(None, "--tag", help="标签（可多次使用）"),
     source: Optional[str] = typer.Option(None, "--source", "-s", help="来源（文献笔记）"),
     template: Optional[str] = typer.Option(
-        None, "--template", "-T", help="使用模板创建笔记 (quick/meeting/literature)"
+        None,
+        "--template",
+        "-T",
+        help=f"使用模板创建笔记 (quick/meeting/literature/session/{_PERMANENT_SUBTYPE_SLASH})",
+    ),
+    subtype: Optional[str] = typer.Option(
+        None, "--subtype", help=f"永久笔记原型 ({_PERMANENT_SUBTYPE_SLASH})"
+    ),
+    status: Optional[str] = typer.Option(
+        None, "--status", help=f"永久笔记生命周期状态 ({_PERMANENT_STATUS_SLASH})"
+    ),
+    as_of: Optional[str] = typer.Option(
+        None, "--as-of", help="快照/调研截至日期 (YYYY-MM-DD，permanent 类型)"
     ),
     content_file: Optional[str] = typer.Option(
         None, "--content-file", help="从文件读取内容（用 - 表示 stdin）"
@@ -1187,6 +1301,9 @@ def add(
                 session_path,
                 agent_model,
                 kb_explicit=bool(kb),
+                subtype=subtype,
+                status=status,
+                as_of=as_of,
             )
 
     except typer.Exit:
@@ -1231,14 +1348,21 @@ def add(
 def _format_search_json_item(
     item: Dict[str, Any], *, kb_name: Optional[str] = None, readonly: bool = False
 ) -> Dict[str, Any]:
-    """构造 search --json 的单条结果项：保留 metadata，提升 title/type 并附来源 kb/readonly（#560/#534/#536）。"""
+    """构造 search --json 的单条结果项：保留 metadata，提升 title/type/原型/状态并附来源 kb/readonly（#560/#534/#536/#736）。"""
     formatted = dict(item)
     metadata = item.get("metadata")
     if isinstance(metadata, dict):
-        if "title" not in formatted and "title" in metadata:
-            formatted["title"] = metadata["title"]
-        if "type" not in formatted and "type" in metadata:
-            formatted["type"] = metadata["type"]
+        for key in (
+            "title",
+            "type",
+            "subtype",
+            "status",
+            "superseded_by",
+            "deprecated_reason",
+            "as_of",
+        ):
+            if key not in formatted and key in metadata:
+                formatted[key] = metadata[key]
     if "kb" not in formatted and kb_name:
         formatted["kb"] = kb_name
     if readonly:
@@ -1255,9 +1379,15 @@ def _search_impl(
     output_format: str,
     include_archived: bool = False,
     kb_name: Optional[str] = None,
+    include_deprecated: bool = False,
+    subtype: Optional[str] = None,
+    status: Optional[str] = None,
 ):
     """搜索笔记的内部实现（单库快路径）"""
     from .formatters import OutputFormatter
+
+    norm_subtype = normalize_permanent_subtype(subtype)
+    norm_status = _validate_filter_status(status, note_type)
 
     # #519 显式语义入口：服务不可用 → 拒绝，不静默换 BM25
     if search_mode == "semantic":
@@ -1271,14 +1401,18 @@ def _search_impl(
 
     engine = get_search_engine()
 
-    results = note.search_notes(
-        query,
-        top_k=top,
-        note_type=note_type,
-        tags=tags,
-        mode=search_mode,
-        include_archived=include_archived,
-    )
+    search_kwargs: Dict[str, Any] = {
+        "top_k": top,
+        "note_type": note_type,
+        "tags": tags,
+        "mode": search_mode,
+        "include_archived": include_archived,
+    }
+    if include_deprecated or norm_subtype is not None or norm_status is not None:
+        search_kwargs["include_deprecated"] = include_deprecated
+        search_kwargs["subtype"] = norm_subtype
+        search_kwargs["status"] = norm_status
+    results = note.search_notes(query, **search_kwargs)
 
     resolved_kb = kb_name or config.base_dir.name
     is_ro = getattr(config, "readonly", False) is True
@@ -1289,6 +1423,7 @@ def _search_impl(
         "query": query,
         "mode": search_mode,
         "include_archived": include_archived,
+        "include_deprecated": include_deprecated,
         "kbs": [resolved_kb],
         "total": len(formatted_results),
         "results": formatted_results,
@@ -1301,13 +1436,15 @@ def _search_impl(
         # #502 统一 schema：成功路径携带 success 标志
         print(OutputFormatter.to_json({"success": True, **result}))
     elif output_format == "table":
+        from rich.markup import escape as rich_escape
+
         mode_display = {
             "hybrid": "Hybrid (BM25 + Semantic)",
             "semantic": "Semantic",
             "keyword": "Keyword (BM25)",
         }.get(search_mode, search_mode)
 
-        console.print(f"[bold]Query:[/bold] {query}")
+        console.print(f"[bold]Query:[/bold] {rich_escape(query)}")
         console.print(f"[bold]Mode:[/bold] {mode_display}")
         console.print(f"[bold]Results:[/bold] {len(results)}\n")
 
@@ -1319,9 +1456,12 @@ def _search_impl(
                 badge = " [cyan]S[/cyan]"
             elif mode_badge == "keyword":
                 badge = " [yellow]K[/yellow]"
+            meta_badges = _format_search_meta_badges(r)
+            title = rich_escape(str((r.get("metadata") or {}).get("title", "Untitled")))
+            snippet = rich_escape(str((r.get("document") or "")[:100]))
 
-            console.print(f"{i}. [{score:.2f}]{badge} {r['metadata'].get('title', 'Untitled')}")
-            console.print(f"   {r['document'][:100]}...")
+            console.print(f"{i}. [{score:.2f}]{badge}{meta_badges} {title}")
+            console.print(f"   {snippet}...")
             console.print()
 
         # #519 降级提示（人类模式 stdout）
@@ -1391,14 +1531,20 @@ def _multi_kb_search_impl(
     output_format: str,
     include_archived: bool = False,
     kb_configs: Optional[Dict[str, Any]] = None,
+    include_deprecated: bool = False,
+    subtype: Optional[str] = None,
+    status: Optional[str] = None,
 ):
-    """跨知识库搜索实现（#534 / #536）：逐库检索 + RRF 融合 + 来源库/只读渲染。"""
+    """跨知识库搜索实现（#534 / #536 / #736）：逐库检索 + RRF 融合 + 来源库/只读/状态渲染。"""
     import sys
 
     from .config import ZKConfig
     from .formatters import OutputFormatter
     from .multi_kb_search import execute_multi_kb_search, make_kb_searcher
     from .search_engine import SearchMode
+
+    norm_subtype = normalize_permanent_subtype(subtype)
+    norm_status = _validate_filter_status(status, note_type)
 
     if search_mode == "semantic":
         from .embedding_backend import is_embedding_service_available
@@ -1422,6 +1568,9 @@ def _multi_kb_search_impl(
         tags=tags,
         include_archived=include_archived,
         kb_configs=kb_configs,
+        include_deprecated=include_deprecated,
+        subtype=norm_subtype,
+        status=norm_status,
     )
     outcome = execute_multi_kb_search(kbs, top_k=top, kb_searcher=kb_searcher)
 
@@ -1438,6 +1587,7 @@ def _multi_kb_search_impl(
         "query": query,
         "mode": search_mode,
         "include_archived": include_archived,
+        "include_deprecated": include_deprecated,
         "kbs": outcome.kbs,
         "total": len(formatted_results),
         "results": formatted_results,
@@ -1481,10 +1631,11 @@ def _multi_kb_search_impl(
             kb_val = r.get("kb", "")
             ro_suffix = ":ro" if _is_kb_readonly(kb_val) else ""
             kb_badge = f" [magenta]\\[{rich_escape(kb_val)}{ro_suffix}][/magenta]" if kb_val else ""
+            meta_badges = _format_search_meta_badges(r)
             title = rich_escape(str((r.get("metadata") or {}).get("title", "Untitled")))
             snippet = rich_escape(str((r.get("document") or "")[:100]))
 
-            console.print(f"{i}. [{score:.3f}]{badge}{kb_badge} {title}")
+            console.print(f"{i}. [{score:.3f}]{badge}{kb_badge}{meta_badges} {title}")
             console.print(f"   {snippet}...")
             console.print()
 
@@ -1563,6 +1714,15 @@ def search(
     ),
     json_output: bool = typer.Option(False, "--json/--no-json", help="JSON 输出（向后兼容）"),
     include_archived: bool = typer.Option(False, "--include-archived", help="搜索时包含已归档笔记"),
+    include_deprecated: bool = typer.Option(
+        False, "--include-deprecated", help="搜索时包含已过时永久笔记（默认排除）"
+    ),
+    subtype: Optional[str] = typer.Option(
+        None, "--subtype", help=f"按永久笔记原型筛选 ({_PERMANENT_SUBTYPE_SLASH})"
+    ),
+    status: Optional[str] = typer.Option(
+        None, "--status", help=f"按永久笔记生命周期状态筛选 ({_PERMANENT_STATUS_SLASH})"
+    ),
     kb: Optional[List[str]] = typer.Option(
         None, "--kb", "-k", help="目标知识库名称（支持逗号分隔或多次传入以跨库检索）"
     ),
@@ -1613,6 +1773,9 @@ def search(
                     output_format,
                     include_archived,
                     kb_name=global_cfg.default,
+                    include_deprecated=include_deprecated,
+                    subtype=subtype,
+                    status=status,
                 )
             return
 
@@ -1641,6 +1804,9 @@ def search(
                     output_format,
                     include_archived,
                     kb_name=single_kb,
+                    include_deprecated=include_deprecated,
+                    subtype=subtype,
+                    status=status,
                 )
             return
 
@@ -1672,6 +1838,9 @@ def search(
             output_format,
             include_archived,
             kb_configs=kb_configs,
+            include_deprecated=include_deprecated,
+            subtype=subtype,
+            status=status,
         )
 
     except typer.Exit:
@@ -1995,6 +2164,9 @@ def _list_impl(
     output_format: str,
     archived_only: bool = False,
     include_archived: bool = False,
+    subtype: Optional[str] = None,
+    status: Optional[str] = None,
+    include_deprecated: bool = False,
 ):
     """列出笔记的内部实现"""
     from .formatters import OutputFormatter
@@ -2007,12 +2179,18 @@ def _list_impl(
         except ValueError:
             raise ValueError(f"Invalid note type: {note_type}. Use: {_NOTE_TYPE_VALUES}")
 
+    norm_subtype = normalize_permanent_subtype(subtype)
+    norm_status = _validate_filter_status(status, note_type)
+
     notes = note.list_notes(
         note_type=nt,
         tags=tags,
         limit=limit,
         archived_only=archived_only,
         include_archived=include_archived,
+        subtype=norm_subtype,
+        status=norm_status,
+        include_deprecated=include_deprecated,
     )
     data = []
     for n in notes:
@@ -2029,11 +2207,17 @@ def _list_impl(
     if output_format == "json":
         print(OutputFormatter.to_json({"success": True, **result}))
     elif output_format == "table":
+        from rich.markup import escape as rich_escape
+
         title = f"Notes ({len(notes)} total)"
         if archived_only:
             title = f"Archived Notes ({len(notes)} total)"
         elif include_archived:
             title = f"All Notes ({len(notes)} total, including archived)"
+        elif norm_status == PermanentStatus.DEPRECATED.value:
+            title = f"Deprecated Notes ({len(notes)} total)"
+        elif include_deprecated:
+            title = f"Notes ({len(notes)} total, including deprecated)"
         table = Table(title=title)
         table.add_column("ID", style="dim")
         table.add_column("Title", style="cyan")
@@ -2045,10 +2229,20 @@ def _list_impl(
 
         for n in notes:
             created_str = n.created.strftime("%Y-%m-%d") if n.created else ""
+            type_display = (
+                f"{n.type.value}/{n.subtype}"
+                if (n.type == NoteType.PERMANENT and n.subtype)
+                else n.type.value
+            )
+            title_display = rich_escape(n.title[:40])
+            if n.type == NoteType.PERMANENT and n.status == PermanentStatus.HYPOTHESIS.value:
+                title_display = f"[bold yellow]\\[hypothesis][/bold yellow] {title_display}"
+            elif n.type == NoteType.PERMANENT and n.status == PermanentStatus.DEPRECATED.value:
+                title_display = f"[dim]\\[deprecated][/dim] {title_display}"
             table.add_row(
                 n.id,
-                n.title[:40],
-                n.type.value,
+                title_display,
+                type_display,
                 str(len(n.links or [])),
                 str(len(n.backlinks or [])),
                 ", ".join(n.tags) if n.tags else "",
@@ -2087,6 +2281,15 @@ def list_notes(
     json_output: bool = typer.Option(False, "--json/--no-json", help="JSON 输出（向后兼容）"),
     archived_only: bool = typer.Option(False, "--archived", help="仅显示已归档笔记"),
     include_archived: bool = typer.Option(False, "--include-archived", help="显示时包含已归档笔记"),
+    include_deprecated: bool = typer.Option(
+        False, "--include-deprecated", help="显示时包含已过时永久笔记（默认隐藏）"
+    ),
+    subtype: Optional[str] = typer.Option(
+        None, "--subtype", help=f"按永久笔记原型筛选 ({_PERMANENT_SUBTYPE_SLASH})"
+    ),
+    status: Optional[str] = typer.Option(
+        None, "--status", help=f"按永久笔记生命周期状态筛选 ({_PERMANENT_STATUS_SLASH})"
+    ),
     kb: Optional[str] = typer.Option(None, "--kb", "-k", help="目标知识库名称"),
 ):
     """
@@ -2113,7 +2316,17 @@ def list_notes(
         from .config import use_kb
 
         with use_kb(kb):
-            _list_impl(note_type, tags, limit, output_format, archived_only, include_archived)
+            _list_impl(
+                note_type,
+                tags,
+                limit,
+                output_format,
+                archived_only,
+                include_archived,
+                subtype=subtype,
+                status=status,
+                include_deprecated=include_deprecated,
+            )
 
     except Exception as e:
         result = {
@@ -2595,6 +2808,101 @@ def archive(
         raise typer.Exit(1)
 
 
+def _deprecate_impl(
+    note_ref: str,
+    superseded_by: Optional[str],
+    reason: Optional[str],
+    output_format: str,
+):
+    """标记永久笔记为已过时（status=deprecated）的内部实现（#736）。"""
+    n = note.load_note_by_id(note_ref)
+    resolved_id = n.id if n else find_note_id_by_title_or_id(note_ref)
+    if not resolved_id:
+        raise ValueError(f"Note not found: {note_ref}")
+    if n is None:
+        n = note.load_note_by_id(resolved_id)
+    if not n:
+        raise ValueError(f"Note not found: {note_ref}")
+
+    if n.type != NoteType.PERMANENT:
+        raise ValueError(
+            f"Only permanent notes can be deprecated (note {n.id} has type '{n.type.value}')"
+        )
+
+    resolved_by: Optional[str] = None
+    if superseded_by is not None and superseded_by.strip():
+        by_note = note.load_note_by_id(superseded_by.strip())
+        resolved_by = by_note.id if by_note else find_note_id_by_title_or_id(superseded_by.strip())
+        if not resolved_by:
+            raise ValueError(f"Replacement note not found for --by: {superseded_by}")
+        if resolved_by == n.id:
+            raise ValueError("--by cannot reference the note itself")
+
+    norm_reason = reason.strip() if (reason is not None and reason.strip()) else None
+
+    if note.deprecate_note(n.id, superseded_by=resolved_by, reason=norm_reason):
+        updated_note = note.load_note_by_id(n.id) or n
+        result = {
+            "success": True,
+            "deprecated": updated_note.id,
+            "title": updated_note.title,
+            "status": PermanentStatus.DEPRECATED.value,
+            "superseded_by": updated_note.superseded_by,
+            "deprecated_reason": updated_note.deprecated_reason,
+        }
+        if output_format == "json":
+            print(output_json(result))
+        else:
+            rows = {
+                "ID": updated_note.id,
+                "Title": updated_note.title,
+                "Status": PermanentStatus.DEPRECATED.value,
+            }
+            if updated_note.superseded_by:
+                rows["Superseded By"] = updated_note.superseded_by
+            if updated_note.deprecated_reason:
+                rows["Reason"] = updated_note.deprecated_reason
+            _print_action_table("deprecated", rows)
+    else:
+        raise Exception("Failed to deprecate note")
+
+
+@app.command()
+def deprecate(
+    note_ref: str = typer.Argument(..., help="永久笔记 ID 或标题"),
+    by: Optional[str] = typer.Option(None, "--by", help="替代它的新笔记 ID 或标题"),
+    reason: Optional[str] = typer.Option(None, "--reason", "-r", help="标记过时的原因说明"),
+    kb: Optional[str] = typer.Option(None, "--kb", "-k", help="目标知识库名称"),
+    output_format: str = typer.Option("table", "--format", "-f", help="输出格式: json, table"),
+    json_output: bool = typer.Option(
+        False, "--json", help="JSON 输出（快捷方式，等同于 --format json）"
+    ),
+):
+    """将永久笔记标记为已过时（status=deprecated）：默认列表和搜索中隐藏，保留历史可追溯"""
+    try:
+        if json_output:
+            output_format = "json"
+
+        from .config import use_kb
+
+        with use_kb(kb):
+            _guard_writable_cli(None, output_format=output_format, operation="deprecate")
+            _deprecate_impl(note_ref, by, reason, output_format)
+
+    except typer.Exit:
+        raise
+    except Exception as e:
+        result = {
+            "success": False,
+            "error": str(e),
+        }
+        if output_format == "json":
+            print(output_json(result))
+        else:
+            console.print(f"[red]✗[/red] Error: {e}")
+        raise typer.Exit(1)
+
+
 @app.command()
 def unarchive(
     note_id: str = typer.Argument(..., help="笔记 ID"),
@@ -2705,6 +3013,11 @@ def _edit_impl(
     output_format: str,
     topic: Optional[str] = None,
     kb_explicit: bool = False,  # #584：调用方是否显式指定 --kb（末位带默认值，兼容既有调用）
+    subtype: Optional[str] = None,
+    status: Optional[str] = None,
+    superseded_by: Optional[str] = None,
+    reason: Optional[str] = None,
+    as_of: Optional[str] = None,
 ):
     """编辑笔记的内部实现"""
     # 验证：--content 和 --content-file 互斥
@@ -2716,10 +3029,26 @@ def _edit_impl(
         content = _read_content_file(content_file)
 
     # 验证：至少指定一个编辑字段
-    if all(v is None for v in [content, title, tags, note_type, source, topic]):
+    if all(
+        v is None
+        for v in [
+            content,
+            title,
+            tags,
+            note_type,
+            source,
+            topic,
+            subtype,
+            status,
+            superseded_by,
+            reason,
+            as_of,
+        ]
+    ):
         raise ValueError(
             "至少指定一个要编辑的字段 "
-            "(--content, --content-file, --title, --tags, --type, --source, --topic)"
+            "(--content, --content-file, --title, --tags, --type, --source, --topic, "
+            "--subtype, --status, --superseded-by, --reason, --as-of)"
         )
 
     # 加载笔记
@@ -2753,6 +3082,64 @@ def _edit_impl(
 
     if topic is not None:
         n.topic = topic
+
+    # 永久笔记原型与状态轴编辑（#736）
+    has_perm_meta_edits = any(
+        v is not None for v in (subtype, status, superseded_by, reason, as_of)
+    )
+    if has_perm_meta_edits and n.type != NoteType.PERMANENT:
+        raise ValueError(
+            "--subtype / --status / --superseded-by / --reason / --as-of 仅支持 permanent 笔记"
+        )
+
+    if subtype is not None:
+        n.subtype = normalize_permanent_subtype(subtype)
+
+    if status is not None:
+        norm_status = normalize_permanent_status(status)
+        if norm_status is None:
+            raise ValueError(f"--status 不能为空，合法值: {', '.join(VALID_PERMANENT_STATUSES)}")
+        if norm_status == PermanentStatus.ACTIVE.value:
+            if (superseded_by is not None and superseded_by.strip()) or (
+                reason is not None and reason.strip()
+            ):
+                raise ValueError(
+                    "恢复为 --status active 时不能同时设置 --superseded-by 或 --reason"
+                )
+            n.status = None
+            n.superseded_by = None
+            n.deprecated_reason = None
+        elif norm_status == PermanentStatus.HYPOTHESIS.value:
+            if (superseded_by is not None and superseded_by.strip()) or (
+                reason is not None and reason.strip()
+            ):
+                raise ValueError(
+                    "设置为 --status hypothesis 时不能同时设置 --superseded-by 或 --reason"
+                )
+            n.status = PermanentStatus.HYPOTHESIS.value
+            n.superseded_by = None
+            n.deprecated_reason = None
+        else:
+            n.status = PermanentStatus.DEPRECATED.value
+
+    if superseded_by is not None:
+        stripped_by = superseded_by.strip()
+        if not stripped_by:
+            n.superseded_by = None
+        else:
+            by_note = note.load_note_by_id(stripped_by)
+            resolved_by = by_note.id if by_note else find_note_id_by_title_or_id(stripped_by)
+            if not resolved_by:
+                raise ValueError(f"替代笔记不存在 (--superseded-by): {superseded_by}")
+            if resolved_by == n.id:
+                raise ValueError("--superseded-by 不能指向笔记自身")
+            n.superseded_by = resolved_by
+
+    if reason is not None:
+        n.deprecated_reason = reason.strip() or None
+
+    if as_of is not None:
+        n.as_of = validate_as_of(as_of)
 
     # 如果内容被更新，解析 wiki links 并三方合并（剥离→自链过滤→去重→保留 frontmatter 独有链接，#511/#470）
     ambiguous_links: List[str] = []
@@ -2833,6 +3220,18 @@ def _edit_impl(
                 changed.append("type")
             if source is not None:
                 changed.append("source")
+            if topic is not None:
+                changed.append("topic")
+            if subtype is not None:
+                changed.append("subtype")
+            if status is not None:
+                changed.append("status")
+            if superseded_by is not None:
+                changed.append("superseded_by")
+            if reason is not None:
+                changed.append("deprecated_reason")
+            if as_of is not None:
+                changed.append("as_of")
             _print_action_table(
                 "updated",
                 {
@@ -2874,6 +3273,23 @@ def edit(
     note_type: Optional[str] = typer.Option(None, "--type", help=f"新类型 ({_NOTE_TYPE_SLASH})"),
     source: Optional[str] = typer.Option(None, "--source", "-s", help="新来源"),
     topic: Optional[str] = typer.Option(None, "--topic", help="会话主题（session 类型）"),
+    subtype: Optional[str] = typer.Option(
+        None, "--subtype", help=f"永久笔记原型 ({_PERMANENT_SUBTYPE_SLASH}，传空串清空)"
+    ),
+    status: Optional[str] = typer.Option(
+        None,
+        "--status",
+        help=f"永久笔记生命周期状态 ({_PERMANENT_STATUS_SLASH}；切回 active 自动清空过时元信息)",
+    ),
+    superseded_by: Optional[str] = typer.Option(
+        None, "--superseded-by", help="替代笔记 ID 或标题（deprecated 时使用，传空串清空）"
+    ),
+    reason: Optional[str] = typer.Option(
+        None, "--reason", help="过时原因说明（deprecated 时使用，传空串清空）"
+    ),
+    as_of: Optional[str] = typer.Option(
+        None, "--as-of", help="快照/调研截至日期 YYYY-MM-DD（传空串清空）"
+    ),
     kb: Optional[str] = typer.Option(None, "--kb", "-k", help="目标知识库名称"),
     output_format: str = typer.Option("table", "--format", "-f", help="输出格式: json, table"),
     json_output: bool = typer.Option(
@@ -2901,6 +3317,11 @@ def edit(
                 output_format,
                 topic,
                 kb_explicit=bool(kb),
+                subtype=subtype,
+                status=status,
+                superseded_by=superseded_by,
+                reason=reason,
+                as_of=as_of,
             )
     except typer.Exit:
         raise
@@ -3437,7 +3858,7 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
         if output_format != "json":
             console.print("[yellow]Rebuilding BM25 index...[/yellow]")
         bm25_index = get_bm25_index()
-        notes = note_module.list_notes(limit=None, include_archived=True)
+        notes = note_module.list_notes(limit=None, include_archived=True, include_deprecated=True)
         success = bm25_index.rebuild_from_notes(notes)
 
         # #539：成功路径落盘索引状态（失败不写）
@@ -3545,7 +3966,9 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
             from .bm25_index import get_bm25_index
 
             bm25_index = get_bm25_index()
-            notes = note_module.list_notes(limit=None, include_archived=True)
+            notes = note_module.list_notes(
+                limit=None, include_archived=True, include_deprecated=True
+            )
             bm25_success = bm25_index.rebuild_from_notes(notes)
 
             # #539：成功路径落盘索引状态（失败不写）

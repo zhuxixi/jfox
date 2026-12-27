@@ -71,6 +71,8 @@ commands:
     description: "Show notes created on a specific day."
   "jfox delete":
     description: "Delete a note after checking incoming references."
+  "jfox deprecate":
+    description: "Mark a permanent note as deprecated with optional replacement link and reason."
   "jfox edit":
     description: "Edit an existing note while preserving its identity and creation time."
   "jfox fragments":

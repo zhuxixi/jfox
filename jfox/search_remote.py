@@ -50,9 +50,12 @@ def build_search_payload(
     tags: Optional[List[str]],
     include_archived: bool,
     kb: str,
+    include_deprecated: bool = False,
+    subtype: Optional[str] = None,
+    status: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """构造 POST /search 请求体（A2）。"""
-    return {
+    """构造 POST /search 请求体（A2，#736 仅在非默认过滤条件时附加新键以保向后兼容）。"""
+    payload: Dict[str, Any] = {
         "query": query,
         "top_k": top_k,
         "mode": mode.value,
@@ -61,6 +64,13 @@ def build_search_payload(
         "include_archived": include_archived,
         "kb": kb,
     }
+    if include_deprecated:
+        payload["include_deprecated"] = True
+    if subtype is not None:
+        payload["subtype"] = subtype
+    if status is not None:
+        payload["status"] = status
+    return payload
 
 
 def parse_search_response(
@@ -238,11 +248,15 @@ class RemoteSearchEngine:
         note_type: Optional[str] = None,
         tags: Optional[List[str]] = None,
         include_archived: bool = False,
+        include_deprecated: bool = False,
+        subtype: Optional[str] = None,
+        status: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         self.last_embed_warning = None
         self.last_dimension_warning = None
 
-        search_kwargs = {
+        needs_status_filters = include_deprecated or subtype is not None or status is not None
+        search_kwargs: Dict[str, Any] = {
             "query": query,
             "top_k": top_k,
             "mode": mode,
@@ -250,11 +264,19 @@ class RemoteSearchEngine:
             "tags": tags,
             "include_archived": include_archived,
         }
+        if needs_status_filters:
+            search_kwargs["include_deprecated"] = include_deprecated
+            search_kwargs["subtype"] = subtype
+            search_kwargs["status"] = status
         payload = build_search_payload(kb=self._resolve_kb(), **search_kwargs)
 
         try:
             body = _post_search(payload, timeout=self._resolve_timeout())
             results, embed_warning, dimension_warning = parse_search_response(body)
+            if needs_status_filters and body.get("supports_status_filters") is not True:
+                raise SearchProtocolError(
+                    "daemon does not advertise supports_status_filters; falling back to local"
+                )
         except (SearchTransportError, SearchProtocolError) as exc:
             return self._fallback(exc, **search_kwargs)
 

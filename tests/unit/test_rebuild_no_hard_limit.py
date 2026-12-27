@@ -16,7 +16,7 @@ def test_rebuild_backlinks_impl_loads_all_notes_without_limit():
         stats = _rebuild_backlinks_impl(output_format="json")
 
     assert stats["backlinks_rebuilt"] is True
-    mock_list.assert_called_once_with(limit=None)
+    mock_list.assert_called_once_with(limit=None, include_deprecated=True)
 
 
 def test_index_rebuild_bm25_loads_all_notes_without_limit():
@@ -34,11 +34,11 @@ def test_index_rebuild_bm25_loads_all_notes_without_limit():
         res = CliRunner().invoke(app, ["index", "rebuild-bm25", "--json"])
 
     assert res.exit_code == 0, res.output
-    mock_list.assert_called_once_with(limit=None, include_archived=True)
+    mock_list.assert_called_once_with(limit=None, include_archived=True, include_deprecated=True)
 
 
 def test_index_rebuild_loads_all_notes_for_bm25_without_limit():
-    """jfox index rebuild 的 BM25 重建分支必须以 limit=None, include_archived=True 读取全部笔记。"""
+    """jfox index rebuild 的 BM25 重建分支必须以 limit=None, include_archived=True, include_deprecated=True 读取全部笔记。"""
     from jfox.cli import app
 
     fake_bm25 = MagicMock()
@@ -53,11 +53,11 @@ def test_index_rebuild_loads_all_notes_for_bm25_without_limit():
         res = CliRunner().invoke(app, ["index", "rebuild", "--json"])
 
     assert res.exit_code == 0, res.output
-    mock_list.assert_called_once_with(limit=None, include_archived=True)
+    mock_list.assert_called_once_with(limit=None, include_archived=True, include_deprecated=True)
 
 
 def test_hybrid_engine_rebuild_bm25_loads_all_notes_without_limit():
-    """HybridSearchEngine.rebuild_bm25_index 必须以 limit=None, include_archived=True 读取全部笔记。"""
+    """HybridSearchEngine.rebuild_bm25_index 必须以 limit=None, include_archived=True, include_deprecated=True 读取全部笔记。"""
     from jfox.search_engine import HybridSearchEngine
 
     fake_vs = MagicMock()
@@ -69,7 +69,7 @@ def test_hybrid_engine_rebuild_bm25_loads_all_notes_without_limit():
     with patch("jfox.note.list_notes", return_value=[]) as mock_list:
         assert engine.rebuild_bm25_index() is True
 
-    mock_list.assert_called_once_with(limit=None, include_archived=True)
+    mock_list.assert_called_once_with(limit=None, include_archived=True, include_deprecated=True)
 
 
 def test_note_index_list_meta_none_limit_returns_all_filtered_items():

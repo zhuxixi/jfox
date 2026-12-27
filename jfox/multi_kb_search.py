@@ -231,6 +231,9 @@ def make_kb_searcher(
     tags: Optional[List[str]],
     include_archived: bool,
     kb_configs: Optional[Mapping[str, Any]] = None,
+    include_deprecated: bool = False,
+    subtype: Optional[str] = None,
+    status: Optional[str] = None,
 ) -> KBSearcherFn:
     """构造生产环境的单库检索回调：daemon 存活时优先走远程多库常驻引擎，失败回退按库本地引擎。"""
     from .search_engine import _probe_daemon_alive, create_search_engine_for_kb
@@ -257,14 +260,18 @@ def make_kb_searcher(
         else:
             engine = create_search_engine_for_kb(effective_path, kb_cfg=kb_cfg)
 
-        items = engine.search(
-            query,
-            top_k=per_kb_top_k,
-            mode=mode,
-            note_type=note_type,
-            tags=tags,
-            include_archived=include_archived,
-        )
+        search_kwargs: Dict[str, Any] = {
+            "top_k": per_kb_top_k,
+            "mode": mode,
+            "note_type": note_type,
+            "tags": tags,
+            "include_archived": include_archived,
+        }
+        if include_deprecated or subtype is not None or status is not None:
+            search_kwargs["include_deprecated"] = include_deprecated
+            search_kwargs["subtype"] = subtype
+            search_kwargs["status"] = status
+        items = engine.search(query, **search_kwargs)
         return (
             items,
             getattr(engine, "last_embed_warning", None),

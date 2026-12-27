@@ -13,7 +13,14 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 import yaml
 
 from .config import ZKConfig
-from .models import Note, NoteType, _to_bool
+from .models import (
+    Note,
+    NoteType,
+    PermanentStatus,
+    _to_bool,
+    _to_date_str,
+    _to_opt_str,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,14 +56,18 @@ _TITLE_TYPE_PRIORITY: Dict[NoteType, int] = {
 
 
 def title_priority_key(note_or_meta: object) -> Tuple[int, int, str]:
-    """同名标题选优比较键（越大越优先）：未归档 > 类型优先级 > 较新 ID（#470）。
+    """同名标题选优比较键（越大越优先）：活跃 > 过时 > 归档 > 类型优先级 > 较新 ID（#470/#736）。
 
-    同时兼容 Note 与 NoteMeta（两者均含 archived / type / id 属性）。
+    同时兼容 Note 与 NoteMeta（两者均含 archived / type / status / id 属性）。
     """
     archived = bool(getattr(note_or_meta, "archived", False))
     note_type = getattr(note_or_meta, "type", None)
+    note_status = getattr(note_or_meta, "status", None)
     note_id = str(getattr(note_or_meta, "id", ""))
-    active_score = 0 if archived else 1
+    is_deprecated = (
+        note_type == NoteType.PERMANENT and note_status == PermanentStatus.DEPRECATED.value
+    )
+    active_score = 0 if archived else (1 if is_deprecated else 2)
     type_score = -_TITLE_TYPE_PRIORITY.get(note_type, 99)
     return (active_score, type_score, note_id)
 
@@ -170,6 +181,23 @@ class NoteMeta:
     backlinks: List[str] = field(default_factory=list)
     archived: bool = False
     mtime_ns: Optional[int] = None
+    subtype: Optional[str] = None
+    status: Optional[str] = None
+    superseded_by: Optional[str] = None
+    deprecated_reason: Optional[str] = None
+    as_of: Optional[str] = None
+
+    @property
+    def is_deprecated(self) -> bool:
+        """是否为已过时的永久笔记（#736）。"""
+        return self.type == NoteType.PERMANENT and self.status == PermanentStatus.DEPRECATED.value
+
+    @property
+    def effective_status(self) -> Optional[str]:
+        """永久笔记缺省视为 active；其余类型返回原 status。"""
+        if self.type == NoteType.PERMANENT:
+            return self.status or PermanentStatus.ACTIVE.value
+        return self.status
 
 
 # 防御性 guard：frontmatter 无闭合 ``---`` 时避免把整文件读进内存。
@@ -344,6 +372,11 @@ class NoteIndex:
                     backlinks=_to_list(fm.get("backlinks")),
                     archived=_to_bool(fm.get("archived", False)),
                     mtime_ns=stat_mtime_ns,
+                    subtype=_to_opt_str(fm.get("subtype")),
+                    status=_to_opt_str(fm.get("status")),
+                    superseded_by=_to_opt_str(fm.get("superseded_by")),
+                    deprecated_reason=_to_opt_str(fm.get("deprecated_reason")),
+                    as_of=_to_date_str(fm.get("as_of")),
                 )
 
                 self._by_id[meta.id] = meta
@@ -523,8 +556,11 @@ class NoteIndex:
         limit: Optional[int] = None,
         archived_only: bool = False,
         include_archived: bool = False,
+        subtype: Optional[str] = None,
+        status: Optional[str] = None,
+        include_deprecated: bool = False,
     ) -> List[NoteMeta]:
-        """列出元数据，支持类型/标签/归档状态过滤和 limit 截断"""
+        """列出元数据，支持类型/标签/归档/原型/状态过滤和 limit 截断"""
         if note_type:
             result = list(self._by_type.get(note_type, []))
         else:
@@ -535,6 +571,36 @@ class NoteIndex:
             result = [m for m in result if m.archived]
         elif not include_archived:
             result = [m for m in result if not m.archived]
+
+        # 永久笔记过时状态默认排除（#736）：仅在非 archived_only 且未显式放行时生效
+        status_norm = status.strip().lower() if isinstance(status, str) and status.strip() else None
+        effective_include_deprecated = (
+            include_deprecated or archived_only or status_norm == PermanentStatus.DEPRECATED.value
+        )
+        if not effective_include_deprecated:
+            result = [m for m in result if not m.is_deprecated]
+
+        if subtype:
+            subtype_norm = subtype.strip().lower()
+            result = [m for m in result if (m.subtype or "").lower() == subtype_norm]
+
+        if status_norm:
+            if status_norm == PermanentStatus.ACTIVE.value:
+                result = [
+                    m
+                    for m in result
+                    if m.type == NoteType.PERMANENT
+                    and (m.status is None or m.status == PermanentStatus.ACTIVE.value)
+                ]
+            elif status_norm in (
+                PermanentStatus.HYPOTHESIS.value,
+                PermanentStatus.DEPRECATED.value,
+            ):
+                result = [
+                    m for m in result if m.type == NoteType.PERMANENT and m.status == status_norm
+                ]
+            else:
+                result = [m for m in result if m.status == status_norm]
 
         if tags:
             result = [m for m in result if all(t in m.tags for t in tags)]
@@ -577,6 +643,11 @@ class NoteIndex:
                 backlinks=list(note.backlinks) if note.backlinks else [],
                 archived=bool(note.archived),
                 mtime_ns=stat_mtime_ns,
+                subtype=note.subtype,
+                status=note.status,
+                superseded_by=note.superseded_by,
+                deprecated_reason=note.deprecated_reason,
+                as_of=note.as_of,
             )
             self._by_id[meta.id] = meta
             self._by_type.setdefault(meta.type, []).insert(0, meta)
@@ -599,7 +670,7 @@ class NoteIndex:
             self._by_type.setdefault(new_type, []).append(meta)
             meta.type = new_type
 
-        # 更新字段（先更新 title/type/archived，确保优先级重算使用最新状态）
+        # 更新字段（先更新 title/type/archived/status，确保优先级重算使用最新状态）
         meta.title = note.title
         meta.tags = list(note.tags) if note.tags else []
         meta.updated = note.updated.isoformat() if note.updated else ""
@@ -608,6 +679,11 @@ class NoteIndex:
         meta.backlinks = list(note.backlinks) if note.backlinks else []
         meta.archived = note.archived
         meta.mtime_ns = stat_mtime_ns
+        meta.subtype = note.subtype
+        meta.status = note.status
+        meta.superseded_by = note.superseded_by
+        meta.deprecated_reason = note.deprecated_reason
+        meta.as_of = note.as_of
 
         # 同步 title 桶与赢家：改标题、改类型或改归档状态都可能影响同名选优（#470）
         new_lower_title = meta.title.lower()
