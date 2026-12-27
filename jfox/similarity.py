@@ -527,8 +527,16 @@ def check_candidate(
 
         backend = get_backend()
     try:
+        from .embedding_backend import encode_document_with_backend
+
         vector = np.asarray(
-            backend.encode_single(serialize_document(title, content), daemon_only=True),
+            encode_document_with_backend(
+                backend,
+                serialize_document(title, content),
+                title=title,
+                content=content,
+                daemon_only=True,
+            ),
             dtype=np.float32,
         )
     except Exception as exc:

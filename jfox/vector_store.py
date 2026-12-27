@@ -269,11 +269,13 @@ class VectorStore:
             # 准备文档内容
             document = f"{note.title}\n{note.content}"
 
-            # 获取 embedding
-            from .embedding_backend import get_backend
+            # 获取 embedding（文档编码路径）
+            from .embedding_backend import encode_document_with_backend, get_backend
 
             backend = get_backend()
-            embedding = backend.encode_single(document).tolist()
+            embedding = encode_document_with_backend(
+                backend, document, title=note.title, content=note.content
+            ).tolist()
 
             # 添加到 ChromaDB
             collection = self.collection
@@ -324,11 +326,11 @@ class VectorStore:
             collection = self.collection
 
         try:
-            # 获取查询向量
-            from .embedding_backend import get_backend
+            # 获取查询向量（非对称查询编码路径）
+            from .embedding_backend import encode_query_with_backend, get_backend
 
             backend = get_backend()
-            query_embedding = backend.encode_single(query).tolist()
+            query_embedding = encode_query_with_backend(backend, query).tolist()
 
             # 构建过滤条件
             where = {}

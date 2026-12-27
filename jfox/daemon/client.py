@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
 if TYPE_CHECKING:
     import numpy as np
@@ -32,6 +32,7 @@ class DaemonClient:
         # True only when /health actually reported an integer "dimension";
         # the 512 fallback above must not be mistaken for a real value (#442).
         self._dimension_from_health: bool = False
+        self._adapter_fingerprint: Optional[str] = None
 
     @property
     def available(self) -> bool:
@@ -48,6 +49,8 @@ class DaemonClient:
             data = json.loads(resp.read().decode("utf-8"))
             self._dimension = data.get("dimension", 512)
             self._dimension_from_health = isinstance(data.get("dimension"), int)
+            fp = data.get("adapter_fingerprint")
+            self._adapter_fingerprint = fp if isinstance(fp, str) else None
             self._health_cache_result = True
         except Exception:
             self._health_cache_result = False
@@ -55,13 +58,29 @@ class DaemonClient:
         self._health_cache_time = now
         return self._health_cache_result
 
-    def encode(self, texts: List[str], batch_size: int = 32) -> np.ndarray:
-        """批量文本编码"""
+    def encode(
+        self,
+        texts: List[str],
+        batch_size: int = 32,
+        *,
+        mode: str = "document",
+        titles: Optional[Sequence[Optional[str]]] = None,
+        contents: Optional[Sequence[str]] = None,
+    ) -> np.ndarray:
+        """批量文本编码（支持透传 query/document 语义，兼容旧版 daemon）"""
         import urllib.request
 
         import numpy as np
 
-        payload = json.dumps({"texts": texts, "batch_size": batch_size}).encode("utf-8")
+        body: Dict[str, Any] = {"texts": texts, "batch_size": batch_size}
+        if mode != "document":
+            body["mode"] = mode
+        if titles is not None:
+            body["titles"] = list(titles)
+        if contents is not None:
+            body["contents"] = list(contents)
+
+        payload = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}/encode",
             data=payload,
@@ -74,13 +93,28 @@ class DaemonClient:
 
         return np.array(result["embeddings"], dtype=np.float32)
 
-    def encode_single(self, text: str) -> np.ndarray:
-        """单文本编码"""
+    def encode_single(
+        self,
+        text: str,
+        *,
+        mode: str = "document",
+        title: Optional[str] = None,
+        content: Optional[str] = None,
+    ) -> np.ndarray:
+        """单文本编码（支持透传 query/document 语义，兼容旧版 daemon）"""
         import urllib.request
 
         import numpy as np
 
-        payload = json.dumps({"text": text}).encode("utf-8")
+        body: Dict[str, Any] = {"text": text}
+        if mode != "document":
+            body["mode"] = mode
+        if title is not None:
+            body["title"] = title
+        if content is not None:
+            body["content"] = content
+
+        payload = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}/encode_single",
             data=payload,
@@ -108,3 +142,7 @@ class DaemonClient:
     @property
     def dimension(self) -> int:
         return self._dimension
+
+    @property
+    def adapter_fingerprint(self) -> Optional[str]:
+        return self._adapter_fingerprint

@@ -137,8 +137,10 @@ class BatchProcessor:
                 batch = texts[i : i + self.batch_size]
 
                 try:
-                    # 批量编码
-                    embeddings = backend.encode(batch)
+                    # 批量文档编码
+                    from .embedding_backend import encode_documents_with_backend
+
+                    embeddings = encode_documents_with_backend(backend, batch)
                     results.extend(embeddings.tolist())
                 except Exception as e:
                     logger.warning(f"Failed to encode batch {i}: {e}")
@@ -247,9 +249,16 @@ def bulk_import_notes(
 
             # 批量索引
             try:
-                # 准备批量数据
+                # 准备批量数据（走文档编码路径，透传 title/content）
+                from .embedding_backend import encode_documents_with_backend
+
                 documents = [f"{n.title}\n{n.content}" for n in notes]
-                embeddings = backend.encode(documents).tolist()
+                embeddings = encode_documents_with_backend(
+                    backend,
+                    documents,
+                    titles=[n.title for n in notes],
+                    contents=[n.content for n in notes],
+                ).tolist()
 
                 # 确保 VectorStore 已初始化
                 if vector_store.collection is None:

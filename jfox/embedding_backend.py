@@ -1,12 +1,27 @@
-"""Embedding Backend - 支持 daemon 加速 + GPU (CUDA)"""
+"""Embedding Backend - 支持多模型适配层、daemon 加速 + GPU (CUDA)"""
 
 from __future__ import annotations
 
 import importlib.util
 import logging
 import os
+import re
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from unittest.mock import NonCallableMock
+
+from .model_adapter import (
+    EncodeMode,
+    IncompatibleModelError,  # noqa: F401 - re-exported for callers
+    ModelProfile,
+    build_st_init_spec,
+    compute_adapter_fingerprint,
+    get_builtin_profile,
+    get_installed_model_types,
+    prepare_encode_call,
+    resolve_model_profile,
+    validate_encode_inputs,
+)
 
 if TYPE_CHECKING:
     import numpy as np
@@ -87,11 +102,21 @@ _CPU_DEFAULT_MODEL = "BAAI/bge-small-zh-v1.5"
 
 
 class EmbeddingBackend:
-    """嵌入模型后端（支持 daemon 代理 + GPU 加速）"""
+    """嵌入模型后端（支持多模型适配层、daemon 代理 + GPU 加速）"""
 
-    def __init__(self, model_name: Optional[str] = None, device: str = "auto"):
+    def __init__(
+        self,
+        model_name: Optional[str] = None,
+        device: str = "auto",
+        *,
+        profile: Optional[ModelProfile] = None,
+        allow_remote_code: bool = False,
+    ):
         self.model_name = model_name  # None/"auto" 表示由 device 自动决定
         self.device = device
+        self._explicit_profile = profile
+        self._allow_remote_code = allow_remote_code
+        self._resolved_profile: Optional[ModelProfile] = None
         self.model = None
         self._daemon_client = None  # 延迟初始化
         self._use_daemon: Optional[bool] = None  # None=未检测
@@ -120,6 +145,75 @@ class EmbeddingBackend:
         if self.model_name is not None and self.model_name != "auto":
             return self.model_name
         return _GPU_DEFAULT_MODEL if resolved_device == "cuda" else _CPU_DEFAULT_MODEL
+
+    @staticmethod
+    def _get_cuda_capability(device: str) -> Optional[Tuple[int, int]]:
+        """查询目标 CUDA 设备的 Compute Capability（支持 cuda 与 cuda:N；无 torch 或非 CUDA 返回 None）。"""
+        if not device.startswith("cuda"):
+            return None
+        try:
+            index = 0
+            if ":" in device:
+                index = int(device.split(":", 1)[1])
+            import torch
+
+            if not torch.cuda.is_available():
+                return None
+            cap = torch.cuda.get_device_capability(index)
+            return (int(cap[0]), int(cap[1]))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _parse_major_minor(version_str: str) -> Optional[Tuple[int, int]]:
+        """从版本号字符串解析 (major, minor) 元组（不依赖第三方 packaging）。"""
+        match = re.match(r"^\s*(\d+)\.(\d+)", version_str)
+        if not match:
+            return None
+        return (int(match.group(1)), int(match.group(2)))
+
+    @classmethod
+    def _detect_transformers_dtype_kwarg(cls) -> str:
+        """根据已安装 transformers 版本选择 dtype（>=4.56）还是 torch_dtype（旧版）。
+
+        transformers 5.x 的 PreTrainedModel.from_pretrained 通过 **kwargs 动态 pop('dtype')，
+        inspect.signature 无法直接看到该键，因此按版本号解析更可靠。
+        """
+        try:
+            import transformers
+
+            ver = cls._parse_major_minor(getattr(transformers, "__version__", ""))
+            if ver is not None and ver >= (4, 56):
+                return "dtype"
+        except Exception:
+            pass
+        return "torch_dtype"
+
+    @classmethod
+    def _materialize_st_kwargs(
+        cls, st_kwargs: Dict[str, Any], dtype_name: Optional[str]
+    ) -> Dict[str, Any]:
+        """将声明式初始化规格物化为 SentenceTransformer 构造参数。
+
+        默认模型（st_kwargs={} 且 dtype_name=None）返回空字典，确保不传多余参数。
+        """
+        kwargs: Dict[str, Any] = dict(st_kwargs)
+        if dtype_name is None:
+            return kwargs
+
+        dtype_value: Any = dtype_name
+        try:
+            import torch
+
+            dtype_value = getattr(torch, dtype_name, dtype_name)
+        except Exception:
+            pass
+
+        dtype_key = cls._detect_transformers_dtype_kwarg()
+        model_kwargs = dict(kwargs.get("model_kwargs") or {})
+        model_kwargs[dtype_key] = dtype_value
+        kwargs["model_kwargs"] = model_kwargs
+        return kwargs
 
     def _check_daemon(self) -> bool:
         """检测是否使用 daemon（仅检测一次，缓存结果）"""
@@ -151,22 +245,21 @@ class EmbeddingBackend:
         return False
 
     def _get_local_model_path(self) -> Optional[Path]:
-        """获取本地模型目录路径（验证目录内包含有效模型文件）"""
+        """获取本地模型目录路径（验证目录内包含有效单文件或分片权重与 config.json）"""
         if not self.model_name or self.model_name == "auto":
             return None
-        from .model_downloader import _WEIGHT_FILE_CANDIDATES, _get_local_model_path_for_name
+        from .model_downloader import _get_local_model_path_for_name, has_valid_model_weights
 
         local = _get_local_model_path_for_name(self.model_name)
         if not local.exists():
             return None
 
-        # 验证目录包含有效模型文件（config.json + 至少一个权重文件）
-        has_config = (local / "config.json").exists()
-        has_weight = any((local / candidate).exists() for candidate in _WEIGHT_FILE_CANDIDATES)
+        has_config = (local / "config.json").is_file()
+        has_weight = has_valid_model_weights(local)
         return local if (has_config and has_weight) else None
 
     def load(self):
-        """加载模型（支持 device 自动检测和 GPU 加速）"""
+        """加载模型（支持多模型画像、安全自动探测、device 自动检测与 GPU 加速）"""
         if self.model is not None:
             return
 
@@ -177,6 +270,12 @@ class EmbeddingBackend:
             self.model_name = self._resolve_model_name(self._resolved_device)
 
         if self._check_daemon():
+            if self._resolved_profile is None:
+                self._resolved_profile = resolve_model_profile(
+                    self.model_name,
+                    explicit_profile=self._explicit_profile,
+                    allow_remote_code=self._allow_remote_code,
+                )
             return  # daemon 已持有模型，无需本地加载
 
         try:
@@ -185,41 +284,90 @@ class EmbeddingBackend:
             except ImportError as exc:  # #519 轻量化安装：本地语义组件缺失
                 raise EmbedDependencyMissingError(format_embed_hint("加载本地嵌入模型")) from exc
 
+            from .model_downloader import ModelDownloader, find_hf_hub_snapshot_dir
+
             # Prefer local model dir; on miss, run ModelDownloader fallback chain
             # (HF -> ModelScope -> curl) before hard-loading via network (#374).
             local_path = self._get_local_model_path()
             if local_path is None:
-                from .model_downloader import ModelDownloader
-
                 if ModelDownloader(self.model_name).ensure_cached():
                     # Download may land in ~/.zettelkasten/.models/ — re-probe;
                     # if it landed in HF hub cache, fall through to name-based load.
                     local_path = self._get_local_model_path()
-            if local_path is not None:
-                self.model = SentenceTransformer(str(local_path), device=self._resolved_device)
+
+            probe_dir = (
+                local_path if local_path is not None else find_hf_hub_snapshot_dir(self.model_name)
+            )
+            self._resolved_profile = resolve_model_profile(
+                self.model_name,
+                probe_dir=probe_dir,
+                explicit_profile=self._explicit_profile,
+                installed_model_types=get_installed_model_types(),
+                allow_remote_code=self._allow_remote_code,
+            )
+
+            cuda_cap = self._get_cuda_capability(self._resolved_device)
+            st_kwargs, dtype_name = build_st_init_spec(
+                self._resolved_profile,
+                device=self._resolved_device,
+                cuda_capability=cuda_cap,
+                allow_remote_code=self._allow_remote_code,
+            )
+            init_kwargs = self._materialize_st_kwargs(st_kwargs, dtype_name)
+
+            source = str(local_path) if local_path is not None else self.model_name
+            if init_kwargs:
+                self.model = SentenceTransformer(
+                    source, device=self._resolved_device, **init_kwargs
+                )
             else:
-                self.model = SentenceTransformer(self.model_name, device=self._resolved_device)
-            self._resolved_dim = self.model.get_sentence_embedding_dimension()
+                self.model = SentenceTransformer(source, device=self._resolved_device)
+
+            model_dim = self.model.get_sentence_embedding_dimension()
+            self._resolved_dim = (
+                self._resolved_profile.truncate_dim
+                if self._resolved_profile.truncate_dim is not None
+                else model_dim
+            )
             logger.info(
                 f"模型已加载: {self.model_name} "
-                f"(device={self._resolved_device}, dimension={self._resolved_dim})"
+                f"(device={self._resolved_device}, dimension={self._resolved_dim}, "
+                f"profile_source={self._resolved_profile.source})"
             )
         except Exception as e:
             logger.error(f"加载模型失败: {e}")
             raise
 
     def encode(
-        self, texts: List[str], batch_size: int = 32, *, daemon_only: bool = False
+        self,
+        texts: List[str],
+        batch_size: int = 32,
+        *,
+        daemon_only: bool = False,
+        mode: EncodeMode = "document",
+        titles: Optional[Sequence[Optional[str]]] = None,
+        contents: Optional[Sequence[str]] = None,
     ) -> np.ndarray:
-        """文本编码（优先使用 daemon）。
+        """文本编码（优先使用 daemon，支持 query/document 语义分离）。
 
         daemon_only=True（#383 add 防重路径）：daemon 不可用或编码失败时直接抛异常，
         绝不回退本地模型加载（秒级延迟红线），由调用方闸门层降级。
         默认 False：既有行为不变（daemon 失败回退本地）。"""
+        # 入口前置校验，避免非法长度穿透到 daemon 造成 500 或毒化 _use_daemon 缓存
+        validate_encode_inputs(texts, mode=mode, titles=titles, contents=contents)
+
         # 优先使用 daemon
         if self._check_daemon() and self._daemon_client is not None:
             try:
-                return self._daemon_client.encode(texts, batch_size=batch_size)
+                if mode == "document" and titles is None and contents is None:
+                    return self._daemon_client.encode(texts, batch_size=batch_size)
+                return self._daemon_client.encode(
+                    texts,
+                    batch_size=batch_size,
+                    mode=mode,
+                    titles=list(titles) if titles is not None else None,
+                    contents=list(contents) if contents is not None else None,
+                )
             except Exception as e:
                 if daemon_only:
                     raise
@@ -232,16 +380,109 @@ class EmbeddingBackend:
             self.load()
 
         try:
+            raw_prompts = getattr(self.model, "prompts", None)
+            available_prompts = raw_prompts if isinstance(raw_prompts, dict) else None
+            prepared_texts, extra_kwargs = prepare_encode_call(
+                self.profile,
+                texts,
+                mode=mode,
+                titles=titles,
+                contents=contents,
+                available_prompts=available_prompts,
+            )
             return self.model.encode(
-                texts, batch_size=batch_size, show_progress_bar=False, convert_to_numpy=True
+                prepared_texts,
+                batch_size=batch_size,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+                **extra_kwargs,
             )
         except Exception as e:
             logger.error(f"编码失败: {e}")
             raise
 
-    def encode_single(self, text: str, *, daemon_only: bool = False) -> np.ndarray:
-        """单文本编码"""
-        return self.encode([text], daemon_only=daemon_only)[0]
+    def encode_single(
+        self,
+        text: str,
+        *,
+        daemon_only: bool = False,
+        mode: EncodeMode = "document",
+        title: Optional[str] = None,
+        content: Optional[str] = None,
+    ) -> np.ndarray:
+        """单文本编码（继续委托 self.encode 走 /encode，保持既有 daemon 代理契约）"""
+        return self.encode(
+            [text],
+            daemon_only=daemon_only,
+            mode=mode,
+            titles=[title] if title is not None else None,
+            contents=[content] if content is not None else None,
+        )[0]
+
+    def encode_query(self, query: str, *, daemon_only: bool = False) -> np.ndarray:
+        """单条检索查询编码（非对称 query 语义）"""
+        return self.encode_single(query, daemon_only=daemon_only, mode="query")
+
+    def encode_queries(
+        self, queries: List[str], batch_size: int = 32, *, daemon_only: bool = False
+    ) -> np.ndarray:
+        """批量检索查询编码（非对称 query 语义）"""
+        return self.encode(queries, batch_size=batch_size, daemon_only=daemon_only, mode="query")
+
+    def encode_document(
+        self,
+        text: str,
+        *,
+        title: Optional[str] = None,
+        content: Optional[str] = None,
+        daemon_only: bool = False,
+    ) -> np.ndarray:
+        """单篇文档编码（用于入库索引及文档对文档防重/查重）"""
+        return self.encode_single(
+            text, daemon_only=daemon_only, mode="document", title=title, content=content
+        )
+
+    def encode_documents(
+        self,
+        texts: List[str],
+        batch_size: int = 32,
+        *,
+        titles: Optional[Sequence[Optional[str]]] = None,
+        contents: Optional[Sequence[str]] = None,
+        daemon_only: bool = False,
+    ) -> np.ndarray:
+        """批量文档编码（用于批量导入与重建索引）"""
+        return self.encode(
+            texts,
+            batch_size=batch_size,
+            daemon_only=daemon_only,
+            mode="document",
+            titles=titles,
+            contents=contents,
+        )
+
+    @property
+    def profile(self) -> ModelProfile:
+        """返回当前生效或预估的模型画像（未加载时不触发磁盘探测或下载）"""
+        if self._resolved_profile is not None:
+            return self._resolved_profile
+        if self._explicit_profile is not None:
+            return self._explicit_profile
+        if self.model_name and self.model_name != "auto":
+            builtin = get_builtin_profile(self.model_name)
+            if builtin is not None:
+                return builtin
+            return ModelProfile(model_id=self.model_name, source="fallback")
+        return ModelProfile(model_id="auto", source="fallback")
+
+    @property
+    def adapter_fingerprint(self) -> str:
+        """返回适配层确定性指纹（仅当 daemon 仍为当前生效后端时复用服务端 /health 声明）"""
+        if self.model is None and self._use_daemon and self._daemon_client is not None:
+            remote_fp = getattr(self._daemon_client, "adapter_fingerprint", None)
+            if isinstance(remote_fp, str) and remote_fp:
+                return remote_fp
+        return compute_adapter_fingerprint(self.profile)
 
     @property
     def dimension(self) -> int:
@@ -253,8 +494,19 @@ class EmbeddingBackend:
         # daemon 模式下从 daemon client 获取维度
         if self._daemon_client is not None:
             return self._daemon_client.dimension
-        # 未加载时：如果 model_name 已确定，估算维度
+        # 未加载时优先尊重显式/内置画像的 truncate_dim 或 default_dimension
+        if self._explicit_profile is not None:
+            if self._explicit_profile.truncate_dim is not None:
+                return self._explicit_profile.truncate_dim
+            if self._explicit_profile.default_dimension is not None:
+                return self._explicit_profile.default_dimension
         if self.model_name and self.model_name != "auto":
+            builtin = get_builtin_profile(self.model_name)
+            if builtin is not None:
+                if builtin.truncate_dim is not None:
+                    return builtin.truncate_dim
+                if builtin.default_dimension is not None:
+                    return builtin.default_dimension
             if "bge-m3" in self.model_name or "bge-large" in self.model_name:
                 return 1024
             if "bge-small-zh" in self.model_name:
@@ -265,6 +517,63 @@ class EmbeddingBackend:
     def resolved_device(self) -> str:
         """实际使用的设备（auto 解析后）"""
         return self._resolved_device or "unknown"
+
+
+def _supports_semantic_method(backend: Any, method_name: str) -> bool:
+    """判断 backend 是否真实实现了目标语义编码方法（防无 spec 的 MagicMock 误命中）。"""
+    if isinstance(backend, EmbeddingBackend):
+        return True
+    if isinstance(backend, NonCallableMock):
+        return False
+    return callable(getattr(backend, method_name, None))
+
+
+def encode_query_with_backend(backend: Any, query: str, *, daemon_only: bool = False) -> np.ndarray:
+    """向后兼容的查询编码分发函数：支持新后端与既有 1-arg / MagicMock 测试桩。"""
+    if _supports_semantic_method(backend, "encode_query"):
+        return backend.encode_query(query, daemon_only=daemon_only)
+    if daemon_only:
+        return backend.encode_single(query, daemon_only=True)
+    return backend.encode_single(query)
+
+
+def encode_document_with_backend(
+    backend: Any,
+    text: str,
+    *,
+    title: Optional[str] = None,
+    content: Optional[str] = None,
+    daemon_only: bool = False,
+) -> np.ndarray:
+    """向后兼容的单文档编码分发函数：支持新后端与既有 1-arg / MagicMock 测试桩。"""
+    if _supports_semantic_method(backend, "encode_document"):
+        return backend.encode_document(text, title=title, content=content, daemon_only=daemon_only)
+    if daemon_only:
+        return backend.encode_single(text, daemon_only=True)
+    return backend.encode_single(text)
+
+
+def encode_documents_with_backend(
+    backend: Any,
+    texts: List[str],
+    *,
+    batch_size: int = 32,
+    titles: Optional[Sequence[Optional[str]]] = None,
+    contents: Optional[Sequence[str]] = None,
+    daemon_only: bool = False,
+) -> np.ndarray:
+    """向后兼容的批量文档编码分发函数：支持新后端与既有 Mock / 测试桩。"""
+    if _supports_semantic_method(backend, "encode_documents"):
+        return backend.encode_documents(
+            texts,
+            batch_size=batch_size,
+            titles=titles,
+            contents=contents,
+            daemon_only=daemon_only,
+        )
+    if daemon_only:
+        return backend.encode(texts, daemon_only=True)
+    return backend.encode(texts)
 
 
 # Global backend instance

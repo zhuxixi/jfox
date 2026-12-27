@@ -113,9 +113,37 @@ def mock_embedding_backend():
             """批量编码"""
             return self.encode(texts)
 
-        def encode_single(self, text: str, *, daemon_only: bool = False):
+        def encode_single(
+            self,
+            text: str,
+            *,
+            daemon_only: bool = False,
+            mode: str = "document",
+            title=None,
+            content=None,
+        ):
             """单条编码（vector_store.add_note / dedup._embed 调用）"""
             return self.encode([text])[0]
+
+        def encode_query(self, query: str, *, daemon_only: bool = False):
+            """检索查询编码"""
+            return self.encode([query])[0]
+
+        def encode_queries(self, queries, batch_size=32, *, daemon_only: bool = False):
+            """批量检索查询编码"""
+            return self.encode(queries)
+
+        def encode_document(
+            self, text: str, *, title=None, content=None, daemon_only: bool = False
+        ):
+            """单篇文档编码"""
+            return self.encode([text])[0]
+
+        def encode_documents(
+            self, texts, batch_size=32, *, titles=None, contents=None, daemon_only: bool = False
+        ):
+            """批量文档编码"""
+            return self.encode(texts)
 
         def _resolve_device(self):
             return "cpu"
