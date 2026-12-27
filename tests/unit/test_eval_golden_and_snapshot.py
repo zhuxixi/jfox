@@ -207,12 +207,16 @@ class TestSnapshotFreezeAndPoolingMerge:
         assert j["n3"] is None
 
     def test_crlf_sha_parity_ancestor_guard_and_id_collision_safe_merge(self, tmp_path: Path):
-        # 1. Windows CRLF 与 Linux LF 产出完全一致的 corpus_sha256
+        # 1. Windows CRLF 与 Linux LF 产出完全一致的 corpus_sha256（用 write_bytes 避免 Windows write_text 二次转 CRLF）
         lf_dir = tmp_path / "lf"
         crlf_dir = tmp_path / "crlf"
-        _write_note(lf_dir / "a.md", "id1", "Title", "Line 1\nLine 2")
+        lf_dir.mkdir(parents=True)
         crlf_dir.mkdir(parents=True)
-        (crlf_dir / "a.md").write_bytes((lf_dir / "a.md").read_bytes().replace(b"\n", b"\r\n"))
+        lf_bytes = (
+            "---\nid: 'id1'\ntitle: Title\ntype: permanent\n---\n\nLine 1\nLine 2\n"
+        ).encode("utf-8")
+        (lf_dir / "a.md").write_bytes(lf_bytes)
+        (crlf_dir / "a.md").write_bytes(lf_bytes.replace(b"\n", b"\r\n"))
         assert (
             compute_corpus_manifest(lf_dir).corpus_sha256
             == compute_corpus_manifest(crlf_dir).corpus_sha256
