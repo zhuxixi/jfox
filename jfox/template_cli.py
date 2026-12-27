@@ -52,23 +52,21 @@ def list_templates(
         custom_templates = [t for t in templates if not t.is_builtin]
 
         if output_format == "json":
+
+            def _tpl_summary(t):
+                item = {
+                    "name": t.name,
+                    "description": t.description,
+                    "note_type": t.note_type,
+                }
+                tpl_subtype = getattr(t, "subtype", None)
+                if tpl_subtype:
+                    item["subtype"] = tpl_subtype
+                return item
+
             result = {
-                "builtin": [
-                    {
-                        "name": t.name,
-                        "description": t.description,
-                        "note_type": t.note_type,
-                    }
-                    for t in builtin_templates
-                ],
-                "custom": [
-                    {
-                        "name": t.name,
-                        "description": t.description,
-                        "note_type": t.note_type,
-                    }
-                    for t in custom_templates
-                ],
+                "builtin": [_tpl_summary(t) for t in builtin_templates],
+                "custom": [_tpl_summary(t) for t in custom_templates],
             }
             print(json.dumps({"success": True, **result}, ensure_ascii=False, indent=2))
         elif output_format == "table":
@@ -78,9 +76,12 @@ def list_templates(
                 table.add_column("Name", style="cyan")
                 table.add_column("Description", style="white")
                 table.add_column("Type", style="green")
+                table.add_column("Subtype", style="magenta")
 
                 for t in builtin_templates:
-                    table.add_row(t.name, t.description, t.note_type)
+                    table.add_row(
+                        t.name, t.description, t.note_type, getattr(t, "subtype", None) or ""
+                    )
                 console.print(table)
                 console.print()
 
@@ -90,9 +91,12 @@ def list_templates(
                 table.add_column("Name", style="cyan")
                 table.add_column("Description", style="white")
                 table.add_column("Type", style="green")
+                table.add_column("Subtype", style="magenta")
 
                 for t in custom_templates:
-                    table.add_row(t.name, t.description, t.note_type)
+                    table.add_row(
+                        t.name, t.description, t.note_type, getattr(t, "subtype", None) or ""
+                    )
                 console.print(table)
             elif not builtin_templates:
                 console.print("[dim]No templates found[/dim]")
@@ -140,6 +144,7 @@ def show_template(
                     console.print(f"[dim]Available: {', '.join(available)}[/dim]")
             raise typer.Exit(1)
 
+        tpl_subtype = getattr(template, "subtype", None)
         if json_output:
             result = {
                 "name": template.name,
@@ -150,6 +155,8 @@ def show_template(
                 "tags": template.tags,
                 "is_builtin": template.is_builtin,
             }
+            if tpl_subtype:
+                result["subtype"] = tpl_subtype
             print(json.dumps({"success": True, **result}, ensure_ascii=False, indent=2))
         else:
             builtin_tag = " (built-in)" if template.is_builtin else ""
@@ -157,6 +164,8 @@ def show_template(
             console.print(f"[dim]{template.description}[/dim]")
             console.print()
             console.print(f"Type: {template.note_type}")
+            if tpl_subtype:
+                console.print(f"Subtype: {tpl_subtype}")
             console.print(f"Title Format: {template.title_format}")
             console.print(f"Tags: {', '.join(template.tags) if template.tags else 'none'}")
             console.print()
@@ -183,6 +192,11 @@ def create_template(
     title_format: str = typer.Option("{{date}}-{{title}}", "--title-format", help="标题格式"),
     content: Optional[str] = typer.Option(None, "--content", "-c", help="模板内容"),
     tags: Optional[List[str]] = typer.Option(None, "--tag", help="默认标签"),
+    subtype: Optional[str] = typer.Option(
+        None,
+        "--subtype",
+        help="永久笔记原型 (gotcha/playbook/mechanism/profile/adr/rule/eval/study/snapshot)",
+    ),
     kb: Optional[str] = typer.Option(None, "--kb", "-k", help="目标知识库名称"),
     force: bool = typer.Option(False, "--force", "-f", help="覆盖已存在模板"),
     json_output: bool = typer.Option(True, "--json/--no-json", help="JSON 输出"),
@@ -233,23 +247,38 @@ def create_template(
                 console.print(f"[red]Invalid note type: {note_type}[/red]")
             raise typer.Exit(1)
 
-        template = manager.create_template(
-            name=name,
-            description=desc,
-            note_type=note_type,
-            title_format=title_format,
-            content=content_str,
-            tags=tags or [],
-        )
+        from .models import normalize_permanent_subtype
+
+        raw_subtype = subtype if isinstance(subtype, str) else None
+        norm_subtype = normalize_permanent_subtype(raw_subtype) if raw_subtype is not None else None
+        if norm_subtype and note_type != "permanent":
+            raise ValueError("--subtype 仅支持 --type permanent 模板")
+
+        create_kwargs = {
+            "name": name,
+            "description": desc,
+            "note_type": note_type,
+            "title_format": title_format,
+            "content": content_str,
+            "tags": tags or [],
+        }
+        if norm_subtype:
+            create_kwargs["subtype"] = norm_subtype
+
+        template = manager.create_template(**create_kwargs)
 
         if json_output:
+            tpl_payload = {
+                "name": template.name,
+                "description": template.description,
+                "note_type": template.note_type,
+            }
+            created_subtype = getattr(template, "subtype", None)
+            if created_subtype:
+                tpl_payload["subtype"] = created_subtype
             result = {
                 "success": True,
-                "template": {
-                    "name": template.name,
-                    "description": template.description,
-                    "note_type": template.note_type,
-                },
+                "template": tpl_payload,
             }
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:

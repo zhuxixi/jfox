@@ -101,6 +101,27 @@ def archived_kb(temp_kb):
 
 
 @pytest.fixture
+def deprecated_kb(temp_kb):
+    """同标题笔记只有一条且 frontmatter 标记 status: deprecated 的临时知识库（#736）。"""
+    cfg = ZKConfig(base_dir=temp_kb)
+    cfg.ensure_dirs()
+    note_dir = cfg.notes_dir / "permanent"
+    note_dir.mkdir(parents=True, exist_ok=True)
+    n = Note(
+        id="20260829010",
+        title="过时旧笔记",
+        content=_EXISTING_CONTENT,
+        type=NoteType.PERMANENT,
+        created=datetime(2026, 8, 29, 0, 10),
+        updated=datetime(2026, 8, 29, 0, 10),
+        status="deprecated",
+        deprecated_reason="replaced",
+    )
+    (note_dir / f"{n.id}.md").write_text(n.to_markdown(), encoding="utf-8")
+    return cfg
+
+
+@pytest.fixture
 def dedup_env(tmp_path, monkeypatch):
     """临时 dedup store + daemon 探测 True + stub backend + 默认配置。"""
     store = DedupStore(db_path=tmp_path / "synthesis_test.db")
@@ -128,6 +149,9 @@ class TestTitleChannel:
 
     def test_archived_title_not_blocked(self, archived_kb, dedup_env):
         check_add_duplicate("归档旧笔记", "全新正文" * 10, cfg=archived_kb)  # 不抛即通过
+
+    def test_deprecated_title_not_blocked(self, deprecated_kb, dedup_env):
+        check_add_duplicate("过时旧笔记", "全新正文" * 10, cfg=deprecated_kb)  # 不抛即通过
 
     def test_different_title_passes(self, kb_cfg, dedup_env):
         check_add_duplicate("全新标题", _EXISTING_CONTENT + "改写若干字避免逐字相同", cfg=kb_cfg)
@@ -166,6 +190,32 @@ class TestEmbeddingChannel:
         with pytest.raises(DuplicateNoteError) as ei:
             check_add_duplicate("已有笔记", _EXISTING_CONTENT, cfg=kb_cfg)
         assert ei.value.matched_by == "embedding"
+
+    def test_deprecated_note_excluded_from_embedding_dedup(self, deprecated_kb, dedup_env):
+        """即使 dedup 表中仍残留已过时笔记的向量行，正文通道也不应误拦替代笔记（#736）。"""
+        record_added_permanent("20260829010", _EXISTING_CONTENT, cfg=deprecated_kb)
+        check_add_duplicate("过时旧笔记", _EXISTING_CONTENT, cfg=deprecated_kb)
+
+    def test_deprecated_stale_row_does_not_shadow_active_duplicate(self, deprecated_kb, dedup_env):
+        """过时残留行在先、活跃同正文笔记在后时，正文通道应跳过过时行并准确命中活跃笔记。"""
+        active = Note(
+            id="20260829011",
+            title="活跃替代笔记",
+            content=_EXISTING_CONTENT,
+            type=NoteType.PERMANENT,
+            created=datetime(2026, 8, 29, 0, 11),
+            updated=datetime(2026, 8, 29, 0, 11),
+        )
+        note_dir = deprecated_kb.notes_dir / "permanent"
+        (note_dir / f"{active.id}.md").write_text(active.to_markdown(), encoding="utf-8")
+
+        record_added_permanent("20260829010", _EXISTING_CONTENT, cfg=deprecated_kb)
+        record_added_permanent(active.id, _EXISTING_CONTENT, cfg=deprecated_kb)
+
+        with pytest.raises(DuplicateNoteError) as ei:
+            check_add_duplicate("另一篇重复标题", _EXISTING_CONTENT, cfg=deprecated_kb)
+        assert ei.value.matched_by == "embedding"
+        assert ei.value.matched_id == active.id
 
 
 class TestConfigSwitches:

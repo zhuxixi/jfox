@@ -10,7 +10,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Literal, Optional, Tuple
+from typing import Collection, List, Literal, Optional, Tuple
 
 import numpy as np
 
@@ -216,12 +216,17 @@ def _embed(text: str, daemon_only: bool = False) -> Optional[np.ndarray]:
 
 
 def dedup_check(
-    kb: str, content: str, threshold: float = 0.88, daemon_only: bool = False
+    kb: str,
+    content: str,
+    threshold: float = 0.88,
+    daemon_only: bool = False,
+    exclude_ids: Optional[Collection[str]] = None,
 ) -> Optional[DedupHit]:
     """返回与已有 candidate/permanent 最相似的 DedupHit；无重复或降级时返回 None。
 
     daemon 不可用 / 空内容 / 表空 → 返回 None（降级放行，不阻塞合成）。
     返回富对象（note_id + note_type + score）供 #309 增量合并分带决策。
+    exclude_ids: 可选需要跳过的笔记 ID 集合（如 archived/deprecated 残留行，#736）。
     """
     try:
         cleaned = _clean_candidate_content(content)
@@ -231,6 +236,9 @@ def dedup_check(
         if emb is None:
             return None
         rows = _get_store().all_embeddings(kb, ("candidate", "permanent"))
+        if exclude_ids:
+            excluded = set(exclude_ids)
+            rows = [r for r in rows if r[0] not in excluded]
         if not rows:
             return None
         mat = np.vstack([r[2] for r in rows])  # (N, D)；rows 现为 (id, type, emb)

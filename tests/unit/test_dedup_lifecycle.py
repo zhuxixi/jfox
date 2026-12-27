@@ -74,12 +74,12 @@ def test_register_idempotent():
 
 
 def test_register_lifecycle_wires_all_four_events():
-    """register_lifecycle 覆盖 delete/archive/reject/promote 四事件（幂等）。"""
+    """register_lifecycle 覆盖 delete/archive/deprecate/reject/promote 五事件（幂等）。"""
     import jfox.note as note_mod
     from jfox.dedup_lifecycle import _on_note_promoted, _on_note_removed
 
     register_lifecycle()
-    for event in ("post_delete", "post_archive", "post_reject"):
+    for event in ("post_delete", "post_archive", "post_deprecate", "post_reject"):
         cbs = note_mod._LIFECYCLE_HOOKS.get(event, [])
         assert _on_note_removed in cbs, f"{event} 未接线"
     cbs = note_mod._LIFECYCLE_HOOKS.get("post_promote", [])

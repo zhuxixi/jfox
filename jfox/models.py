@@ -2,7 +2,7 @@
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -37,6 +37,26 @@ def _to_float(value, default=None):
         return default
 
 
+def _to_opt_str(value: Any) -> Optional[str]:
+    """安全转为非空字符串，兼容 YAML 把纯数字 ID 解析为 int 的情况。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _to_date_str(value: Any) -> Optional[str]:
+    """将 YAML 解析出的日期（datetime/date/str）统一转为 YYYY-MM-DD 字符串。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text = str(value).strip()
+    return text or None
+
+
 class NoteType(Enum):
     """笔记类型"""
 
@@ -46,6 +66,74 @@ class NoteType(Enum):
     SESSION = "session"  # AI Agent 会话记录
     CANDIDATE = "candidate"  # AI 合成的候选知识宝石（破损级，待 L5 审阅）
     STRUCTURE = "structure"  # 地图型笔记（MOC），导航/组织层
+
+
+class PermanentSubtype(str, Enum):
+    """永久笔记 9 套知识原型（按形态区分结构与视觉轮廓，#736）。"""
+
+    GOTCHA = "gotcha"  # 踩坑排障卡（重型变体支持事故复盘）
+    PLAYBOOK = "playbook"  # 速查操作卡（命令/SOP/配置手册）
+    MECHANISM = "mechanism"  # 系统机制卡（组件原理/数据流/状态机）
+    PROFILE = "profile"  # 实体档案卡（机器/服务器/项目/人物名片）
+    ADR = "adr"  # 架构决策卡（选型拍板/否决项/推翻条件）
+    RULE = "rule"  # 规则红线卡（合规底线/架构约束/协作纪律）
+    EVAL = "eval"  # 调研评测卡（横向矩阵/实测口径/对我方含义）
+    STUDY = "study"  # 迁移学习卡（读书内化/新旧对照/项目映射）
+    SNAPSHOT = "snapshot"  # 进度快照卡（里程碑现状/路线图/变更日志）
+
+
+class PermanentStatus(str, Enum):
+    """永久笔记正交生命周期状态轴（#736）。"""
+
+    ACTIVE = "active"  # 现行有效且已证实（缺省默认态）
+    HYPOTHESIS = "hypothesis"  # 待验证假设（检索时醒目标注，防误当事实）
+    DEPRECATED = "deprecated"  # 已过时/已作废（默认检索排除，可追溯替代项）
+
+
+VALID_PERMANENT_SUBTYPES = tuple(e.value for e in PermanentSubtype)
+VALID_PERMANENT_STATUSES = tuple(e.value for e in PermanentStatus)
+
+
+def normalize_permanent_subtype(value: Optional[str]) -> Optional[str]:
+    """校验并规范化 permanent subtype；空字符串返回 None（表示清空）。"""
+    if value is None:
+        return None
+    norm = value.strip().lower()
+    if not norm:
+        return None
+    if norm not in VALID_PERMANENT_SUBTYPES:
+        raise ValueError(
+            f"Invalid subtype: {value!r}. Valid values: {', '.join(VALID_PERMANENT_SUBTYPES)}"
+        )
+    return norm
+
+
+def normalize_permanent_status(value: Optional[str]) -> Optional[str]:
+    """校验并规范化 permanent status；空字符串返回 None。"""
+    if value is None:
+        return None
+    norm = value.strip().lower()
+    if not norm:
+        return None
+    if norm not in VALID_PERMANENT_STATUSES:
+        raise ValueError(
+            f"Invalid status: {value!r}. Valid values: {', '.join(VALID_PERMANENT_STATUSES)}"
+        )
+    return norm
+
+
+def validate_as_of(value: Optional[str]) -> Optional[str]:
+    """校验 YYYY-MM-DD 格式的截至日期；空字符串返回 None（表示清空）。"""
+    if value is None:
+        return None
+    norm = value.strip()
+    if not norm:
+        return None
+    try:
+        parsed = date.fromisoformat(norm)
+    except ValueError as exc:
+        raise ValueError(f"Invalid --as-of date: {value!r}. Expected YYYY-MM-DD") from exc
+    return parsed.isoformat()
 
 
 class GemLevel(str, Enum):
@@ -89,7 +177,15 @@ class Note:
     source_prompts: List[int] = field(default_factory=list)  # prompt 溯源（跨类型保留，#399）
     grounded_by: List[str] = field(default_factory=list)  # 参考笔记溯源（跨类型保留）
     knowledge_type: Optional[str] = None  # factual/procedural/preference/constraint
-    status: Optional[str] = None  # pending → (L5) promoted/rejected
+    status: Optional[str] = (
+        None  # candidate: pending/rejected; permanent: active/hypothesis/deprecated (#736)
+    )
+
+    # permanent 原型与生命周期元数据（#736，仅 type=PERMANENT 时序列化；缺省不污染存量笔记）
+    subtype: Optional[str] = None  # gotcha/playbook/mechanism/profile/adr/rule/eval/study/snapshot
+    superseded_by: Optional[str] = None  # deprecated 时指向替代笔记 ID
+    deprecated_reason: Optional[str] = None  # deprecated 原因说明
+    as_of: Optional[str] = None  # 快照/调研截至日期 YYYY-MM-DD
 
     # 运行时字段（不持久化到 frontmatter）
     embedding: Optional[List[float]] = None  # 向量
@@ -183,6 +279,18 @@ class Note:
                 frontmatter["status"] = self.status
             if self.reject_reason:
                 frontmatter["reject_reason"] = self.reject_reason
+        # permanent 原型与生命周期字段（#736，仅非空/非默认 active 时写入，不污染存量笔记）
+        if self.type == NoteType.PERMANENT:
+            if self.subtype:
+                frontmatter["subtype"] = self.subtype
+            if self.status and self.status != PermanentStatus.ACTIVE.value:
+                frontmatter["status"] = self.status
+            if self.superseded_by:
+                frontmatter["superseded_by"] = self.superseded_by
+            if self.deprecated_reason:
+                frontmatter["deprecated_reason"] = self.deprecated_reason
+            if self.as_of:
+                frontmatter["as_of"] = self.as_of
         # 溯源字段（跨类型保留：candidate 合成产出 + promoted permanent 都可追溯到来源碎片，#249）
         if self.source_fragments:
             frontmatter["source_fragments"] = self.source_fragments
@@ -255,7 +363,11 @@ class Note:
             ),
             grounded_by=fm.get("grounded_by", []),
             knowledge_type=fm.get("knowledge_type"),
-            status=fm.get("status"),
+            status=_to_opt_str(fm.get("status")),
+            subtype=_to_opt_str(fm.get("subtype")),
+            superseded_by=_to_opt_str(fm.get("superseded_by")),
+            deprecated_reason=_to_opt_str(fm.get("deprecated_reason")),
+            as_of=_to_date_str(fm.get("as_of")),
         )
         # #549：钉住加载来源的真实磁盘路径。此后 note.filepath 返回真实路径，
         # save_note（就地写）写回原文件——文件名与当前字段分家时也不会在规则名上
@@ -293,6 +405,18 @@ class Note:
                 d["status"] = self.status
             if self.reject_reason:
                 d["reject_reason"] = self.reject_reason
+        # permanent 原型与生命周期字段（#736，与 to_markdown 保持字段集一致）
+        if self.type == NoteType.PERMANENT:
+            if self.subtype:
+                d["subtype"] = self.subtype
+            if self.status and self.status != PermanentStatus.ACTIVE.value:
+                d["status"] = self.status
+            if self.superseded_by:
+                d["superseded_by"] = self.superseded_by
+            if self.deprecated_reason:
+                d["deprecated_reason"] = self.deprecated_reason
+            if self.as_of:
+                d["as_of"] = self.as_of
         # 溯源字段（跨类型输出，与 to_markdown 保持一致）
         if self.source_fragments:
             d["source_fragments"] = self.source_fragments
@@ -353,6 +477,18 @@ class Note:
                 d["status"] = self.status
             if self.reject_reason:
                 d["reject_reason"] = self.reject_reason
+        # permanent 原型与生命周期字段（#736，与 to_markdown / to_dict 严格对齐）
+        if self.type == NoteType.PERMANENT:
+            if self.subtype:
+                d["subtype"] = self.subtype
+            if self.status and self.status != PermanentStatus.ACTIVE.value:
+                d["status"] = self.status
+            if self.superseded_by:
+                d["superseded_by"] = self.superseded_by
+            if self.deprecated_reason:
+                d["deprecated_reason"] = self.deprecated_reason
+            if self.as_of:
+                d["as_of"] = self.as_of
         # 溯源字段（跨类型输出，与 to_dict/to_markdown 保持一致）
         if self.source_fragments:
             d["source_fragments"] = self.source_fragments

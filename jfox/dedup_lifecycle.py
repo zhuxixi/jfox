@@ -1,8 +1,8 @@
 """dedup 表生命周期同步（接续旧 gem_synth/lifecycle.py 职责，#399 退役迁移）。
 
-订阅 note.py 的 post_delete/archive/promote/reject 事件维护 dedup 表：
-已删/归档/拒绝笔记清行，promote 改类型——否则残留 embedding 会让 `jfox add`
-的 embedding 通道误拦重新添加已删除内容（#383 语义回归）。
+订阅 note.py 的 post_delete/archive/deprecate/promote/reject 事件维护 dedup 表：
+已删/归档/过时/拒绝笔记清行，promote 改类型——否则残留 embedding 会让 `jfox add`
+的 embedding 通道误拦重新添加已删除或已过时内容（#383 / #736）。
 
 dedup 延迟到回调体内 import：jfox 包 __init__ 只挂本模块回调引用，不触发
 dedup→numpy eager 加载（否则每次 jfox 命令都付 ~70-100ms numpy 启动开销）。
@@ -25,7 +25,7 @@ def _note_type_name(note_type: Any) -> str:
 
 
 def _on_note_removed(note_id: str, note_type: Any = None, **_: Any) -> None:
-    """deleted/archived/rejected 共用：清 dedup 行。"""
+    """deleted/archived/deprecated/rejected 共用：清 dedup 行。"""
     if _note_type_name(note_type) not in _DEDUP_NOTE_TYPES:
         return
     try:
@@ -54,5 +54,6 @@ def register_lifecycle() -> None:
 
     register_lifecycle_hook("post_delete", _on_note_removed)
     register_lifecycle_hook("post_archive", _on_note_removed)
+    register_lifecycle_hook("post_deprecate", _on_note_removed)
     register_lifecycle_hook("post_reject", _on_note_removed)
     register_lifecycle_hook("post_promote", _on_note_promoted)

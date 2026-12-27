@@ -628,7 +628,7 @@ class EncodeRequest(BaseModel):
 
 
 class SearchRequest(BaseModel):
-    """POST /search 请求体（#609）。"""
+    """POST /search 请求体（#609/#736）。"""
 
     query: str
     top_k: int = 5
@@ -636,6 +636,9 @@ class SearchRequest(BaseModel):
     note_type: Optional[str] = None
     tags: Optional[List[str]] = None
     include_archived: bool = False
+    include_deprecated: bool = False
+    subtype: Optional[str] = None
+    status: Optional[str] = None
     kb: str
 
 
@@ -862,14 +865,18 @@ def search(req: SearchRequest):
         raise HTTPException(status_code=422, detail=f"invalid mode: {exc}") from exc
 
     def _run_search():
-        return engine.search(
-            req.query,
-            top_k=req.top_k,
-            mode=search_mode,
-            note_type=req.note_type,
-            tags=req.tags,
-            include_archived=req.include_archived,
-        )
+        search_kwargs = {
+            "top_k": req.top_k,
+            "mode": search_mode,
+            "note_type": req.note_type,
+            "tags": req.tags,
+            "include_archived": req.include_archived,
+        }
+        if req.include_deprecated or req.subtype is not None or req.status is not None:
+            search_kwargs["include_deprecated"] = req.include_deprecated
+            search_kwargs["subtype"] = req.subtype
+            search_kwargs["status"] = req.status
+        return engine.search(req.query, **search_kwargs)
 
     vector_store = getattr(engine, "vector_store", None)
     reopen_fn = getattr(vector_store, "reopen", None)
@@ -918,6 +925,7 @@ def search(req: SearchRequest):
         "dimension_warning": getattr(engine, "last_dimension_warning", None),
         "kb": req.kb,
         "engine": "daemon",
+        "supports_status_filters": True,
     }
 
 

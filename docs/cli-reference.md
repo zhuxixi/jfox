@@ -45,6 +45,9 @@ jfox add [OPTIONS] [CONTENT]
 | `tags` | `--tag` | TEXT | no | — | — | yes | no |
 | `source` | `--source, -s` | TEXT | no | — | — | no | no |
 | `template` | `--template, -T` | TEXT | no | — | — | no | no |
+| `subtype` | `--subtype` | TEXT | no | — | — | no | no |
+| `status` | `--status` | TEXT | no | — | — | no | no |
+| `as_of` | `--as-of` | TEXT | no | — | — | no | no |
 | `content_file` | `--content-file` | TEXT | no | — | — | no | no |
 | `topic` | `--topic` | TEXT | no | — | — | no | no |
 | `agent` | `--agent` | TEXT | no | — | — | no | no |
@@ -588,6 +591,25 @@ jfox delete [OPTIONS] NOTE_ID
 | `output_format` | `--format` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 
+## `jfox deprecate`
+
+Mark a permanent note as deprecated with optional replacement link and reason.
+
+**Usage**:
+
+```text
+jfox deprecate [OPTIONS] NOTE_REF
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `note_ref` | `NOTE_REF` | TEXT | yes | — | — | no | no |
+| `by` | `--by` | TEXT | no | — | — | no | no |
+| `reason` | `--reason, -r` | TEXT | no | — | — | no | no |
+| `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
 ## `jfox edit`
 
 Edit an existing note while preserving its identity and creation time.
@@ -608,6 +630,11 @@ jfox edit [OPTIONS] NOTE_ID
 | `note_type` | `--type` | TEXT | no | — | — | no | no |
 | `source` | `--source, -s` | TEXT | no | — | — | no | no |
 | `topic` | `--topic` | TEXT | no | — | — | no | no |
+| `subtype` | `--subtype` | TEXT | no | — | — | no | no |
+| `status` | `--status` | TEXT | no | — | — | no | no |
+| `superseded_by` | `--superseded-by` | TEXT | no | — | — | no | no |
+| `reason` | `--reason` | TEXT | no | — | — | no | no |
+| `as_of` | `--as-of` | TEXT | no | — | — | no | no |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
@@ -917,6 +944,9 @@ jfox list [OPTIONS]
 | `json_output` | `--json / --no-json` | BOOL | no | `false` | — | no | yes |
 | `archived_only` | `--archived` | BOOL | no | `false` | — | no | yes |
 | `include_archived` | `--include-archived` | BOOL | no | `false` | — | no | yes |
+| `include_deprecated` | `--include-deprecated` | BOOL | no | `false` | — | no | yes |
+| `subtype` | `--subtype` | TEXT | no | — | — | no | no |
+| `status` | `--status` | TEXT | no | — | — | no | no |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
 
 ## `jfox moc`
@@ -1476,6 +1506,9 @@ jfox search [OPTIONS] QUERY
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json / --no-json` | BOOL | no | `false` | — | no | yes |
 | `include_archived` | `--include-archived` | BOOL | no | `false` | — | no | yes |
+| `include_deprecated` | `--include-deprecated` | BOOL | no | `false` | — | no | yes |
+| `subtype` | `--subtype` | TEXT | no | — | — | no | no |
+| `status` | `--status` | TEXT | no | — | — | no | no |
 | `kb` | `--kb, -k` | TEXT | no | — | — | yes | no |
 | `all_kb` | `--all-kb` | BOOL | no | `false` | — | no | yes |
 
@@ -1610,6 +1643,7 @@ jfox template create [OPTIONS] NAME
 | `title_format` | `--title-format` | TEXT | no | `{{date}}-{{title}}` | — | no | no |
 | `content` | `--content, -c` | TEXT | no | — | — | no | no |
 | `tags` | `--tag` | TEXT | no | — | — | yes | no |
+| `subtype` | `--subtype` | TEXT | no | — | — | no | no |
 | `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
 | `force` | `--force, -f` | BOOL | no | `false` | — | no | yes |
 | `json_output` | `--json / --no-json` | BOOL | no | `true` | — | no | yes |

@@ -12,6 +12,8 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from .models import NoteType, PermanentStatus
+
 if TYPE_CHECKING:
     from .bm25_index import BM25Index
     from .config import ZKConfig
@@ -146,32 +148,155 @@ class HybridSearchEngine:
         return getattr(self.vector_store, "last_dimension_warning", None)
 
     @staticmethod
+    def _meta_matches_filters(
+        meta_or_note: Any,
+        *,
+        include_archived: bool = False,
+        include_deprecated: bool = False,
+        subtype: Optional[str] = None,
+        status: Optional[str] = None,
+    ) -> bool:
+        """判断 NoteMeta / Note 是否满足归档与永久笔记原型/状态过滤条件（#736）。"""
+        status_norm = status.strip().lower() if isinstance(status, str) and status.strip() else None
+        subtype_norm = (
+            subtype.strip().lower() if isinstance(subtype, str) and subtype.strip() else None
+        )
+
+        if meta_or_note is None:
+            # 索引缺失时：有显式 subtype/status 筛选则不能通过；否则保守保留（#259 契约）
+            return not (subtype_norm or status_norm)
+
+        if not include_archived and bool(getattr(meta_or_note, "archived", False)):
+            return False
+
+        note_type = getattr(meta_or_note, "type", None)
+        note_status = getattr(meta_or_note, "status", None)
+        note_subtype = getattr(meta_or_note, "subtype", None)
+        is_deprecated = (
+            note_type == NoteType.PERMANENT and note_status == PermanentStatus.DEPRECATED.value
+        )
+
+        effective_include_deprecated = (
+            include_deprecated or status_norm == PermanentStatus.DEPRECATED.value
+        )
+        if not effective_include_deprecated and is_deprecated:
+            return False
+
+        if subtype_norm and (note_subtype or "").lower() != subtype_norm:
+            return False
+
+        if status_norm:
+            if status_norm == PermanentStatus.ACTIVE.value:
+                if note_type != NoteType.PERMANENT or (
+                    note_status is not None and note_status != PermanentStatus.ACTIVE.value
+                ):
+                    return False
+            elif status_norm in (
+                PermanentStatus.HYPOTHESIS.value,
+                PermanentStatus.DEPRECATED.value,
+            ):
+                if note_type != NoteType.PERMANENT or note_status != status_norm:
+                    return False
+            elif note_status != status_norm:
+                return False
+
+        return True
+
+    @staticmethod
+    def _enrich_result_with_meta(result: Dict[str, Any], meta_or_note: Any) -> Dict[str, Any]:
+        """将永久笔记的 subtype / status / superseded_by / deprecated_reason / as_of 注入结果（#736）。"""
+        if meta_or_note is None or getattr(meta_or_note, "type", None) != NoteType.PERMANENT:
+            return result
+
+        meta_dict = result.get("metadata")
+        if not isinstance(meta_dict, dict):
+            meta_dict = {}
+            result["metadata"] = meta_dict
+
+        subtype = getattr(meta_or_note, "subtype", None)
+        if subtype:
+            meta_dict["subtype"] = subtype
+            result["subtype"] = subtype
+
+        note_status = getattr(meta_or_note, "status", None)
+        if note_status in (
+            PermanentStatus.HYPOTHESIS.value,
+            PermanentStatus.DEPRECATED.value,
+        ):
+            meta_dict["status"] = note_status
+            result["status"] = note_status
+
+        superseded_by = getattr(meta_or_note, "superseded_by", None)
+        if superseded_by:
+            meta_dict["superseded_by"] = superseded_by
+            result["superseded_by"] = superseded_by
+
+        deprecated_reason = getattr(meta_or_note, "deprecated_reason", None)
+        if deprecated_reason:
+            meta_dict["deprecated_reason"] = deprecated_reason
+            result["deprecated_reason"] = deprecated_reason
+
+        as_of = getattr(meta_or_note, "as_of", None)
+        if as_of:
+            meta_dict["as_of"] = as_of
+            result["as_of"] = as_of
+
+        return result
+
+    @staticmethod
     def _filter_archived_results(
         results: List[Dict[str, Any]],
         include_archived: bool,
         note_index: Any = None,
+        *,
+        include_deprecated: bool = False,
+        subtype: Optional[str] = None,
+        status: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """根据归档状态过滤搜索结果"""
-        if include_archived:
-            return results
-
+        """根据归档、过时、原型与状态条件过滤搜索结果，并富化永久笔记元数据（#259/#736）。"""
         if note_index is None:
             from .note_index import get_note_index
 
             idx = get_note_index()
         else:
             idx = note_index
+
         filtered = []
         for r in results:
             note_id = r.get("id") or r.get("note_id")
             if not note_id:
                 continue
             meta = HybridSearchEngine._lookup_note_meta(idx, note_id)
-            # 如果索引中不存在，保守保留；如果存在且已归档，则排除
-            if meta is not None and meta.archived:
+            if not HybridSearchEngine._meta_matches_filters(
+                meta,
+                include_archived=include_archived,
+                include_deprecated=include_deprecated,
+                subtype=subtype,
+                status=status,
+            ):
                 continue
-            filtered.append(r)
+            filtered.append(HybridSearchEngine._enrich_result_with_meta(r, meta))
         return filtered
+
+    @staticmethod
+    def _has_post_filter(
+        *,
+        include_archived: bool,
+        include_deprecated: bool,
+        subtype: Optional[str],
+        status: Optional[str],
+    ) -> bool:
+        """是否存在需要 over-fetch 补偿的后过滤条件。"""
+        status_norm = status.strip().lower() if isinstance(status, str) and status.strip() else None
+        effective_include_deprecated = (
+            include_deprecated or status_norm == PermanentStatus.DEPRECATED.value
+        )
+        return (
+            not include_archived
+            or not effective_include_deprecated
+            or bool(subtype)
+            or bool(status_norm)
+        )
 
     def search(
         self,
@@ -181,6 +306,9 @@ class HybridSearchEngine:
         note_type: Optional[str] = None,
         tags: Optional[List[str]] = None,
         include_archived: bool = False,
+        include_deprecated: bool = False,
+        subtype: Optional[str] = None,
+        status: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         执行搜索
@@ -192,6 +320,9 @@ class HybridSearchEngine:
             note_type: 笔记类型筛选
             tags: 标签筛选
             include_archived: 是否包含已归档笔记，默认排除
+            include_deprecated: 是否包含已过时永久笔记，默认排除（#736）
+            subtype: 永久笔记原型筛选（#736）
+            status: 永久笔记状态筛选（#736）
 
         Returns:
             搜索结果列表
@@ -199,15 +330,36 @@ class HybridSearchEngine:
         self.last_embed_warning = None
         if mode == SearchMode.SEMANTIC:
             return self._semantic_search(
-                query, top_k, note_type, tags, include_archived=include_archived
+                query,
+                top_k,
+                note_type,
+                tags,
+                include_archived=include_archived,
+                include_deprecated=include_deprecated,
+                subtype=subtype,
+                status=status,
             )
         elif mode == SearchMode.KEYWORD:
             return self._keyword_search(
-                query, top_k, note_type, tags, include_archived=include_archived
+                query,
+                top_k,
+                note_type,
+                tags,
+                include_archived=include_archived,
+                include_deprecated=include_deprecated,
+                subtype=subtype,
+                status=status,
             )
         else:  # HYBRID
             return self._hybrid_search(
-                query, top_k, note_type, tags, include_archived=include_archived
+                query,
+                top_k,
+                note_type,
+                tags,
+                include_archived=include_archived,
+                include_deprecated=include_deprecated,
+                subtype=subtype,
+                status=status,
             )
 
     def _semantic_search(
@@ -217,11 +369,20 @@ class HybridSearchEngine:
         note_type: Optional[str] = None,
         tags: Optional[List[str]] = None,
         include_archived: bool = False,
+        include_deprecated: bool = False,
+        subtype: Optional[str] = None,
+        status: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """纯语义搜索"""
         try:
-            # 默认排除归档时需要多取一些结果，过滤后再截断
-            search_k = top_k if include_archived else max(top_k * 5, 20)
+            has_filter = self._has_post_filter(
+                include_archived=include_archived,
+                include_deprecated=include_deprecated,
+                subtype=subtype,
+                status=status,
+            )
+            # 存在后过滤条件时需要多取一些结果，过滤后再截断
+            search_k = max(top_k * 5, 20) if has_filter else top_k
             results = self.vector_store.search(
                 query, top_k=search_k, note_type=note_type, tags=tags
             )
@@ -229,11 +390,16 @@ class HybridSearchEngine:
             for r in results:
                 r["search_mode"] = "semantic"
             filtered = self._filter_archived_results(
-                results, include_archived, note_index=self._get_note_index()
+                results,
+                include_archived,
+                note_index=self._get_note_index(),
+                include_deprecated=include_deprecated,
+                subtype=subtype,
+                status=status,
             )
 
-            # 高密度归档场景下，初次过滤结果可能不足 top_k，二次扩大检索回填
-            if not include_archived and len(filtered) < top_k:
+            # 高密度过滤场景下，初次过滤结果可能不足 top_k，二次扩大检索回填
+            if has_filter and len(filtered) < top_k:
                 search_k = max(top_k * 10, 50)
                 results = self.vector_store.search(
                     query, top_k=search_k, note_type=note_type, tags=tags
@@ -241,7 +407,12 @@ class HybridSearchEngine:
                 for r in results:
                     r["search_mode"] = "semantic"
                 filtered = self._filter_archived_results(
-                    results, include_archived, note_index=self._get_note_index()
+                    results,
+                    include_archived,
+                    note_index=self._get_note_index(),
+                    include_deprecated=include_deprecated,
+                    subtype=subtype,
+                    status=status,
                 )
 
             return filtered[:top_k]
@@ -264,23 +435,43 @@ class HybridSearchEngine:
         note_type: Optional[str] = None,
         tags: Optional[List[str]] = None,
         include_archived: bool = False,
+        include_deprecated: bool = False,
+        subtype: Optional[str] = None,
+        status: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """纯关键词搜索 (BM25)"""
         try:
-            # 请求更多结果以补偿标签/归档过滤后的数量损失（note_type 已在 BM25 层过滤）
-            if tags or not include_archived:
-                search_k = max(top_k * 5, 20)
-            else:
-                search_k = top_k
+            has_filter = bool(tags) or self._has_post_filter(
+                include_archived=include_archived,
+                include_deprecated=include_deprecated,
+                subtype=subtype,
+                status=status,
+            )
+            # 请求更多结果以补偿标签/归档/状态过滤后的数量损失（note_type 已在 BM25 层过滤）
+            search_k = max(top_k * 5, 20) if has_filter else top_k
             bm25_results = self.bm25_index.search(query, top_k=search_k, note_type=note_type)
 
-            results = self._build_keyword_results(bm25_results, tags, include_archived)
+            results = self._build_keyword_results(
+                bm25_results,
+                tags,
+                include_archived,
+                include_deprecated=include_deprecated,
+                subtype=subtype,
+                status=status,
+            )
 
-            # 高密度归档场景下，初次过滤结果可能不足 top_k，二次扩大检索回填
-            if not include_archived and len(results) < top_k:
+            # 高密度过滤场景下，初次过滤结果可能不足 top_k，二次扩大检索回填
+            if has_filter and len(results) < top_k:
                 search_k = max(top_k * 10, 50)
                 bm25_results = self.bm25_index.search(query, top_k=search_k, note_type=note_type)
-                results = self._build_keyword_results(bm25_results, tags, include_archived)
+                results = self._build_keyword_results(
+                    bm25_results,
+                    tags,
+                    include_archived,
+                    include_deprecated=include_deprecated,
+                    subtype=subtype,
+                    status=status,
+                )
 
             return results[:top_k]
         except Exception as e:
@@ -303,33 +494,40 @@ class HybridSearchEngine:
         bm25_results: List[Dict[str, Any]],
         tags: Optional[List[str]] = None,
         include_archived: bool = False,
+        include_deprecated: bool = False,
+        subtype: Optional[str] = None,
+        status: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """将 BM25 搜索结果转换为统一格式并过滤归档/标签"""
+        """将 BM25 搜索结果转换为统一格式并过滤归档/过时/原型/状态/标签"""
         results = []
         for r in bm25_results:
             note = self._load_note(r["note_id"])
             if note:
-                # 默认排除归档笔记
-                if not include_archived and note.archived:
+                if not self._meta_matches_filters(
+                    note,
+                    include_archived=include_archived,
+                    include_deprecated=include_deprecated,
+                    subtype=subtype,
+                    status=status,
+                ):
                     continue
                 # 如果有标签筛选，检查是否匹配所有标签
                 if tags and not all(t in note.tags for t in tags):
                     continue
-                results.append(
-                    {
-                        "id": r["note_id"],
-                        "document": (
-                            note.content[:300] + "..." if len(note.content) > 300 else note.content
-                        ),
-                        "metadata": {
-                            "title": note.title,
-                            "type": note.type.value,
-                            "tags": ",".join(note.tags),
-                        },
-                        "score": r["score"],
-                        "search_mode": "keyword",
-                    }
-                )
+                item = {
+                    "id": r["note_id"],
+                    "document": (
+                        note.content[:300] + "..." if len(note.content) > 300 else note.content
+                    ),
+                    "metadata": {
+                        "title": note.title,
+                        "type": note.type.value,
+                        "tags": ",".join(note.tags),
+                    },
+                    "score": r["score"],
+                    "search_mode": "keyword",
+                }
+                results.append(self._enrich_result_with_meta(item, note))
         return results
 
     def _hybrid_search_with_k(
@@ -340,6 +538,9 @@ class HybridSearchEngine:
         note_type: Optional[str] = None,
         tags: Optional[List[str]] = None,
         include_archived: bool = False,
+        include_deprecated: bool = False,
+        subtype: Optional[str] = None,
+        status: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """使用指定 search_k 执行一次混合搜索（RRF 融合）"""
         semantic_results = []
@@ -367,15 +568,27 @@ class HybridSearchEngine:
         except Exception as e:
             logger.warning(f"BM25 search failed in hybrid mode: {e}")
 
-        # 对 BM25 结果做 tags / 归档过滤
+        has_bm25_filter = bool(tags) or self._has_post_filter(
+            include_archived=include_archived,
+            include_deprecated=include_deprecated,
+            subtype=subtype,
+            status=status,
+        )
+        # 对 BM25 结果做 tags / 归档 / 状态 / 原型过滤
         bm25_notes_cache: Dict[str, Any] = {}
-        if bm25_results and (tags or not include_archived):
+        if bm25_results and has_bm25_filter:
             filtered = []
             for r in bm25_results:
                 note = self._load_note(r["note_id"])
                 if note:
                     bm25_notes_cache[r["note_id"]] = note
-                    if not include_archived and note.archived:
+                    if not self._meta_matches_filters(
+                        note,
+                        include_archived=include_archived,
+                        include_deprecated=include_deprecated,
+                        subtype=subtype,
+                        status=status,
+                    ):
                         continue
                     if tags and not all(t in note.tags for t in tags):
                         continue
@@ -387,11 +600,23 @@ class HybridSearchEngine:
             return []
         elif not semantic_results:
             return self._keyword_search(
-                query, top_k, note_type, tags, include_archived=include_archived
+                query,
+                top_k,
+                note_type,
+                tags,
+                include_archived=include_archived,
+                include_deprecated=include_deprecated,
+                subtype=subtype,
+                status=status,
             )
         elif not bm25_results:
             filtered = self._filter_archived_results(
-                semantic_results, include_archived, note_index=self._get_note_index()
+                semantic_results,
+                include_archived,
+                note_index=self._get_note_index(),
+                include_deprecated=include_deprecated,
+                subtype=subtype,
+                status=status,
             )
             for r in filtered[:top_k]:
                 r["search_mode"] = "semantic"
@@ -433,19 +658,27 @@ class HybridSearchEngine:
                             },
                         }
 
-        # 排序并过滤归档后返回 top_k
+        # 排序并按归档/过时/原型/状态过滤后返回 top_k
         sorted_ids = sorted(fused_scores.keys(), key=lambda x: fused_scores[x], reverse=True)
 
         idx = self._get_note_index()
         results = []
         for note_id in sorted_ids:
-            if not include_archived:
-                meta = self._lookup_note_meta(idx, note_id)
-                if meta is not None and meta.archived:
-                    continue
+            meta = self._lookup_note_meta(idx, note_id)
+            if meta is None and note_id in bm25_notes_cache:
+                meta = bm25_notes_cache[note_id]
+            if not self._meta_matches_filters(
+                meta,
+                include_archived=include_archived,
+                include_deprecated=include_deprecated,
+                subtype=subtype,
+                status=status,
+            ):
+                continue
             data = result_data.get(note_id, {})
             data["score"] = fused_scores[note_id]
             data["search_mode"] = "hybrid"
+            self._enrich_result_with_meta(data, meta)
             results.append(data)
             if len(results) >= top_k:
                 break
@@ -459,27 +692,60 @@ class HybridSearchEngine:
         note_type: Optional[str] = None,
         tags: Optional[List[str]] = None,
         include_archived: bool = False,
+        include_deprecated: bool = False,
+        subtype: Optional[str] = None,
+        status: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         混合搜索：RRF 融合
 
         公式: score = Σ 1 / (k + rank)
         """
-        if include_archived:
+        has_filter = self._has_post_filter(
+            include_archived=include_archived,
+            include_deprecated=include_deprecated,
+            subtype=subtype,
+            status=status,
+        )
+        if not has_filter:
             search_k = max(top_k * 2, 10)
             return self._hybrid_search_with_k(
-                query, top_k, search_k, note_type, tags, include_archived
+                query,
+                top_k,
+                search_k,
+                note_type,
+                tags,
+                include_archived,
+                include_deprecated=include_deprecated,
+                subtype=subtype,
+                status=status,
             )
 
-        # 默认排除归档时，先按 5 倍 over-fetch；结果不足则二次扩大到 10 倍
+        # 存在后过滤条件时，先按 5 倍 over-fetch；结果不足则二次扩大到 10 倍
         search_k = max(top_k * 5, 20)
         results = self._hybrid_search_with_k(
-            query, top_k, search_k, note_type, tags, include_archived
+            query,
+            top_k,
+            search_k,
+            note_type,
+            tags,
+            include_archived,
+            include_deprecated=include_deprecated,
+            subtype=subtype,
+            status=status,
         )
         if len(results) < top_k:
             search_k = max(top_k * 10, 50)
             results = self._hybrid_search_with_k(
-                query, top_k, search_k, note_type, tags, include_archived
+                query,
+                top_k,
+                search_k,
+                note_type,
+                tags,
+                include_archived,
+                include_deprecated=include_deprecated,
+                subtype=subtype,
+                status=status,
             )
         return results
 
@@ -493,11 +759,15 @@ class HybridSearchEngine:
         try:
             from . import note as note_module
 
-            # 重建时包含归档笔记且不设硬上限（#563），搜索时再通过归档状态过滤
+            # 重建时包含归档与过时笔记且不设硬上限（#563/#736），搜索时再通过状态过滤
             if self._cfg is not None:
-                notes = note_module.list_notes(limit=None, cfg=self._cfg, include_archived=True)
+                notes = note_module.list_notes(
+                    limit=None, cfg=self._cfg, include_archived=True, include_deprecated=True
+                )
             else:
-                notes = note_module.list_notes(limit=None, include_archived=True)
+                notes = note_module.list_notes(
+                    limit=None, include_archived=True, include_deprecated=True
+                )
             return self.bm25_index.rebuild_from_notes(notes)
         except Exception as e:
             logger.error(f"Failed to rebuild BM25 index: {e}")
