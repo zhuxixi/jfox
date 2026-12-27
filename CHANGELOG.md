@@ -2,6 +2,29 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
+## [1.24.0] - 2026-12-27
+
+### Features
+
+- **moc**: replace global threshold graph with mutual-kNN and tunable Louvain resolution (#710) (#713)
+- **skill**: enable confidence-driven auto-write gate by default (#709) (#711)
+- **skill**: add jfox-split skill for KB splitting and L0+L1 MOC refactoring (#701) (#706)
+
+### Fixes
+
+- **daemon**: heal ChromaDB "Error finding id" stale handle via close-before-open reopen (#724) (#727)
+- **vector-store**: close ChromaDB handles on reset/teardown and capture pytest ERROR in nightly (#683) (#707)
+
+### Performance
+
+- **moc**: address PR #713 CR advisories on chunked kNN, CLI options, and docs (#716) (#726)
+
+### Changes
+
+- **skill**: address #709 CR advisories on rollback and MOC guard (#712) (#715)
+
+[1.24.0]: https://github.com/zhuxixi/jfox/compare/v1.23.0...v1.24.0
+
 ## [1.23.0] - 2026-12-25
 
 ### Features
