@@ -21,7 +21,13 @@ def test_similarity_config_defaults_to_none_for_dimension_calibration():
     assert cfg.pass_below is None
     assert cfg.gray_below is None
     assert cfg.overrides == {}
-    assert cfg.to_dict() == {"pass_below": None, "gray_below": None, "overrides": {}}
+    assert cfg.model_overrides == {}
+    assert cfg.to_dict() == {
+        "pass_below": None,
+        "gray_below": None,
+        "overrides": {},
+        "model_overrides": {},
+    }
 
 
 def test_similarity_config_roundtrip_and_sorted_overrides():
@@ -105,3 +111,27 @@ def test_global_config_roundtrip_and_unknown_keys_preserved(tmp_path):
 def test_legacy_global_config_without_similarity_section_loads_cleanly():
     gc = GlobalConfig.from_dict({"default": "default", "knowledge_bases": {}})
     assert gc.similarity == SimilarityConfig()
+
+
+def test_similarity_config_model_overrides_roundtrip_and_sanitization():
+    cfg = SimilarityConfig.from_dict(
+        {
+            "model_overrides": {
+                "Qwen/Qwen3-Embedding-0.6B": {"pass_below": 35, "gray_below": 88},
+                "BAAI/bge-m3": {"pass_below": 45},
+                "bad_inverted": {"pass_below": 90, "gray_below": 80},
+                "  ": {"pass_below": 25},
+                "bad_type": "strict",
+            }
+        }
+    )
+    assert list(cfg.model_overrides.keys()) == [
+        "Qwen/Qwen3-Embedding-0.6B",
+        "BAAI/bge-m3",
+    ]
+    serialized = cfg.to_dict()
+    assert list(serialized["model_overrides"].keys()) == [
+        "BAAI/bge-m3",
+        "Qwen/Qwen3-Embedding-0.6B",
+    ]
+    assert SimilarityConfig.from_dict(serialized) == cfg

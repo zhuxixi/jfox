@@ -14,10 +14,13 @@ def test_payload_fields_and_none_state():
         "last_repair",
         "last_repair_repaired",
         "last_repair_removed",
+        "model_fingerprint",
     }
     assert payload["vector_store"] is vs
     assert payload["bm25_indexed"] == 4
     assert payload["last_rebuild"] is None
+    assert payload["model_fingerprint"]["indexed_model"] == "unknown"
+    assert payload["model_fingerprint"]["status"] == "runtime_unknown"
 
 
 def test_payload_with_state():

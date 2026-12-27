@@ -312,11 +312,11 @@ class Indexer:
                 try:
                     note = NoteManager.load_note(note_file)
                     if note:
-                        self.vector_store.add_or_update_note(note)
-                        indexed += 1
+                        if self.vector_store.add_or_update_note(note):
+                            indexed += 1
 
-                        if self._handler:
-                            self._handler.stats.total_indexed += 1
+                            if self._handler:
+                                self._handler.stats.total_indexed += 1
 
                     progress.update(task, advance=1)
 

@@ -539,6 +539,29 @@ def execute_mount_sync(
             warnings=warnings,
         )
 
+        # #718 B3：force_full 全量同步且扫描健康时先重置旧向量集合，确保同/跨维度换模型可迁移重建。
+        # 防崩溃静默丢索引：reset_collection() 清空向量前先把全部待写文件落盘为 semantic_pending
+        # 检查点；若中途被 Ctrl-C/进程崩溃打断，下一次增量同步（含 daemon auto-sync）会自动补回全部向量。
+        if force_full and semantic_enabled and vector_store is not None and not scan_errors:
+            reset_fn = getattr(vector_store, "reset_collection", None)
+            if callable(reset_fn):
+                checkpoint_pending = sorted(pending_set | set(plan.to_upsert))
+                if prev_state is not None and checkpoint_pending:
+                    checkpoint_state = MountState(
+                        last_commit=prev_state.last_commit,
+                        filter_signature=prev_state.filter_signature,
+                        files=dict(prev_files),
+                        semantic_pending=checkpoint_pending,
+                        last_synced=prev_state.last_synced,
+                    )
+                    if not save_mount_state(cfg.zk_dir, checkpoint_state):
+                        report.errors.append(
+                            "failed to persist pre-reset checkpoint to mount_state.json; "
+                            "aborted full vector reset"
+                        )
+                        return report
+                reset_fn()
+
         new_files: Dict[str, TrackedFile] = dict(prev_files)
 
         # 1. 处理纯重命名（R100）：零向量重算，更新路径映射与向量元数据 filepath
@@ -582,6 +605,7 @@ def execute_mount_sync(
         # 3. 加载待新增/修改的笔记，计算新 sha256；若同路径 note_id 变了则把旧 ID 也加入删除清单
         bm25_batch: List[Tuple[str, str, Optional[str]]] = []
         upserted_rel_paths: List[str] = []
+        vector_written = 0
         for rel_path in plan.to_upsert:
             abs_path = source_dir / rel_path
             if not abs_path.is_file():
@@ -612,7 +636,18 @@ def execute_mount_sync(
                     ok = vector_store.add_or_update_note(note)
                     if ok:
                         vector_ok = True
+                        vector_written += 1
                     else:
+                        dim_warn = getattr(vector_store, "last_dimension_warning", None)
+                        if isinstance(dim_warn, str) and dim_warn:
+                            if dim_warn not in report.warnings:
+                                report.warnings.append(dim_warn)
+                            ro_hint = (
+                                f"若为只读挂载库切换模型，请执行 `jfox mount sync --full {entry.name}` "
+                                "重建本地挂载索引。"
+                            )
+                            if ro_hint not in report.warnings:
+                                report.warnings.append(ro_hint)
                         report.errors.append(f"vector upsert rejected: {rel_path}")
                 except Exception as exc:  # noqa: BLE001
                     from ..embedding_backend import EmbedDependencyMissingError
@@ -699,6 +734,51 @@ def execute_mount_sync(
         )
         if not save_mount_state(cfg.zk_dir, new_state):
             report.errors.append("failed to persist mount_state.json")
+
+        # #718：首次或全量挂载同步成功完成语义索引时，落盘当前模型指纹至挂载缓存 .zk/index_state.json
+        if (
+            plan.strategy in ("initial_scan", "forced_full")
+            and semantic_enabled
+            and not report.semantic_skipped
+            and not report.errors
+        ):
+            try:
+                from ..embedding_backend import (
+                    EmbeddingBackend,
+                    get_backend,
+                    resolve_runtime_identity_from_backend,
+                )
+                from ..index_state import (
+                    IndexFingerprint,
+                    extract_index_fingerprint,
+                    load_index_state,
+                    merge_fingerprint_state,
+                    save_index_state,
+                )
+
+                existing_state = load_index_state(cfg)
+                if vector_written > 0:
+                    backend_obj = get_backend()
+                    runtime = resolve_runtime_identity_from_backend(backend_obj)
+                    runtime_verified = (
+                        runtime.source in ("daemon", "local")
+                        if isinstance(backend_obj, EmbeddingBackend)
+                        else True
+                    )
+                    fp = runtime.to_index_fingerprint()
+                    if runtime_verified and fp.has_model_identity():
+                        save_index_state(merge_fingerprint_state(existing_state, fp), cfg)
+                elif (
+                    force_full
+                    and existing_state is not None
+                    and not extract_index_fingerprint(existing_state).is_empty()
+                ):
+                    # force_full 重置了空集合：清理已失效的旧指纹键，不伪造未加载模型指纹
+                    save_index_state(
+                        merge_fingerprint_state(existing_state, IndexFingerprint()), cfg
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Mount sync 写入模型指纹失败（已忽略）: %s", exc)
 
         return report
     finally:

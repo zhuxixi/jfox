@@ -580,32 +580,63 @@ class PromptJudgeConfig:
         )
 
 
+def _sanitize_unit_threshold(val: Any) -> Optional[float]:
+    """清洗 [0.0, 1.0] 内的有限浮点阈值（拒绝 bool/NaN/Inf/非数值）。"""
+    if (
+        val is None
+        or isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or math.isnan(val)
+        or math.isinf(val)
+    ):
+        return None
+    return max(0.0, min(1.0, float(val)))
+
+
 @dataclass
 class NoteAddConfig:
-    """jfox add 落库防重配置（#383：permanent 双通道查重）"""
+    """jfox add 落库防重配置（#383 / #718：permanent 双通道查重 + 按模型阈值覆写）"""
 
     dedup_enabled: bool = True  # 总开关；False 时 add 完全跳过防重
     title_dedup: bool = True  # 标题通道：非 archived 同标题（大小写不敏感）拦截
     embedding_dedup: bool = True  # 正文通道：仅 embedding daemon 可用时生效
     dedup_threshold: float = 0.95  # 近逐字级（add 是二值拒绝，严于 gem_synth 的 0.88）
+    model_dedup_thresholds: Dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         # 同 GemSynthesisConfig 的 sanitize：非法值回默认，合法值钳到 [0, 1]
         # （NaN 与任何数比较返回 False → cosine >= NaN 永假 → dedup 永不触发，必须挡）
-        val = self.dedup_threshold
-        if (
-            val is None
-            or isinstance(val, bool)
-            or not isinstance(val, (int, float))
-            or math.isnan(val)
-            or math.isinf(val)
-        ):
-            self.dedup_threshold = 0.95
+        sanitized = _sanitize_unit_threshold(self.dedup_threshold)
+        self.dedup_threshold = 0.95 if sanitized is None else sanitized
+
+        if not isinstance(self.model_dedup_thresholds, dict):
+            self.model_dedup_thresholds = {}
         else:
-            self.dedup_threshold = max(0.0, min(1.0, float(val)))
+            cleaned: Dict[str, float] = {}
+            for model_key, raw_th in self.model_dedup_thresholds.items():
+                if not isinstance(model_key, str) or not model_key.strip():
+                    continue
+                th = _sanitize_unit_threshold(raw_th)
+                if th is not None:
+                    cleaned[model_key.strip()] = th
+            self.model_dedup_thresholds = cleaned
+
+    def resolve_dedup_threshold(self, model_name: Optional[str] = None) -> float:
+        """按活跃模型名解析生效防重阈值（命中按模型覆写优先，否则回落全局 dedup_threshold）。"""
+        if isinstance(model_name, str) and model_name.strip():
+            override = self.model_dedup_thresholds.get(model_name.strip())
+            if override is not None:
+                return override
+        return self.dedup_threshold
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return {
+            "dedup_enabled": self.dedup_enabled,
+            "title_dedup": self.title_dedup,
+            "embedding_dedup": self.embedding_dedup,
+            "dedup_threshold": self.dedup_threshold,
+            "model_dedup_thresholds": dict(sorted(self.model_dedup_thresholds.items())),
+        }
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "NoteAddConfig":
@@ -613,12 +644,14 @@ class NoteAddConfig:
         # 上层 _load 的宽 except 会重建默认 GlobalConfig，有清空注册表的风险
         if not isinstance(data, dict):
             return cls()
+        raw_models = data.get("model_dedup_thresholds")
         # 只取已知键，忽略多余键（向前兼容）
         return cls(
             dedup_enabled=data.get("dedup_enabled", True),
             title_dedup=data.get("title_dedup", True),
             embedding_dedup=data.get("embedding_dedup", True),
             dedup_threshold=data.get("dedup_threshold", 0.95),
+            model_dedup_thresholds=raw_models if isinstance(raw_models, dict) else {},
         )
 
 
@@ -1007,16 +1040,35 @@ class SimilarityPolicyOverride:
         )
 
 
+def _clean_similarity_override_map(raw: Any) -> Dict[str, SimilarityPolicyOverride]:
+    """清洗按库或按模型的 similarity 覆写映射，丢弃空键与畸形项（#714 / #718）。"""
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: Dict[str, SimilarityPolicyOverride] = {}
+    for key, ov in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            continue
+        parsed = (
+            ov
+            if isinstance(ov, SimilarityPolicyOverride)
+            else SimilarityPolicyOverride.from_dict(ov)
+        )
+        if not parsed.is_empty():
+            cleaned[key.strip()] = parsed
+    return cleaned
+
+
 @dataclass
 class SimilarityConfig:
-    """jfox similarity S2 分位判重策略配置（#714，默认全 None 走按维度内置校准值）。
+    """jfox similarity S2 分位判重策略配置（#714 / #718，默认全 None 走按维度内置校准值）。
 
-    优先级：CLI --pass-below/--gray-below > overrides[kb] > 全局 pass_below/gray_below > 维度内置校准默认。
+    优先级：CLI --pass-below/--gray-below > overrides[kb] > model_overrides[model] > 全局 pass_below/gray_below > 维度内置校准默认。
     """
 
     pass_below: Optional[int] = None
     gray_below: Optional[int] = None
     overrides: Dict[str, SimilarityPolicyOverride] = field(default_factory=dict)
+    model_overrides: Dict[str, SimilarityPolicyOverride] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.pass_below = _parse_optional_percentile(self.pass_below, low=0, high=99)
@@ -1034,27 +1086,15 @@ class SimilarityConfig:
             )
             self.pass_below = None
             self.gray_below = None
-        if not isinstance(self.overrides, dict):
-            self.overrides = {}
-        else:
-            cleaned: Dict[str, SimilarityPolicyOverride] = {}
-            for kb_name, ov in self.overrides.items():
-                if not isinstance(kb_name, str) or not kb_name.strip():
-                    continue
-                parsed = (
-                    ov
-                    if isinstance(ov, SimilarityPolicyOverride)
-                    else SimilarityPolicyOverride.from_dict(ov)
-                )
-                if not parsed.is_empty():
-                    cleaned[kb_name.strip()] = parsed
-            self.overrides = cleaned
+        self.overrides = _clean_similarity_override_map(self.overrides)
+        self.model_overrides = _clean_similarity_override_map(self.model_overrides)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "pass_below": self.pass_below,
             "gray_below": self.gray_below,
             "overrides": {k: v.to_dict() for k, v in sorted(self.overrides.items())},
+            "model_overrides": {k: v.to_dict() for k, v in sorted(self.model_overrides.items())},
         }
 
     @classmethod
@@ -1062,18 +1102,11 @@ class SimilarityConfig:
         # 非 dict 值安全回默认，绝不因手改脏配置导致清空注册表（#481）
         if not isinstance(data, dict):
             return cls()
-        raw_overrides = data.get("overrides")
-        overrides: Dict[str, SimilarityPolicyOverride] = {}
-        if isinstance(raw_overrides, dict):
-            for kb_name, ov in raw_overrides.items():
-                if isinstance(kb_name, str) and kb_name.strip():
-                    parsed = SimilarityPolicyOverride.from_dict(ov)
-                    if not parsed.is_empty():
-                        overrides[kb_name.strip()] = parsed
         return cls(
             pass_below=data.get("pass_below"),
             gray_below=data.get("gray_below"),
-            overrides=overrides,
+            overrides=_clean_similarity_override_map(data.get("overrides")),
+            model_overrides=_clean_similarity_override_map(data.get("model_overrides")),
         )
 
 
