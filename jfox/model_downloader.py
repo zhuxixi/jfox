@@ -169,6 +169,52 @@ def has_valid_model_weights(model_dir: Path) -> bool:
     return False
 
 
+def has_complete_sbert_modules(model_dir: Path) -> bool:
+    """检查模型目录是否包含完整有效的 SBERT modules.json 及全部引用的子模块文件（#731）。
+
+    校验：
+    - ``modules.json`` 存在且可通过 ``parse_sbert_modules`` 安全解析；
+    - 所有 ``Pooling`` 子目录含 ``config.json``；
+    - 所有 ``Dense`` 子目录含 ``config.json`` 及非空权重文件；
+    - ``Normalize`` 无需额外文件。
+    """
+    if not model_dir.is_dir():
+        return False
+    modules_path = model_dir / _SBERT_MODULES_FILE
+    if not modules_path.is_file():
+        return False
+    try:
+        modules_data = json.loads(modules_path.read_text(encoding="utf-8"))
+        submodules = parse_sbert_modules(modules_data)
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        return False
+
+    for sub_path, mod_type in submodules:
+        if mod_type.endswith(".Normalize"):
+            continue
+        sub_dir = model_dir / sub_path
+        if mod_type.endswith(".Pooling"):
+            if not (sub_dir / "config.json").is_file():
+                return False
+        elif mod_type.endswith(".Dense"):
+            if not (sub_dir / "config.json").is_file():
+                return False
+            has_dense_weight = False
+            for weight_name in _WEIGHT_FILE_CANDIDATES:
+                weight_path = sub_dir / weight_name
+                try:
+                    if weight_path.is_file() and weight_path.stat().st_size > 0:
+                        has_dense_weight = True
+                        break
+                except OSError:
+                    continue
+            if not has_dense_weight:
+                return False
+        else:
+            return False
+    return True
+
+
 def _resolve_hf_hub_cache_dir(hub_cache: Optional[Path] = None) -> Path:
     """解析 HuggingFace Hub 缓存目录（不强制要求已安装 huggingface_hub）。"""
     if hub_cache is not None:
@@ -216,6 +262,9 @@ def find_hf_hub_snapshot_dir(model_name: str, hub_cache: Optional[Path] = None) 
     except OSError:
         return None
 
+    for d in subdirs:
+        if has_valid_model_weights(d) and has_complete_sbert_modules(d):
+            return d
     for d in subdirs:
         if has_valid_model_weights(d):
             return d
@@ -498,6 +547,41 @@ class ModelDownloader:
             for d in created_dirs:
                 shutil.rmtree(d, ignore_errors=True)
             return False
+
+    def repair_local_sbert_modules(self) -> bool:
+        """为已有权重但缺完整 SBERT modules.json 的遗留本地目录尽力原子补齐子模块文件（#731）。
+
+        按 ModelScope HTTP -> curl 顺序尝试补齐；失败由 ``_download_sbert_modules_local``
+        原子回滚，不破坏既有权重与 ``config.json``。
+        """
+        local_path = self._get_local_model_path()
+        if not (
+            local_path.is_dir()
+            and has_valid_model_weights(local_path)
+            and (local_path / "config.json").is_file()
+        ):
+            return False
+        if has_complete_sbert_modules(local_path):
+            return True
+
+        mirror = os.environ.get("JFOX_MODEL_MIRROR", _DEFAULT_MIRROR).rstrip("/")
+        if self._download_sbert_modules_local(
+            local_path,
+            lambda remote_name, target_path: self._download_modelscope_file_http(
+                mirror, local_path, remote_name, dest_override=target_path
+            ),
+        ):
+            return has_complete_sbert_modules(local_path)
+
+        if shutil.which("curl") and self._download_sbert_modules_local(
+            local_path,
+            lambda remote_name, target_path: self._download_modelscope_file_curl(
+                mirror, local_path, remote_name, dest_override=target_path
+            ),
+        ):
+            return has_complete_sbert_modules(local_path)
+
+        return False
 
     def _download_modelscope_file_http(
         self, mirror: str, local_path: Path, filename: str, dest_override: Optional[Path] = None
