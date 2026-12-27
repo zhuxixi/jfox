@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any, NoReturn, Optional
 
@@ -11,7 +10,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from .config import ZKConfig, config, use_kb
+from .config import ZKConfig, config, current_kb_name, use_kb
 
 similarity_app = typer.Typer(
     name="similarity",
@@ -38,28 +37,6 @@ def _current_similarity_config() -> Optional[Any]:
         return mgr.get_similarity_config()
     except Exception:
         return None
-
-
-def _resolve_active_kb_name(explicit_kb: Optional[str], cfg: ZKConfig) -> str:
-    """按 --kb > JFOX_KB > 注册表路径反查 > base_dir.name 顺序解析逻辑 KB 名。"""
-    if explicit_kb and explicit_kb.strip():
-        return explicit_kb.strip()
-    env_kb = os.environ.get("JFOX_KB", "").strip()
-    if env_kb:
-        return env_kb
-    try:
-        from .global_config import get_global_config_manager
-
-        target = cfg.base_dir.expanduser().resolve()
-        for entry in get_global_config_manager().list_knowledge_bases():
-            try:
-                if Path(entry.path).expanduser().resolve() == target:
-                    return entry.name
-            except OSError:
-                continue
-    except Exception:
-        pass
-    return cfg.base_dir.name
 
 
 def _fail(message: str, output_format: str) -> NoReturn:
@@ -89,7 +66,7 @@ def stats_cmd(
     try:
         with use_kb(kb):
             cfg = _current_config()
-            kb_name = _resolve_active_kb_name(kb, cfg)
+            kb_name = kb.strip() if kb and kb.strip() else current_kb_name()
             policy_config = _current_similarity_config()
             from .similarity import (
                 MIN_BASELINE_NOTES,
@@ -207,7 +184,7 @@ def check_cmd(
     try:
         with use_kb(kb):
             cfg = _current_config()
-            kb_name = _resolve_active_kb_name(kb, cfg)
+            kb_name = kb.strip() if kb and kb.strip() else current_kb_name()
             policy_config = _current_similarity_config()
             from .similarity import check_candidate
 

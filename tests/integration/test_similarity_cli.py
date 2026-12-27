@@ -76,6 +76,7 @@ def _patch_common(
     recs = records if records is not None else _records()
     base = (baseline if baseline is not None else _baseline()) if with_baseline else None
     monkeypatch.setattr("jfox.similarity_cli._current_config", lambda: cfg)
+    monkeypatch.setattr("jfox.similarity_cli.current_kb_name", lambda: cfg.base_dir.name)
     monkeypatch.setattr("jfox.similarity_cli._current_similarity_config", lambda: policy_config)
     monkeypatch.setattr("jfox.similarity.load_live_records", lambda cfg: recs)
     monkeypatch.setattr(
@@ -245,9 +246,14 @@ def test_check_rejects_single_sided_invalid_cli_against_dimension_default(monkey
     assert "pass_below" in payload["error"] or "pass-below" in payload["error"]
 
 
-def test_resolve_active_kb_name_precedence(monkeypatch, tmp_path):
+def test_cli_reuses_canonical_current_kb_name_for_kb_override(monkeypatch, tmp_path):
+    """similarity_cli must reuse config.current_kb_name() (registry lookup > JFOX_KB > basename)."""
+    import jfox.similarity_cli as sim_cli
+    from jfox.config import config as global_cfg
     from jfox.global_config import GlobalConfigManager
-    from jfox.similarity_cli import _resolve_active_kb_name
+    from jfox.kb_manager import KnowledgeBaseManager
+
+    assert not hasattr(sim_cli, "_resolve_active_kb_name")
 
     custom_dir = tmp_path / "physical_folder_name"
     custom_dir.mkdir()
@@ -255,21 +261,33 @@ def test_resolve_active_kb_name_precedence(monkeypatch, tmp_path):
 
     mgr = GlobalConfigManager(config_path=tmp_path / "zk_config.json")
     mgr.add_knowledge_base("work", custom_dir, "Work KB")
-    monkeypatch.setattr("jfox.global_config.get_global_config_manager", lambda: mgr)
-    monkeypatch.delenv("JFOX_KB", raising=False)
+    kb_mgr = KnowledgeBaseManager(config_manager=mgr)
 
-    # 1. Explicit --kb wins
-    assert _resolve_active_kb_name("explicit", cfg) == "explicit"
-    # 2. JFOX_KB env wins over registry lookup
-    monkeypatch.setenv("JFOX_KB", "env_kb")
-    assert _resolve_active_kb_name(None, cfg) == "env_kb"
-    # 3. Registry reverse-lookup maps physical folder to logical KB name "work"
+    monkeypatch.setattr("jfox.kb_manager.get_kb_manager", lambda: kb_mgr)
+    monkeypatch.setattr(global_cfg, "base_dir", custom_dir)
+    monkeypatch.setattr("jfox.similarity_cli._current_config", lambda: cfg)
+    monkeypatch.setattr(
+        "jfox.similarity_cli._current_similarity_config",
+        lambda: SimilarityConfig(
+            pass_below=35,
+            overrides={"work": SimilarityPolicyOverride(pass_below=28)},
+        ),
+    )
+    monkeypatch.setattr("jfox.similarity.load_live_records", lambda c: _records_1024())
+    monkeypatch.setattr("jfox.similarity.compute_baseline", lambda c, **kwargs: _baseline_1024())
+
+    # Even with JFOX_KB set to another name, canonical current_kb_name() resolves active base_dir
+    # against the KB registry first -> "work" (not JFOX_KB, not folder basename).
+    monkeypatch.setenv("JFOX_KB", "unrelated_env_kb")
+    assert sim_cli.current_kb_name() == "work"
+
     monkeypatch.delenv("JFOX_KB", raising=False)
-    assert _resolve_active_kb_name(None, cfg) == "work"
-    # 4. Unregistered dir falls back to directory basename
-    other = tmp_path / "unregistered_kb"
-    other.mkdir()
-    assert _resolve_active_kb_name(None, _cfg(other)) == "unregistered_kb"
+    stats_res = runner.invoke(app, ["similarity", "stats", "--json"])
+    assert stats_res.exit_code == 0, stats_res.output
+    payload = json.loads(stats_res.output)
+    assert payload["kb"] == "work"
+    assert payload["policy"] == {"pass_below": 28, "gray_below": 90}
+    assert payload["policy_source"] == "kb_config"
 
 
 def test_stats_unavailable_when_baseline_missing(monkeypatch, tmp_path):
