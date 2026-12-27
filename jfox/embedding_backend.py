@@ -84,6 +84,10 @@ class EmbedDependencyMissingError(RuntimeError):
     """本地语义组件缺失且无可用 daemon（#519）。message 含安装提示。"""
 
 
+class ModelNotCachedError(RuntimeError):
+    """离线模式下未命中本地或 HF Hub 完整模型缓存（#719）。"""
+
+
 def format_embed_hint(context: str = "") -> str:
     """拼装统一安装提示文案（纯函数）。context 为场景前缀，如 '语义检索'。"""
     prefix = context if context else "该操作"
@@ -233,6 +237,8 @@ class EmbeddingBackend:
         *,
         profile: Optional[ModelProfile] = None,
         allow_remote_code: bool = False,
+        use_daemon: bool = True,
+        offline: bool = False,
     ):
         self.model_name = model_name  # None/"auto" 表示由 device 自动决定
         # 固化初始配置模型名（不被 load() 的 device 自动推断原地覆盖，供漂移检测使用 #718 B4）
@@ -240,12 +246,17 @@ class EmbeddingBackend:
         self.device = device
         self._explicit_profile = profile
         self._allow_remote_code = allow_remote_code
+        self._allow_daemon = bool(use_daemon)
+        self._offline = bool(offline)
         self._resolved_profile: Optional[ModelProfile] = None
         self.model = None
         self._daemon_client = None  # 延迟初始化
         self._use_daemon: Optional[bool] = None  # None=未检测
         self._resolved_device: Optional[str] = None  # 实际解析后的设备
         self._resolved_dim: Optional[int] = None  # 实际嵌入维度
+        self._loaded_dtype: Optional[str] = None  # 实际加载权重精度（#719）
+        self._loaded_max_seq_length: Optional[int] = None  # 实际模型上下文长度（#719）
+        self._loaded_probe_dir: Optional[Path] = None  # 实际命中模型目录（#719）
         self.last_daemon_drift_warning: Optional[str] = None
         self._drift_warned_message: Optional[str] = None
 
@@ -389,8 +400,8 @@ class EmbeddingBackend:
         if self._use_daemon is not None:
             return self._use_daemon
 
-        # daemon 进程内不应连接自己
-        if os.environ.get("JFOX_DAEMON_PROCESS"):
+        # 显式禁连 daemon（如 #719 隔离评测 worker）或 daemon 进程内不应连接自己
+        if not self._allow_daemon or os.environ.get("JFOX_DAEMON_PROCESS"):
             self._use_daemon = False
             return False
 
@@ -507,13 +518,32 @@ class EmbeddingBackend:
             except ImportError as exc:  # #519 轻量化安装：本地语义组件缺失
                 raise EmbedDependencyMissingError(format_embed_hint("加载本地嵌入模型")) from exc
 
-            from .model_downloader import ModelDownloader, find_hf_hub_snapshot_dir
+            from .model_downloader import (
+                ModelDownloader,
+                find_hf_hub_snapshot_dir,
+                has_valid_model_weights,
+            )
 
             # Prefer local model dir; on miss, run ModelDownloader fallback chain
-            # (HF -> ModelScope -> curl) before hard-loading via network (#374).
+            # (HF -> ModelScope -> curl) unless offline=True (#374 / #719).
             local_path = self._get_local_model_path()
             downloaded_now = False
-            if local_path is None:
+            hf_snap_offline: Optional[Path] = None
+            if self._offline:
+                if local_path is None:
+                    cand_snap = find_hf_hub_snapshot_dir(self.model_name)
+                    if (
+                        cand_snap is not None
+                        and (cand_snap / "config.json").is_file()
+                        and has_valid_model_weights(cand_snap)
+                    ):
+                        hf_snap_offline = cand_snap
+                    else:
+                        raise ModelNotCachedError(
+                            f"离线模式下未找到模型 '{self.model_name}' 的完整本地缓存"
+                            "（需同时具备 config.json 与有效权重）"
+                        )
+            elif local_path is None:
                 if ModelDownloader(self.model_name).ensure_cached():
                     # Download may land in ~/.zettelkasten/.models/ — re-probe;
                     # if it landed in HF hub cache, fall through to name-based load.
@@ -521,12 +551,19 @@ class EmbeddingBackend:
                     downloaded_now = True
 
             local_path = self._guard_incomplete_local_model_dir(
-                local_path, attempt_repair=not downloaded_now
+                local_path, attempt_repair=(not downloaded_now and not self._offline)
             )
 
             probe_dir = (
-                local_path if local_path is not None else find_hf_hub_snapshot_dir(self.model_name)
+                local_path
+                if local_path is not None
+                else (
+                    hf_snap_offline
+                    if hf_snap_offline is not None
+                    else find_hf_hub_snapshot_dir(self.model_name)
+                )
             )
+            self._loaded_probe_dir = probe_dir
             self._resolved_profile = resolve_model_profile(
                 self.model_name,
                 probe_dir=probe_dir,
@@ -544,13 +581,32 @@ class EmbeddingBackend:
             )
             init_kwargs = self._materialize_st_kwargs(st_kwargs, dtype_name)
 
-            source = str(local_path) if local_path is not None else self.model_name
+            if local_path is not None:
+                source = str(local_path)
+            elif hf_snap_offline is not None:
+                source = str(hf_snap_offline)
+            else:
+                source = self.model_name
             if init_kwargs:
                 self.model = SentenceTransformer(
                     source, device=self._resolved_device, **init_kwargs
                 )
             else:
                 self.model = SentenceTransformer(source, device=self._resolved_device)
+
+            if self._loaded_probe_dir is None:
+                self._loaded_probe_dir = find_hf_hub_snapshot_dir(self.model_name)
+
+            self._loaded_dtype = self._inspect_model_dtype(self.model, fallback=dtype_name)
+            raw_max_seq = getattr(self.model, "max_seq_length", None)
+            if (
+                isinstance(raw_max_seq, int)
+                and not isinstance(raw_max_seq, bool)
+                and raw_max_seq > 0
+            ):
+                self._loaded_max_seq_length = raw_max_seq
+            else:
+                self._loaded_max_seq_length = self._resolved_profile.max_seq_length
 
             model_dim = self.model.get_sentence_embedding_dimension()
             self._resolved_dim = (
@@ -746,10 +802,46 @@ class EmbeddingBackend:
                 return 512
         return 512  # default bge-small-zh-v1.5 dimension
 
+    @staticmethod
+    def _inspect_model_dtype(model: Any, *, fallback: Optional[str] = None) -> Optional[str]:
+        """从已加载模型首个参数实测读取权重 dtype，缺失时回落声明值（#719）。"""
+        params_fn = getattr(model, "parameters", None)
+        if callable(params_fn):
+            try:
+                first_param = next(iter(params_fn()), None)
+                if first_param is not None:
+                    raw_dtype = getattr(first_param, "dtype", None)
+                    if raw_dtype is not None:
+                        text = str(raw_dtype).strip()
+                        if text.startswith("torch."):
+                            text = text[len("torch.") :]
+                        if text and not text.startswith("<"):
+                            return text
+            except Exception:
+                pass
+        return fallback
+
     @property
     def resolved_device(self) -> str:
         """实际使用的设备（auto 解析后）"""
         return self._resolved_device or "unknown"
+
+    @property
+    def loaded_dtype(self) -> Optional[str]:
+        """模型实际加载权重精度（未加载时返回 None）。"""
+        return self._loaded_dtype
+
+    @property
+    def loaded_max_seq_length(self) -> Optional[int]:
+        """模型实际生效的最大序列长度（未加载时回落 profile 声明值或 None）。"""
+        if self._loaded_max_seq_length is not None:
+            return self._loaded_max_seq_length
+        return self.profile.max_seq_length
+
+    @property
+    def loaded_probe_dir(self) -> Optional[Path]:
+        """本地加载时实际命中的模型缓存目录（供元信息只读提取，#719）。"""
+        return self._loaded_probe_dir
 
 
 def _supports_semantic_method(backend: Any, method_name: str) -> bool:

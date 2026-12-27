@@ -171,6 +171,14 @@ else:
 
 `similarity stats` 的 `baseline` 在空库（permanent < 30 或无向量库）时为 `null`，`unavailable_reason` 给出原因；命令本身仍 `success:true`。`similarity check` 的 `verdict` 取值 `new` / `gray` / `covered` / `unavailable`；`unavailable` 表示信号缺失（空库、daemon 不可用、维度或模型指纹不匹配等），命令本身仍 `success:true` 且退出码 0，调用方按 fail-closed 降人工。`baseline` 字段含 `p50,p75,p90,p95,p99,note_count,sampled`；`top1`/`matches` 项含 `id,title,score,percentile`。`policy` 默认按向量维度解析（512 维及未校准维度 `20/90`、1024 维 `bge-m3` `45/90`），并支持 `~/.zk_config.json` `similarity` 全局/按模型（`model_overrides`）/按库（`overrides`）覆写与 CLI `--pass-below`/`--gray-below` 临时覆写；`policy_source` 标记生效来源（`default` / `dimension_default` / `global_config` / `model_config` / `kb_config` / `cli`）。
 
+### eval（#719）
+
+| 命令 | 成功顶层字段 | 实体位置 | 失败形状 |
+|------|--------------|----------|----------|
+| `eval bench --json` | `success, schema_version, eval_schema_version, generated_at, hardware_profile, device_requested, cpu_threads, top_k, rrf_k, distance_threshold, corpus{id,sha256,note_count}, golden{sha256,query_count}, baseline_source, baseline_model, shared_bm25_seconds, shared_bm25{...}, bm25_blindspot_query_ids[], thresholds{...}, overall_verdict, exit_code, recommended_model, candidates[], warnings[], cleanup_summary{...}` | 列表 `candidates` | `{success, error}` + 退出码 1 |
+
+`eval bench` 的 `overall_verdict` 取值 `keep_current`（退出码 `0`）/ `recommend_switch`（退出码 `10`）/ `needs_manual_review`（退出码 `20`）/ `incompatible`（退出码 `30`），上述四种业务判定下命令均产出完整报告且顶层 `success:true`；仅参数错误、缺失文件或致命异常时输出 `{success:false, error}` 并退出码 `1`（详见特殊语义说明第 11 条）。每条候选记录含 `quality{semantic,hybrid}`、`performance{cold_start_seconds,query_latency_p50_ms,query_latency_p95_ms,index_build_seconds,index_notes_per_second,est_rebuild_current_seconds,est_rebuild_4000_seconds,peak_rss_mb,peak_vram_mb}`、`similarity{p50,p75,p90,p95,p99,note_count,sampled,note_type_scope,dimension,default_pass_below,calibration_note}`、`compliance{license,license_source,gated,requires_trust_remote_code,dtype,max_seq_length,profile_source,used_auto_probe,adapter_fingerprint,dimension,device,revision_sha}`、`bm25_attribution{...}`、`bm25_blindspot{...}` 与 `decision{verdict,exit_code,reasons[],checks{},deltas{}}`。
+
 ## 特殊语义说明
 
 以下行为是**有意设计**，调用方按此理解：
@@ -185,6 +193,7 @@ else:
 8. **`prompts` 动作命令成功无 JSON**：`promote` 等五个动作命令成功时只输出 console 确认文本（历史行为，未纳入本轮统一范围）。
 9. **`candidates promote/reject` 正常失败无 `error` 键**：service 层拒绝（如校验不通过）返回 `{promoted:false, success:false, kb}`（promote，#584 起；reject 为 `{rejected:false, success:false}` 无 `kb`）而无 `error`；仅异常失败带 `error`。已知例外，后续版本收敛。
 10. **`update` 成功时的 `error` 键**：恒存在但成功时为空字符串 `""`——判断成败请以 `success` 布尔为准，勿以 `error` 是否为 `null` 判断。
+11. **`eval bench` 的巡检退出码与 `success` 语义（#719）**：`eval bench --json` 只要评测流程本身正常完成并产出完整报告，顶层恒为 `success:true`，同时通过非碰撞退出码区分 4 种业务判定：`0` = `keep_current`（常态维持当前模型）、`10` = `recommend_switch`（建议切换模型）、`20` = `needs_manual_review`（未标注率过高、延迟超 `2.5×` 性价比待权衡、Auto-Probe、未知许可或外部基线漂移）、`30` = `incompatible`（协议不合规、门控、超时、OOM 或运行失败）；仅命令级致命错误返回 `{success:false, error}` + 退出码 `1`。
 
 ## 统一引入的破坏性变更
 

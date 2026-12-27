@@ -639,6 +639,56 @@ jfox edit [OPTIONS] NOTE_ID
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 
+## `jfox eval`
+
+Evaluate retrieval quality and benchmark candidate embedding models in isolation.
+
+**Usage**:
+
+```text
+jfox eval COMMAND [ARGS]...
+```
+
+## `jfox eval bench`
+
+Benchmark one or more candidate embedding models against a frozen snapshot with BM25 blindspot attribution and a decision gate.
+
+**Usage**:
+
+```text
+jfox eval bench [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `golden` | `--golden, -g` | PATH | yes | — | — | no | no |
+| `models` | `--models, -m` | TEXT | yes | — | — | yes | no |
+| `corpus` | `--corpus` | PATH | no | — | — | no | no |
+| `baseline` | `--baseline` | PATH | no | — | — | no | no |
+| `baseline_model` | `--baseline-model` | TEXT | no | — | — | no | no |
+| `hardware_profile` | `--hardware-profile` | TEXT | no | `gpu` | — | no | no |
+| `device` | `--device` | TEXT | no | `auto` | — | no | no |
+| `cpu_threads` | `--cpu-threads` | INTEGER | no | — | — | no | no |
+| `cuda_visible_devices` | `--cuda-visible-devices` | TEXT | no | — | — | no | no |
+| `gate_config` | `--gate-config` | PATH | no | — | — | no | no |
+| `model_meta` | `--model-meta` | PATH | no | — | — | no | no |
+| `top_k` | `--top-k` | INTEGER | no | `10` | — | no | no |
+| `rrf_k` | `--rrf-k` | INTEGER | no | `60` | — | no | no |
+| `distance_threshold` | `--distance-threshold` | FLOAT | no | `0.45` | — | no | no |
+| `strict_corpus` | `--strict-corpus` | BOOL | no | `false` | — | no | yes |
+| `include_archived` | `--include-archived` | BOOL | no | `false` | — | no | yes |
+| `timeout_seconds` | `--timeout-seconds` | INTEGER | no | `600` | — | no | no |
+| `max_ram_mb` | `--max-ram-mb` | FLOAT | no | — | — | no | no |
+| `max_vram_mb` | `--max-vram-mb` | FLOAT | no | — | — | no | no |
+| `min_free_ram_mb` | `--min-free-ram-mb` | FLOAT | no | — | — | no | no |
+| `min_free_vram_mb` | `--min-free-vram-mb` | FLOAT | no | — | — | no | no |
+| `offline` | `--offline` | BOOL | no | `false` | — | no | yes |
+| `allow_remote_code` | `--allow-remote-code` | BOOL | no | `false` | — | no | yes |
+| `cleanup_unselected_cache` | `--cleanup-unselected-cache` | BOOL | no | `false` | — | no | yes |
+| `output_format` | `--format, -f` | TEXT | no | `markdown` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+| `output` | `--output, -o` | PATH | no | — | — | no | no |
+
 ## `jfox fragments`
 
 Inspect historical session fragments (read-only after capture retirement).

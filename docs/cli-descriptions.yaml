@@ -75,6 +75,10 @@ commands:
     description: "Mark a permanent note as deprecated with optional replacement link and reason."
   "jfox edit":
     description: "Edit an existing note while preserving its identity and creation time."
+  "jfox eval":
+    description: "Evaluate retrieval quality and benchmark candidate embedding models in isolation."
+  "jfox eval bench":
+    description: "Benchmark one or more candidate embedding models against a frozen snapshot with BM25 blindspot attribution and a decision gate."
   "jfox fragments":
     description: "Inspect historical session fragments (read-only after capture retirement)."
   "jfox fragments list":

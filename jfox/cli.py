@@ -171,6 +171,11 @@ from .git_sync.cli import git_sync_app  # noqa: E402
 
 app.add_typer(git_sync_app, name="git-sync", help="Git 托管知识库定时自动同步与只读挂载自动拉取")
 
+# Eval 子命令组（#719 多模型隔离实测、BM25 盲区归因与切换决策闸门）
+from .eval.cli import eval_app  # noqa: E402
+
+app.add_typer(eval_app, name="eval", help="检索质量评测与多模型隔离实测")
+
 console = Console(legacy_windows=False)
 
 
