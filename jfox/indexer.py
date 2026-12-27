@@ -9,13 +9,14 @@ Provides:
 """
 
 import fnmatch
+import math
 import os
 import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
@@ -353,12 +354,16 @@ class Indexer:
 
         return False
 
-    def verify_index(self) -> Dict[str, Any]:
+    def verify_index(self, *, check_norms: bool = False) -> Dict[str, Any]:
         """
         Verify the vector store (and BM25 index when injected, #616) against note
         files, reconciling by frontmatter note IDs. Filename format is irrelevant —
         legacy `14位时间戳-6位微秒-slug` files reconcile correctly as long as their
         frontmatter `id` matches.
+
+        Args:
+            check_norms: True 时额外对 ChromaDB 逐行向量 L2 范数做只读异常审计（#731）；
+                默认 False 以保持 `index repair`、daemon 启动巡检及轻量 ID 对账开销不变。
 
         Returns:
             Dict with verification results (see unit tests for the contract).
@@ -377,6 +382,22 @@ class Indexer:
         orphaned_in_index = sorted(indexed_ids - file_ids)
         vector_healthy = not missing_from_index and not orphaned_in_index
 
+        norm_report: Optional[Dict[str, Any]] = None
+        if check_norms:
+            get_norms = getattr(self.vector_store, "get_vector_norms", None)
+            if not callable(get_norms):
+                return {
+                    "error": (
+                        "Vector norm check failed: vector store does not support get_vector_norms"
+                    )
+                }
+            try:
+                norm_ids, norm_values = get_norms(strict=True)
+                norm_report = audit_vector_norms(norm_ids, norm_values)
+            except Exception as e:
+                return {"error": f"Vector norm check failed: {e}"}
+            vector_healthy = vector_healthy and norm_report["healthy"]
+
         result: Dict[str, Any] = {
             "total_files": scanned["total_files"],
             "valid_files": scanned["valid_files"],
@@ -389,6 +410,8 @@ class Indexer:
             "healthy": vector_healthy,
             "checked": "vector_store",
         }
+        if norm_report is not None:
+            result["vector_norms"] = norm_report
 
         if self.bm25_index is not None:
             bm25_diff = _reconcile_bm25_ids(file_ids, self.bm25_index)
@@ -400,6 +423,117 @@ class Indexer:
             result["checked"] = "vector_store+bm25"
 
         return result
+
+
+def audit_vector_norms(
+    ids: Sequence[str],
+    norms: Sequence[float],
+    *,
+    unit_tol: float = 0.05,
+    zero_eps: float = 1e-6,
+    high_norm_threshold: float = 2.0,
+    spread_ratio_threshold: float = 1.5,
+    relative_dev_threshold: float = 0.25,
+) -> Dict[str, Any]:
+    """逐行审计向量 L2 范数分布并检出空间混杂或损坏向量（#731，纯函数，无 IO）。
+
+    检出四类异常：
+    1. ``nonfinite_or_zero``：含 ``NaN``/``Inf`` 或零向量（``norm <= zero_eps``）；
+    2. ``mixed_norm_scales``：同一集合中混存单位范数（``[1 - unit_tol, 1 + unit_tol]``）
+       与非单位范数向量（如 CLS+Normalize 与未归一化 Mean Pooling 混写）；
+    3. ``non_unit_high_norm``：存在显著大于单位范数的未归一化向量（``norm > high_norm_threshold``）；
+    4. ``heterogeneous_norm_spread``：非单位向量内部跨度过大（``max / min > spread_ratio_threshold``）。
+
+    均匀小范数向量（如单测 mock 固定生成的小向量）不会误报。
+    """
+    if len(ids) != len(norms):
+        raise ValueError(f"ids and norms length mismatch: {len(ids)} != {len(norms)}")
+    if not ids:
+        return {
+            "checked": 0,
+            "healthy": True,
+            "abnormal_count": 0,
+            "nonfinite_or_zero_count": 0,
+            "abnormal_ids": [],
+            "reasons": [],
+            "min_norm": None,
+            "median_norm": None,
+            "max_norm": None,
+        }
+
+    bad_nonfinite_or_zero: List[str] = []
+    valid: List[tuple[str, float]] = []
+    for note_id, raw_val in zip(ids, norms):
+        val = float(raw_val)
+        if not math.isfinite(val) or val <= zero_eps:
+            bad_nonfinite_or_zero.append(note_id)
+        else:
+            valid.append((note_id, val))
+
+    abnormal_id_set = set(bad_nonfinite_or_zero)
+    reasons: set[str] = set()
+    if bad_nonfinite_or_zero:
+        reasons.add("nonfinite_or_zero")
+
+    min_norm: Optional[float] = None
+    median_norm: Optional[float] = None
+    max_norm: Optional[float] = None
+
+    if valid:
+        vals_sorted = sorted(val for _, val in valid)
+        min_raw = vals_sorted[0]
+        max_raw = vals_sorted[-1]
+        mid = len(vals_sorted) // 2
+        median_raw = (
+            vals_sorted[mid]
+            if len(vals_sorted) % 2 == 1
+            else (vals_sorted[mid - 1] + vals_sorted[mid]) / 2.0
+        )
+        min_norm = round(min_raw, 6)
+        median_norm = round(median_raw, 6)
+        max_norm = round(max_raw, 6)
+
+        unit_flags = [abs(val - 1.0) <= unit_tol for _, val in valid]
+        has_unit = any(unit_flags)
+        has_non_unit = not all(unit_flags)
+
+        if has_unit and has_non_unit:
+            reasons.add("mixed_norm_scales")
+            for (note_id, _), is_unit in zip(valid, unit_flags):
+                if not is_unit:
+                    abnormal_id_set.add(note_id)
+
+        high_ids = [note_id for note_id, val in valid if val > high_norm_threshold]
+        if high_ids:
+            reasons.add("non_unit_high_norm")
+            abnormal_id_set.update(high_ids)
+
+        if not (has_unit and has_non_unit) and (max_raw / min_raw) > spread_ratio_threshold:
+            reasons.add("heterogeneous_norm_spread")
+            flagged_spread = [
+                note_id
+                for note_id, val in valid
+                if abs(val - median_raw) / median_raw > relative_dev_threshold
+            ]
+            if flagged_spread:
+                abnormal_id_set.update(flagged_spread)
+            else:
+                abnormal_id_set.update(
+                    note_id for note_id, val in valid if val == min_raw or val == max_raw
+                )
+
+    abnormal_ids = sorted(abnormal_id_set)
+    return {
+        "checked": len(ids),
+        "healthy": len(abnormal_ids) == 0,
+        "abnormal_count": len(abnormal_ids),
+        "nonfinite_or_zero_count": len(bad_nonfinite_or_zero),
+        "abnormal_ids": abnormal_ids,
+        "reasons": sorted(reasons),
+        "min_norm": min_norm,
+        "median_norm": median_norm,
+        "max_norm": max_norm,
+    }
 
 
 def _scan_note_file_ids(notes_dir: Path) -> Dict[str, Any]:

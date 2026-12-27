@@ -714,6 +714,61 @@ class VectorStore:
             logger.error(f"Failed to get all IDs: {e}")
             return []
 
+    def get_vector_norms(
+        self, batch_size: int = 512, *, strict: bool = True
+    ) -> Tuple[List[str], List[float]]:
+        """分块只读计算向量库中所有向量的 L2 范数（#731）。
+
+        先拉取全量 ID，再按 ``batch_size`` 分批读取 ``embeddings`` 并逐批求
+        ``float64`` 范数，控制大库峰值内存并保留 ``NaN``/``Inf`` 供上层检出。
+
+        Args:
+            batch_size: 单次 ``collection.get`` 读取的向量数，须 ``>= 1``。
+            strict: ``True`` 时读取失败或向量结构损坏直接上抛（verify 用 fail-closed）；
+                ``False`` 时记录错误并返回已收集结果或空列表。
+        """
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+
+        all_ids = self.get_all_ids(strict=strict)
+        if not all_ids or self.collection is None:
+            return [], []
+
+        collection = self.collection
+        norm_ids: List[str] = []
+        norms: List[float] = []
+        try:
+            for start in range(0, len(all_ids), batch_size):
+                batch_ids = all_ids[start : start + batch_size]
+                result = collection.get(ids=batch_ids, include=["embeddings"])
+                chunk_ids = list(result.get("ids") or [])
+                raw_embeddings = result.get("embeddings")
+                if not chunk_ids:
+                    continue
+                if raw_embeddings is None or len(raw_embeddings) != len(chunk_ids):
+                    raise VectorStoreReadError(
+                        "Corrupt vector batch: "
+                        f"ids={len(chunk_ids)}, "
+                        f"embeddings={0 if raw_embeddings is None else len(raw_embeddings)}"
+                    )
+                try:
+                    arr = np.asarray(raw_embeddings, dtype=np.float64)
+                except (TypeError, ValueError) as exc:
+                    raise VectorStoreReadError(f"Invalid vector embeddings: {exc}") from exc
+                if arr.ndim != 2 or arr.shape[0] != len(chunk_ids) or arr.shape[1] == 0:
+                    raise VectorStoreReadError(
+                        f"Invalid vector batch shape: ids={len(chunk_ids)}, shape={arr.shape}"
+                    )
+                chunk_norms = np.linalg.norm(arr, axis=1)
+                norm_ids.extend(chunk_ids)
+                norms.extend(float(v) for v in chunk_norms.tolist())
+            return norm_ids, norms
+        except Exception as e:
+            if strict:
+                raise
+            logger.error(f"Failed to compute vector norms: {e}")
+            return [], []
+
     def _recursive_file_manifest(self) -> Tuple[Tuple[str, int, int], ...]:
         """读取数据库目录的递归文件清单，用于检测复制期间的变化。"""
         entries = []

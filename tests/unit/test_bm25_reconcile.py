@@ -38,6 +38,9 @@ class _StubStore:
     def get_all_ids(self, strict=False):
         return list(self._ids)
 
+    def get_vector_norms(self, batch_size=512, *, strict=True):
+        return list(self._ids), [1.0] * len(self._ids)
+
     def delete_notes_batch(self, ids):
         self.deleted.append(list(ids))
         for nid in ids:

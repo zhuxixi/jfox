@@ -3993,7 +3993,7 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
             from .bm25_index import get_bm25_index
 
             indexer.bm25_index = get_bm25_index()
-            verification = indexer.verify_index()
+            verification = indexer.verify_index(check_norms=True)
 
             result = verification
 
@@ -4026,6 +4026,24 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                 console.print(f"  Vector Indexed: {verification['total_indexed']}")
                 if "bm25_total_indexed" in verification:
                     console.print(f"  BM25 Indexed: {verification['bm25_total_indexed']}")
+                vector_norms = verification.get("vector_norms")
+                if isinstance(vector_norms, dict):
+                    if vector_norms.get("checked", 0) == 0:
+                        console.print("  Vector Norms: n/a (0 vectors)")
+                    elif vector_norms.get("healthy"):
+                        console.print(
+                            "  Vector Norms: ok "
+                            f"(min={vector_norms['min_norm']}, "
+                            f"median={vector_norms['median_norm']}, "
+                            f"max={vector_norms['max_norm']})"
+                        )
+                    else:
+                        reasons = ", ".join(vector_norms.get("reasons") or [])
+                        console.print(
+                            f"  Vector Norms: [yellow]anomalous "
+                            f"({vector_norms['abnormal_count']}/{vector_norms['checked']}; "
+                            f"{reasons})[/yellow]"
+                        )
 
                 if verification["unreadable_files"]:
                     console.print(
@@ -4073,6 +4091,27 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                     )
                     for nid in verification["bm25_orphaned_in_index"][:5]:
                         console.print(f"  - {nid}")
+
+                vector_norms = verification.get("vector_norms")
+                if isinstance(vector_norms, dict) and not vector_norms.get("healthy", True):
+                    reasons = ", ".join(vector_norms.get("reasons") or [])
+                    console.print(
+                        f"\n[yellow]Vector norm anomalies "
+                        f"({vector_norms['abnormal_count']}/{vector_norms['checked']}; "
+                        f"reasons={reasons}; "
+                        f"min={vector_norms['min_norm']}, "
+                        f"median={vector_norms['median_norm']}, "
+                        f"max={vector_norms['max_norm']}):[/yellow]"
+                    )
+                    abnormal_ids = vector_norms.get("abnormal_ids") or []
+                    for nid in abnormal_ids[:5]:
+                        console.print(f"  - {nid}")
+                    if len(abnormal_ids) > 5:
+                        console.print(f"  ... and {len(abnormal_ids) - 5} more")
+                    console.print(
+                        "  [dim]Hint: Run `jfox index rebuild` to re-encode all vectors "
+                        "with the active model (`jfox index repair` only fixes ID diffs).[/dim]"
+                    )
 
         elif action == "repair":
             from .bm25_index import get_bm25_index

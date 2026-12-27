@@ -428,6 +428,59 @@ class EmbeddingBackend:
         has_weight = has_valid_model_weights(local)
         return local if (has_config and has_weight) else None
 
+    def _guard_incomplete_local_model_dir(
+        self, local_path: Optional[Path], *, attempt_repair: bool = True
+    ) -> Optional[Path]:
+        """防护缺少完整 SBERT modules.json 的遗留本地目录静默退化为 Mean Pooling（#731）。
+
+        策略：
+        1. 本地目录具备完整 SBERT 模块清单时直接沿用；
+        2. 否则若 HF Hub 已有完整缓存（权重 + SBERT 模块清单齐全），打告警并回退至 HF Hub；
+        3. 否则在允许时尝试原子补齐一次，补齐失败仍允许降级加载并输出明确 WARNING。
+        """
+        if local_path is None or not self.model_name:
+            return local_path
+
+        from .model_downloader import (
+            ModelDownloader,
+            find_hf_hub_snapshot_dir,
+            has_complete_sbert_modules,
+            has_valid_model_weights,
+        )
+
+        if has_complete_sbert_modules(local_path):
+            return local_path
+
+        hf_snap = find_hf_hub_snapshot_dir(self.model_name)
+        if (
+            hf_snap is not None
+            and has_valid_model_weights(hf_snap)
+            and has_complete_sbert_modules(hf_snap)
+        ):
+            logger.warning(
+                "本地模型目录 %s 缺少完整的 SBERT modules.json/子模块配置，"
+                "改用完整的 HuggingFace Hub 缓存: %s",
+                local_path,
+                hf_snap,
+            )
+            return hf_snap
+
+        if attempt_repair:
+            try:
+                if ModelDownloader(self.model_name).repair_local_sbert_modules():
+                    logger.info("已为遗留本地模型目录补齐 SBERT modules.json: %s", local_path)
+                    return local_path
+            except Exception as exc:
+                logger.debug("补齐遗留本地模型目录 SBERT modules.json 失败: %s", exc)
+
+        logger.warning(
+            "本地模型目录 %s 缺少完整的 SBERT modules.json/子模块配置且未能自动补齐；"
+            "SentenceTransformer 将回退默认 Mean Pooling，可能与标准池化/归一化向量空间不一致，"
+            "建议补齐缓存后执行 `jfox index rebuild`",
+            local_path,
+        )
+        return local_path
+
     def load(self):
         """加载模型（支持多模型画像、安全自动探测、device 自动检测与 GPU 加速）"""
         if self.model is not None:
@@ -459,11 +512,17 @@ class EmbeddingBackend:
             # Prefer local model dir; on miss, run ModelDownloader fallback chain
             # (HF -> ModelScope -> curl) before hard-loading via network (#374).
             local_path = self._get_local_model_path()
+            downloaded_now = False
             if local_path is None:
                 if ModelDownloader(self.model_name).ensure_cached():
                     # Download may land in ~/.zettelkasten/.models/ — re-probe;
                     # if it landed in HF hub cache, fall through to name-based load.
                     local_path = self._get_local_model_path()
+                    downloaded_now = True
+
+            local_path = self._guard_incomplete_local_model_dir(
+                local_path, attempt_repair=not downloaded_now
+            )
 
             probe_dir = (
                 local_path if local_path is not None else find_hf_hub_snapshot_dir(self.model_name)
