@@ -234,8 +234,9 @@ def _resolve_hf_hub_cache_dir(hub_cache: Optional[Path] = None) -> Path:
 def find_hf_hub_snapshot_dir(model_name: str, hub_cache: Optional[Path] = None) -> Optional[Path]:
     """定位模型在 HuggingFace Hub 缓存中的 snapshot 目录（只读探测用）。
 
-    优先解析 refs/main 指向的 revision；否则从 snapshots 中按修改时间倒序选择
-    含有效权重（或含 config.json）的目录。
+    优先选择同时具备有效权重与完整 SBERT modules.json 的快照（``refs/main`` 指向的
+    revision 最优先）；若缓存中不存在完整 SBERT 快照，再回退到 ``refs/main`` 指向的
+    有效快照，或按修改时间倒序选择含有效权重（或含 ``config.json``）的目录。
     """
     cache_root = _resolve_hf_hub_cache_dir(hub_cache)
     model_cache = cache_root / f"models--{_safe_model_name(model_name)}"
@@ -243,16 +244,18 @@ def find_hf_hub_snapshot_dir(model_name: str, hub_cache: Optional[Path] = None) 
     if not snapshots_dir.is_dir():
         return None
 
+    ref_main_fallback: Optional[Path] = None
     ref_main = model_cache / "refs" / "main"
     if ref_main.is_file():
         try:
             rev = ref_main.read_text(encoding="utf-8").strip()
             if _is_safe_path_component(rev):
                 cand = snapshots_dir / rev
-                if cand.is_dir() and (
-                    has_valid_model_weights(cand) or (cand / "config.json").is_file()
-                ):
-                    return cand
+                if cand.is_dir():
+                    if has_valid_model_weights(cand) and has_complete_sbert_modules(cand):
+                        return cand
+                    if has_valid_model_weights(cand) or (cand / "config.json").is_file():
+                        ref_main_fallback = cand
         except OSError:
             pass
 
@@ -260,11 +263,13 @@ def find_hf_hub_snapshot_dir(model_name: str, hub_cache: Optional[Path] = None) 
         subdirs = [d for d in snapshots_dir.iterdir() if d.is_dir()]
         subdirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
     except OSError:
-        return None
+        return ref_main_fallback
 
     for d in subdirs:
         if has_valid_model_weights(d) and has_complete_sbert_modules(d):
             return d
+    if ref_main_fallback is not None:
+        return ref_main_fallback
     for d in subdirs:
         if has_valid_model_weights(d):
             return d

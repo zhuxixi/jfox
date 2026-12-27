@@ -293,7 +293,7 @@ class EmbeddingBackend:
                 local_path,
                 hf_snap,
             )
-            return None
+            return hf_snap
 
         if attempt_repair:
             try:

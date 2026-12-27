@@ -118,6 +118,31 @@ class TestHasCompleteSbertModules:
         chosen = find_hf_hub_snapshot_dir("BAAI/bge-m3", hub_cache=hub)
         assert chosen == snap_complete
 
+    def test_find_hf_hub_snapshot_overrides_incomplete_refs_main_with_complete_sbert(
+        self, tmp_path: Path
+    ):
+        hub = tmp_path / "hub"
+        model_cache = hub / "models--BAAI--bge-m3"
+        snaps = model_cache / "snapshots"
+        snap_complete = snaps / "older_complete"
+        snap_incomplete = snaps / "newer_incomplete"
+        _write_basic_model_dir(snap_complete)
+        _write_complete_sbert_modules(snap_complete)
+        _write_basic_model_dir(snap_incomplete)
+
+        refs_dir = model_cache / "refs"
+        refs_dir.mkdir(parents=True)
+        (refs_dir / "main").write_text("newer_incomplete\n", encoding="utf-8")
+        os.utime(snap_complete, (1000, 1000))
+        os.utime(snap_incomplete, (2000, 2000))
+
+        # Even when refs/main points to an incomplete snapshot, pick the complete SBERT snapshot.
+        assert find_hf_hub_snapshot_dir("BAAI/bge-m3", hub_cache=hub) == snap_complete
+
+        # When both snapshots are complete, refs/main takes precedence.
+        _write_complete_sbert_modules(snap_incomplete)
+        assert find_hf_hub_snapshot_dir("BAAI/bge-m3", hub_cache=hub) == snap_incomplete
+
 
 class TestLegacyLocalCacheGuard:
     """A4: ModelDownloader.repair_local_sbert_modules and EmbeddingBackend.load guard."""
@@ -195,8 +220,8 @@ class TestLegacyLocalCacheGuard:
         ):
             backend.load()
 
-        # Must fall back to HF Hub model name rather than loading the incomplete local dir.
-        assert loaded_sources == ["BAAI/bge-small-zh-v1.5"]
+        # Must load the verified complete HF Hub snapshot directory directly.
+        assert loaded_sources == [str(hf_snap)]
         mock_repair.assert_not_called()
         assert any("改用完整的 HuggingFace Hub 缓存" in rec.message for rec in caplog.records)
 
