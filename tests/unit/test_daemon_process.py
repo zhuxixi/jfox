@@ -374,6 +374,7 @@ class TestGetDaemonStatus:
             "model": "BAAI/bge-m3",
             "dimension": 1024,
             "device": "cuda",
+            "adapter_fingerprint": None,
             "started_at": "t0",
             "search_engine": None,
             "git_sync": None,

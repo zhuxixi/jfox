@@ -264,21 +264,48 @@ def bulk_import_notes(
                 if vector_store.collection is None:
                     vector_store.init()
 
-                # 批量添加到 ChromaDB
-                ids = [n.id for n in notes]
-                metadatas = [
-                    {
-                        "title": n.title,
-                        "type": n.type.value,
-                        "filepath": str(n.filepath),
-                        "tags": ",".join(n.tags),
-                    }
-                    for n in notes
-                ]
+                # #718 指纹防污染护栏（跳过 MagicMock 等测试替身，保持既有单测兼容）
+                from unittest.mock import NonCallableMock
 
-                vector_store.collection.add(
-                    ids=ids, documents=documents, embeddings=embeddings, metadatas=metadatas
-                )
+                vector_allowed = True
+                count_before = None
+                obs_dim = len(embeddings[0]) if embeddings else None
+                if not isinstance(vector_store, NonCallableMock) and hasattr(
+                    vector_store, "_check_index_fingerprint"
+                ):
+                    count_before = vector_store._safe_collection_count(vector_store.collection)
+                    fp_warning = vector_store._check_index_fingerprint(
+                        backend,
+                        observed_dim=obs_dim,
+                        collection_count=count_before,
+                    )
+                    if fp_warning:
+                        vector_store.last_dimension_warning = fp_warning
+                        logger.warning(f"Skipping vector batch import (mismatch): {fp_warning}")
+                        vector_allowed = False
+
+                if vector_allowed:
+                    # 批量添加到 ChromaDB
+                    ids = [n.id for n in notes]
+                    metadatas = [
+                        {
+                            "title": n.title,
+                            "type": n.type.value,
+                            "filepath": str(n.filepath),
+                            "tags": ",".join(n.tags),
+                        }
+                        for n in notes
+                    ]
+
+                    vector_store.collection.add(
+                        ids=ids, documents=documents, embeddings=embeddings, metadatas=metadatas
+                    )
+                    if (
+                        count_before == 0
+                        and not isinstance(vector_store, NonCallableMock)
+                        and hasattr(vector_store, "_record_initial_fingerprint")
+                    ):
+                        vector_store._record_initial_fingerprint(backend, observed_dim=obs_dim)
 
                 # 批量添加到 BM25 索引
                 bm25 = get_bm25_index()

@@ -84,15 +84,17 @@ def stats_cmd(
                 if records.matrix.size
                 else (baseline.dimension if baseline is not None else 0)
             )
+            model_label = current_model_name(cfg)
             policy = resolve_policy(
                 dimension=dimension,
                 kb_name=kb_name,
+                model_name=model_label,
                 config_policy=policy_config,
             )
             payload = {
                 "success": True,
                 "kb": kb_name,
-                "model": current_model_name(cfg),
+                "model": model_label,
                 "dimension": dimension,
                 "note_count": len(records.ids),
                 "sampled": baseline.sampled if baseline is not None else False,

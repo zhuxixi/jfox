@@ -32,6 +32,7 @@ class DaemonClient:
         # True only when /health actually reported an integer "dimension";
         # the 512 fallback above must not be mistaken for a real value (#442).
         self._dimension_from_health: bool = False
+        self._model: Optional[str] = None
         self._adapter_fingerprint: Optional[str] = None
 
     @property
@@ -48,9 +49,15 @@ class DaemonClient:
             resp = urllib.request.urlopen(f"{self.base_url}/health", timeout=_HEALTH_TIMEOUT)
             data = json.loads(resp.read().decode("utf-8"))
             self._dimension = data.get("dimension", 512)
-            self._dimension_from_health = isinstance(data.get("dimension"), int)
+            self._dimension_from_health = isinstance(data.get("dimension"), int) and not isinstance(
+                data.get("dimension"), bool
+            )
+            raw_model = data.get("model")
+            self._model = (
+                raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+            )
             fp = data.get("adapter_fingerprint")
-            self._adapter_fingerprint = fp if isinstance(fp, str) else None
+            self._adapter_fingerprint = fp.strip() if isinstance(fp, str) and fp.strip() else None
             self._health_cache_result = True
         except Exception:
             self._health_cache_result = False
@@ -128,14 +135,29 @@ class DaemonClient:
         return np.array(result["embedding"], dtype=np.float32)
 
     @property
+    def health_model(self) -> Optional[str]:
+        """返回最近一次 /health 缓存的模型名（不触发额外 HTTP 请求，未就绪为 None）。"""
+        return self._model
+
+    @property
     def model_name(self) -> str:
-        """获取模型名称"""
+        """获取模型名称（命中有效期内的健康检查缓存时免额外 HTTP 往返）"""
+        if (
+            self._health_cache_result is True
+            and self._model
+            and (time.time() - self._health_cache_time) < _HEALTH_CACHE_TTL
+        ):
+            return self._model
         try:
             import urllib.request
 
             resp = urllib.request.urlopen(f"{self.base_url}/health", timeout=_HEALTH_TIMEOUT)
             data = json.loads(resp.read().decode("utf-8"))
-            return data.get("model", "unknown")
+            raw_model = data.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                self._model = raw_model.strip()
+                return self._model
+            return "unknown"
         except Exception:
             return "daemon"
 

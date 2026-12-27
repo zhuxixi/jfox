@@ -146,6 +146,8 @@ class TestRepairCli:
 
             VectorStore().delete_note(nid)
 
+        state_before = _load_state(cli.kb_name)
+
         with (
             patch("jfox.embedding_backend.is_embedding_service_available", return_value=True),
             patch("jfox.vector_store.VectorStore.add_or_update_note", return_value=True),
@@ -158,8 +160,10 @@ class TestRepairCli:
         assert data["error"] == "repair finished with 1 failed entry(ies)"
         assert data["repaired"] == [nid]
         assert data["bm25_saved"] is False
-        # 失败路径不写 state
-        assert _load_state(cli.kb_name) is None
+        # 失败路径不得改写 state（#718 首次 add 可能已写入初始模型指纹，但 repair 失败不得写入 last_repair）
+        state_after = _load_state(cli.kb_name)
+        assert state_after == state_before
+        assert not (state_after and "last_repair" in state_after)
 
     def test_table_mode_partial_failure_exits_1(self, cli):
         """D12：table 模式部分失败同样 exit 1（与 --format json 一致）；encode-free。"""

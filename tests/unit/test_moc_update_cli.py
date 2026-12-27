@@ -287,6 +287,7 @@ def test_update_propagates_resolution_and_skips_stability():
     assert diagnose.call_args.kwargs["suggest_resolution"] == 1.5
     assert diagnose.call_args.kwargs["k"] == 15
     assert diagnose.call_args.kwargs["min_sim_percentile"] is None
+    assert diagnose.call_args.kwargs["link_weight"] == 0.5
     assert diagnose.call_args.kwargs["compute_stability"] is False
 
 
@@ -313,6 +314,8 @@ def test_update_propagates_k_and_min_sim_percentile_without_kb_collision():
                 "12",
                 "--min-sim-percentile",
                 "75",
+                "--link-weight",
+                "0.75",
                 "-k",
                 "work",
                 "--json",
@@ -323,6 +326,7 @@ def test_update_propagates_k_and_min_sim_percentile_without_kb_collision():
     mock_use_kb.assert_called_once_with("work")
     assert diagnose.call_args.kwargs["k"] == 12
     assert diagnose.call_args.kwargs["min_sim_percentile"] == 75.0
+    assert diagnose.call_args.kwargs["link_weight"] == 0.75
     payload = json.loads(_strip_ansi(result.output))
     assert set(payload) == {"success", "updates", "applied"}
 
@@ -333,6 +337,8 @@ def test_update_propagates_k_and_min_sim_percentile_without_kb_collision():
         (["--k", "0"], "k must be at least 1"),
         (["--min-sim-percentile", "-1"], "min_sim_percentile must be between 0 and 100"),
         (["--min-sim-percentile", "101"], "min_sim_percentile must be between 0 and 100"),
+        (["--link-weight", "-0.5"], "link_weight must be non-negative"),
+        (["--link-weight", "nan"], "link_weight must be non-negative"),
     ],
 )
 def test_update_validates_knn_options_in_json_mode(args, message):

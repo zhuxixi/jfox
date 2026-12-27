@@ -24,6 +24,24 @@ def get_default_kb_path() -> Path:
         return Path.home() / ".zettelkasten" / "default"
 
 
+def _parse_config_bool(value: Any, *, default: bool = False) -> bool:
+    """容错解析布尔配置项（防止 YAML 手写 'false' 被 Python bool('false') 误判为 True）。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value in (0, 1):
+            return bool(value)
+        return default
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("true", "1", "yes", "on"):
+            return True
+        if norm in ("false", "0", "no", "off"):
+            return False
+    logger.warning("Invalid boolean config value %r; falling back to %s", value, default)
+    return default
+
+
 @dataclass
 class ZKConfig:
     """Zettelkasten 配置"""
@@ -43,6 +61,7 @@ class ZKConfig:
     # Embedding 配置
     embedding_model: str = "auto"  # auto = 根据 device 自动选择模型
     embedding_dimension: int = 0  # 0 = 动态，由模型决定
+    embedding_allow_remote_code: bool = False  # 默认禁 trust_remote_code（#718 / PR #729 A1）
     device: str = "auto"  # auto / cuda / cpu
     batch_size: int = 32
 
@@ -65,6 +84,9 @@ class ZKConfig:
             self.zk_dir_override if self.zk_dir_override is not None else self.base_dir / ".zk"
         )
         self.chroma_dir = self.zk_dir / "chroma_db"
+        self.embedding_allow_remote_code = _parse_config_bool(
+            self.embedding_allow_remote_code, default=False
+        )
 
     def ensure_dirs(self):
         """确保目录存在（只读挂载库绝不触碰源 notes_dir，仅建本机缓存目录 #536）"""
@@ -96,6 +118,7 @@ class ZKConfig:
             "base_dir": str(self.base_dir),
             "embedding_model": self.embedding_model,
             "embedding_dimension": self.embedding_dimension,
+            "embedding_allow_remote_code": self.embedding_allow_remote_code,
             "device": self.device,
             "batch_size": self.batch_size,
             "default_semantic_top": self.default_semantic_top,

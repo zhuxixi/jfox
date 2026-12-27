@@ -14,7 +14,10 @@ def test_index_status_fields_documented():
     text = DOC.read_text(encoding="utf-8")
     assert (
         "`status`：`success, vector_store, bm25_indexed, last_rebuild, last_repair, "
-        "last_repair_repaired, last_repair_removed`" in text
+        "last_repair_repaired, last_repair_removed, model_fingerprint{"
+        "indexed_model,indexed_fingerprint,indexed_dimension,"
+        "current_model,current_fingerprint,current_dimension,"
+        "current_source,status,consistent,mismatch_reasons[]}`" in text
     )
 
 
@@ -27,3 +30,11 @@ def test_index_repair_fields_documented():
 def test_index_status_dead_fields_removed_from_doc():
     text = DOC.read_text(encoding="utf-8")
     assert "success, total_indexed, last_indexed, pending_changes, vector_store" not in text
+
+
+def test_index_verify_norm_fields_documented():
+    text = DOC.read_text(encoding="utf-8")
+    assert (
+        "vector_norms{checked, healthy, abnormal_count, nonfinite_or_zero_count, "
+        "abnormal_ids[], reasons[], min_norm, median_norm, max_norm}" in text
+    )

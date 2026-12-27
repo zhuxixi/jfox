@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import networkx as nx
 import numpy as np
@@ -18,6 +19,7 @@ from ..similarity import classify_vector_id  # noqa: F401
 from ..vector_store import VectorStore, VectorStoreReadError
 from . import (
     DEFAULT_K,
+    DEFAULT_LINK_WEIGHT,
     DEFAULT_MAX_SIZE,  # noqa: F401
     DEFAULT_RESOLUTION,
     DEFAULT_RESOLUTIONS,  # noqa: F401
@@ -104,6 +106,7 @@ class SuggestedReport:
     resolution: float
     k: int = DEFAULT_K
     min_sim_percentile: Optional[float] = None
+    link_weight: float = DEFAULT_LINK_WEIGHT
     clusters: List[ClusterSummary] = field(default_factory=list)
 
 
@@ -301,6 +304,97 @@ def build_knn_graph(similarity: np.ndarray, k: int, min_sim: Optional[float] = N
     neighbors = _select_top_k_neighbors(matrix, effective_k)
     _add_mutual_knn_edges(graph, matrix, neighbors, min_sim)
     return graph
+
+
+def extract_permanent_link_edges(
+    live_ids: Sequence[str],
+    live_meta: Mapping[str, Any],
+) -> List[Tuple[int, int]]:
+    """仅提取活跃已向量化永久笔记之间的去重无向显式链接边（#732，防 MOC 泄漏）。
+
+    同时校验源端与目标端均为未归档的 ``NoteType.PERMANENT`` 且位于 ``live_ids`` 中，
+    自动剔除 ``structure`` / ``session`` / ``archived`` 节点、悬空 ID 与自环。
+    """
+    index_by_id = {note_id: index for index, note_id in enumerate(live_ids)}
+    edges: set[Tuple[int, int]] = set()
+    for source_idx, note_id in enumerate(live_ids):
+        meta = live_meta.get(note_id)
+        if meta is None or meta.type != NoteType.PERMANENT or meta.archived:
+            continue
+        for target_id in meta.links or ():
+            target_idx = index_by_id.get(target_id)
+            if target_idx is None or target_idx == source_idx:
+                continue
+            target_meta = live_meta.get(target_id)
+            if (
+                target_meta is None
+                or target_meta.type != NoteType.PERMANENT
+                or target_meta.archived
+            ):
+                continue
+            edge = (source_idx, target_idx) if source_idx < target_idx else (target_idx, source_idx)
+            edges.add(edge)
+    return sorted(edges)
+
+
+def fuse_explicit_links(
+    graph: nx.Graph,
+    similarity: np.ndarray,
+    edges: Sequence[Tuple[int, int]],
+    link_weight: float = DEFAULT_LINK_WEIGHT,
+    *,
+    in_place: bool = False,
+) -> nx.Graph:
+    """将活跃永久笔记的显式链接按 ``sem_degsqrt`` 加权叠加至语义图（#732）。
+
+    边权公式：``w = link_weight * sim[u, v] / sqrt(deg[u] * deg[v])``，
+    其中 ``deg`` 为去重无向显式链接子图上的节点度。相似度 ``<= 0`` 或非有限的边跳过；
+    ``link_weight == 0`` 或 ``edges`` 为空时直接返回与纯 mKNN 逐边逐权一致的图。
+    """
+    if not np.isfinite(link_weight) or link_weight < 0:
+        raise ValueError("link_weight must be non-negative")
+    matrix = np.asarray(similarity)
+    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+        raise ValueError("similarity must be a square matrix")
+
+    target = graph if in_place else graph.copy()
+    if link_weight == 0 or not edges:
+        return target
+
+    count = matrix.shape[0]
+    undirected: set[Tuple[int, int]] = set()
+    for raw_u, raw_v in edges:
+        u = int(raw_u)
+        v = int(raw_v)
+        if u < 0 or v < 0 or u >= count or v >= count:
+            raise ValueError(f"edge node index out of range for size {count}: ({u}, {v})")
+        if u not in target or v not in target:
+            raise ValueError(f"edge node missing from graph: ({u}, {v})")
+        if u == v:
+            continue
+        undirected.add((u, v) if u < v else (v, u))
+
+    if not undirected:
+        return target
+
+    degrees = np.zeros(count, dtype=np.int32)
+    for u, v in undirected:
+        degrees[u] += 1
+        degrees[v] += 1
+
+    weight_scale = float(link_weight)
+    for u, v in sorted(undirected):
+        sim_uv = float(matrix[u, v])
+        if not math.isfinite(sim_uv) or sim_uv <= 0.0:
+            continue
+        boost = weight_scale * sim_uv / math.sqrt(int(degrees[u]) * int(degrees[v]))
+        if boost <= 0.0:
+            continue
+        if target.has_edge(u, v):
+            target[u][v]["weight"] = float(target[u][v].get("weight", 0.0)) + boost
+        else:
+            target.add_edge(u, v, weight=boost)
+    return target
 
 
 def _sorted_communities(
@@ -503,6 +597,7 @@ def diagnose_moc_density(
     *,
     k: int = DEFAULT_K,
     min_sim_percentile: Optional[float] = None,
+    link_weight: float = DEFAULT_LINK_WEIGHT,
     compute_stability: bool = True,
 ) -> MocDiagnoseReport:
     """诊断活跃永久笔记之间的语义密度。
@@ -527,6 +622,8 @@ def diagnose_moc_density(
         not np.isfinite(min_sim_percentile) or not 0 <= min_sim_percentile <= 100
     ):
         raise ValueError("min_sim_percentile must be between 0 and 100")
+    if not np.isfinite(link_weight) or link_weight < 0:
+        raise ValueError("link_weight must be non-negative")
 
     warnings: List[str] = []
     try:
@@ -650,6 +747,15 @@ def diagnose_moc_density(
         similarity_floor(similarity, min_sim_percentile) if min_sim_percentile is not None else None
     )
     knn_graph = build_knn_graph(similarity, k=k, min_sim=min_sim)
+    if link_weight > 0 and live_ids:
+        perm_edges = extract_permanent_link_edges(live_ids, live_meta)
+        knn_graph = fuse_explicit_links(
+            knn_graph,
+            similarity,
+            perm_edges,
+            link_weight=link_weight,
+            in_place=True,
+        )
     resolution_sweep = [
         build_resolution_summary(
             similarity,
@@ -705,6 +811,7 @@ def diagnose_moc_density(
         resolution=suggested_summary.resolution,
         k=k,
         min_sim_percentile=min_sim_percentile,
+        link_weight=link_weight,
         clusters=detailed_clusters[:top],
     )
 

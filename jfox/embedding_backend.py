@@ -10,12 +10,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 from unittest.mock import NonCallableMock
 
+from .index_state import RuntimeModelIdentity
 from .model_adapter import (
     EncodeMode,
     IncompatibleModelError,  # noqa: F401 - re-exported for callers
     ModelProfile,
     build_st_init_spec,
     compute_adapter_fingerprint,
+    detect_daemon_drift,
     get_builtin_profile,
     get_installed_model_types,
     prepare_encode_call,
@@ -99,6 +101,126 @@ def format_embed_hint(context: str = "") -> str:
 # 默认模型
 _GPU_DEFAULT_MODEL = "BAAI/bge-m3"
 _CPU_DEFAULT_MODEL = "BAAI/bge-small-zh-v1.5"
+_TRUST_REMOTE_CODE_ENV = "JFOX_EMBED_TRUST_REMOTE_CODE"
+
+
+def resolve_allow_remote_code(config_flag: Any, env_value: Optional[str]) -> bool:
+    """解析是否允许 trust_remote_code（纯函数，fail-closed，#718 / PR #729 A1）。
+
+    优先级：显式环境变量 JFOX_EMBED_TRUST_REMOTE_CODE > ZKConfig.embedding_allow_remote_code > False。
+    非法布尔字符串一律 fail-closed 返回 False 并记 WARNING。
+    """
+    if env_value is not None and isinstance(env_value, str) and env_value.strip():
+        norm = env_value.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off"):
+            return False
+        logger.warning(
+            "Invalid %s=%r; failing closed to allow_remote_code=False",
+            _TRUST_REMOTE_CODE_ENV,
+            env_value,
+        )
+        return False
+
+    if isinstance(config_flag, bool):
+        return config_flag
+    if isinstance(config_flag, str):
+        norm = config_flag.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off"):
+            return False
+    return False
+
+
+def resolve_runtime_identity_from_backend(backend: Any) -> RuntimeModelIdentity:
+    """从后端对象安全提取当前运行模型身份（纯只读、绝不触发模型加载或 HTTP 请求）。
+
+    针对 #718 B4 陷阱：当处于 daemon 代理态（backend.model is None 且 _use_daemon=True）时，
+    仅从 daemon_client 读取 /health 缓存字段（旧版 daemon 缺 adapter_fingerprint 时保留 None，
+    绝不回落 backend.adapter_fingerprint 对 'auto' 计算伪指纹）；同时防御 NonCallableMock。
+    """
+    if backend is None or isinstance(backend, NonCallableMock):
+        return RuntimeModelIdentity(source="unknown")
+
+    def _clean_model(val: Any) -> Optional[str]:
+        if not isinstance(val, str):
+            return None
+        s = val.strip()
+        if not s or s.lower() in ("auto", "unknown", "unavailable"):
+            return None
+        return s
+
+    def _clean_fp(val: Any) -> Optional[str]:
+        if not isinstance(val, str):
+            return None
+        s = val.strip()
+        return s if s else None
+
+    def _clean_dim(val: Any) -> Optional[int]:
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            return None
+        return val
+
+    model_obj = getattr(backend, "model", None)
+    use_daemon = getattr(backend, "_use_daemon", None) is True
+    daemon_client = getattr(backend, "_daemon_client", None)
+
+    if model_obj is None and use_daemon and daemon_client is not None:
+        if isinstance(daemon_client, NonCallableMock):
+            return RuntimeModelIdentity(source="unknown")
+        rem_model = _clean_model(getattr(daemon_client, "health_model", None))
+        rem_fp = _clean_fp(getattr(daemon_client, "adapter_fingerprint", None))
+        dim_from_health = getattr(daemon_client, "_dimension_from_health", True) is True
+        rem_dim = _clean_dim(getattr(daemon_client, "dimension", None)) if dim_from_health else None
+        return RuntimeModelIdentity(
+            model=rem_model,
+            adapter_fingerprint=rem_fp,
+            dimension=rem_dim,
+            source="daemon",
+        )
+
+    local_model = _clean_model(getattr(backend, "model_name", None))
+    resolved_dim = _clean_dim(getattr(backend, "_resolved_dim", None))
+    model_loaded = model_obj is not None
+    local_fp: Optional[str] = None
+
+    if model_loaded:
+        if resolved_dim is None:
+            resolved_dim = _clean_dim(getattr(backend, "dimension", None))
+        local_fp = _clean_fp(getattr(backend, "adapter_fingerprint", None))
+        source: str = "local"
+    elif isinstance(backend, EmbeddingBackend):
+        # 未加载的真实 EmbeddingBackend：严禁落回 backend.dimension 的默认 512，
+        # 也严禁对未探测本地目录的自定义模型（source=="fallback"）猜测适配指纹（#718）。
+        prof = backend.profile
+        profile_reliable = (
+            backend._resolved_profile is not None
+            or backend._explicit_profile is not None
+            or prof.source != "fallback"
+        )
+        if profile_reliable:
+            if resolved_dim is None:
+                cand_dim = (
+                    prof.truncate_dim if prof.truncate_dim is not None else prof.default_dimension
+                )
+                resolved_dim = _clean_dim(cand_dim)
+            local_fp = _clean_fp(compute_adapter_fingerprint(prof))
+        source = "config" if (local_model is not None or local_fp is not None) else "unknown"
+    else:
+        if resolved_dim is None and local_model is not None:
+            resolved_dim = _clean_dim(getattr(backend, "dimension", None))
+        if local_model is not None:
+            local_fp = _clean_fp(getattr(backend, "adapter_fingerprint", None))
+        source = "config" if (local_model is not None or local_fp is not None) else "unknown"
+
+    return RuntimeModelIdentity(
+        model=local_model,
+        adapter_fingerprint=local_fp,
+        dimension=resolved_dim,
+        source=source,  # type: ignore[arg-type]
+    )
 
 
 class EmbeddingBackend:
@@ -113,6 +235,8 @@ class EmbeddingBackend:
         allow_remote_code: bool = False,
     ):
         self.model_name = model_name  # None/"auto" 表示由 device 自动决定
+        # 固化初始配置模型名（不被 load() 的 device 自动推断原地覆盖，供漂移检测使用 #718 B4）
+        self._configured_model_name: Optional[str] = model_name
         self.device = device
         self._explicit_profile = profile
         self._allow_remote_code = allow_remote_code
@@ -122,6 +246,8 @@ class EmbeddingBackend:
         self._use_daemon: Optional[bool] = None  # None=未检测
         self._resolved_device: Optional[str] = None  # 实际解析后的设备
         self._resolved_dim: Optional[int] = None  # 实际嵌入维度
+        self.last_daemon_drift_warning: Optional[str] = None
+        self._drift_warned_message: Optional[str] = None
 
     def _resolve_device(self) -> str:
         """解析 device 字符串为实际设备名"""
@@ -215,6 +341,49 @@ class EmbeddingBackend:
         kwargs["model_kwargs"] = model_kwargs
         return kwargs
 
+    def _check_daemon_drift(
+        self,
+        *,
+        encode_mode: EncodeMode = "document",
+        has_title_or_content: bool = False,
+    ) -> Optional[str]:
+        """检测运行中 daemon 是否与显式配置或非对称编码协议漂移（去重记 WARNING）。"""
+        client = self._daemon_client
+        if client is None or isinstance(client, NonCallableMock):
+            return None
+        raw_model = getattr(client, "health_model", None)
+        remote_model = raw_model if isinstance(raw_model, str) else None
+        raw_fp = getattr(client, "adapter_fingerprint", None)
+        remote_fp = raw_fp if isinstance(raw_fp, str) else None
+
+        expected_profile: Optional[ModelProfile] = self._explicit_profile
+        if (
+            expected_profile is None
+            and isinstance(self._configured_model_name, str)
+            and self._configured_model_name.strip()
+            and self._configured_model_name.strip().lower() != "auto"
+        ):
+            candidate_profile = resolve_model_profile(
+                self._configured_model_name.strip(),
+                allow_remote_code=self._allow_remote_code,
+            )
+            if candidate_profile.source != "fallback":
+                expected_profile = candidate_profile
+
+        warning = detect_daemon_drift(
+            self._configured_model_name,
+            expected_profile,
+            remote_model,
+            remote_fp,
+            encode_mode=encode_mode,
+            has_title_or_content=has_title_or_content,
+        )
+        self.last_daemon_drift_warning = warning
+        if warning and warning != self._drift_warned_message:
+            logger.warning("%s", warning)
+            self._drift_warned_message = warning
+        return warning
+
     def _check_daemon(self) -> bool:
         """检测是否使用 daemon（仅检测一次，缓存结果）"""
         if self._use_daemon is not None:
@@ -236,6 +405,7 @@ class EmbeddingBackend:
                 if client.available:
                     self._daemon_client = client
                     self._use_daemon = True
+                    self._check_daemon_drift()
                     logger.info("使用远程 embedding daemon")
                     return True
         except Exception:
@@ -257,6 +427,59 @@ class EmbeddingBackend:
         has_config = (local / "config.json").is_file()
         has_weight = has_valid_model_weights(local)
         return local if (has_config and has_weight) else None
+
+    def _guard_incomplete_local_model_dir(
+        self, local_path: Optional[Path], *, attempt_repair: bool = True
+    ) -> Optional[Path]:
+        """防护缺少完整 SBERT modules.json 的遗留本地目录静默退化为 Mean Pooling（#731）。
+
+        策略：
+        1. 本地目录具备完整 SBERT 模块清单时直接沿用；
+        2. 否则若 HF Hub 已有完整缓存（权重 + SBERT 模块清单齐全），打告警并回退至 HF Hub；
+        3. 否则在允许时尝试原子补齐一次，补齐失败仍允许降级加载并输出明确 WARNING。
+        """
+        if local_path is None or not self.model_name:
+            return local_path
+
+        from .model_downloader import (
+            ModelDownloader,
+            find_hf_hub_snapshot_dir,
+            has_complete_sbert_modules,
+            has_valid_model_weights,
+        )
+
+        if has_complete_sbert_modules(local_path):
+            return local_path
+
+        hf_snap = find_hf_hub_snapshot_dir(self.model_name)
+        if (
+            hf_snap is not None
+            and has_valid_model_weights(hf_snap)
+            and has_complete_sbert_modules(hf_snap)
+        ):
+            logger.warning(
+                "本地模型目录 %s 缺少完整的 SBERT modules.json/子模块配置，"
+                "改用完整的 HuggingFace Hub 缓存: %s",
+                local_path,
+                hf_snap,
+            )
+            return hf_snap
+
+        if attempt_repair:
+            try:
+                if ModelDownloader(self.model_name).repair_local_sbert_modules():
+                    logger.info("已为遗留本地模型目录补齐 SBERT modules.json: %s", local_path)
+                    return local_path
+            except Exception as exc:
+                logger.debug("补齐遗留本地模型目录 SBERT modules.json 失败: %s", exc)
+
+        logger.warning(
+            "本地模型目录 %s 缺少完整的 SBERT modules.json/子模块配置且未能自动补齐；"
+            "SentenceTransformer 将回退默认 Mean Pooling，可能与标准池化/归一化向量空间不一致，"
+            "建议补齐缓存后执行 `jfox index rebuild`",
+            local_path,
+        )
+        return local_path
 
     def load(self):
         """加载模型（支持多模型画像、安全自动探测、device 自动检测与 GPU 加速）"""
@@ -289,11 +512,17 @@ class EmbeddingBackend:
             # Prefer local model dir; on miss, run ModelDownloader fallback chain
             # (HF -> ModelScope -> curl) before hard-loading via network (#374).
             local_path = self._get_local_model_path()
+            downloaded_now = False
             if local_path is None:
                 if ModelDownloader(self.model_name).ensure_cached():
                     # Download may land in ~/.zettelkasten/.models/ — re-probe;
                     # if it landed in HF hub cache, fall through to name-based load.
                     local_path = self._get_local_model_path()
+                    downloaded_now = True
+
+            local_path = self._guard_incomplete_local_model_dir(
+                local_path, attempt_repair=not downloaded_now
+            )
 
             probe_dir = (
                 local_path if local_path is not None else find_hf_hub_snapshot_dir(self.model_name)
@@ -358,6 +587,10 @@ class EmbeddingBackend:
 
         # 优先使用 daemon
         if self._check_daemon() and self._daemon_client is not None:
+            self._check_daemon_drift(
+                encode_mode=mode,
+                has_title_or_content=(titles is not None or contents is not None),
+            )
             try:
                 if mode == "document" and titles is None and contents is None:
                     return self._daemon_client.encode(texts, batch_size=batch_size)
@@ -589,7 +822,15 @@ def get_backend() -> EmbeddingBackend:
         model_name = config.embedding_model
         if model_name == "auto":
             model_name = None  # 交给 EmbeddingBackend 根据 device 自动决定
-        _backend = EmbeddingBackend(model_name=model_name, device=config.device)
+        allow_remote_code = resolve_allow_remote_code(
+            getattr(config, "embedding_allow_remote_code", False),
+            os.environ.get(_TRUST_REMOTE_CODE_ENV),
+        )
+        _backend = EmbeddingBackend(
+            model_name=model_name,
+            device=config.device,
+            allow_remote_code=allow_remote_code,
+        )
     return _backend
 
 

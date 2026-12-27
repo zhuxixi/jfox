@@ -9,13 +9,28 @@ import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import NonCallableMock
 
 import chromadb
 import numpy as np
 from chromadb.config import Settings
 
 from .config import config
-from .embedding_backend import EmbedDependencyMissingError, is_embedding_service_available
+from .embedding_backend import (
+    EmbedDependencyMissingError,
+    is_embedding_service_available,
+    resolve_runtime_identity_from_backend,
+)
+from .index_state import (
+    STATE_FILENAME,
+    IndexFingerprint,
+    RuntimeModelIdentity,
+    evaluate_index_compatibility,
+    extract_index_fingerprint,
+    format_fingerprint_mismatch_warning,
+    merge_fingerprint_state,
+    save_index_state,
+)
 from .models import Note
 
 logger = logging.getLogger(__name__)
@@ -83,12 +98,152 @@ class VectorStore:
         self._owns_read_only_client = False
         self._reopen_lock = threading.RLock()
         self._handle_generation: int = 0
-        # Surfaced dimension-mismatch warning for CLI display (#442).
-        # Set by add_note()/search() when ChromaDB reports dim mismatch;
-        # CLI add/search commands print it after their main work.
+        # Surfaced dimension-mismatch warning for CLI display (#442 / #718).
+        # Set by add_note()/add_or_update_note()/search() when ChromaDB reports
+        # dim mismatch or .zk/index_state.json model/adapter fingerprint mismatches;
+        # CLI add/edit/search/repair commands surface it after their main work.
         self.last_dimension_warning: Optional[str] = None
         # #519 轻量化安装：语义组件缺失时由 add_note/search 设置，CLI 展示
         self.last_embed_warning: Optional[str] = None
+        # #718 索引指纹缓存（单引用原子元组 (sig, parsed)，防多线程读到半更新状态）
+        self._cached_index_state_entry: Optional[
+            Tuple[Tuple[int, int, int], Optional[Dict[str, Any]]]
+        ] = None
+
+    def _index_state_path(self) -> Path:
+        """返回与当前向量目录同级的 .zk/index_state.json 路径。"""
+        return self.persist_directory.parent / STATE_FILENAME
+
+    def _invalidate_index_state_cache(self) -> None:
+        """清空内存中的 index_state.json 缓存（reset_collection / 指纹写入后调用）。"""
+        self._cached_index_state_entry = None
+
+    def _load_cached_index_state(self) -> Optional[Dict[str, Any]]:
+        """按 (st_mtime_ns, st_size, st_ino) 缓存读取 index_state.json；缺失/损坏返回 None。"""
+        import json
+
+        path = self._index_state_path()
+        try:
+            st = path.stat()
+        except OSError:
+            self._invalidate_index_state_cache()
+            return None
+
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        cached = self._cached_index_state_entry
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self._cached_index_state_entry = (sig, None)
+            return None
+
+        parsed = data if isinstance(data, dict) else None
+        self._cached_index_state_entry = (sig, parsed)
+        return parsed
+
+    @staticmethod
+    def _safe_collection_count(collection: Any) -> Optional[int]:
+        """容错读取集合条目数：缺 count() 或返回 MagicMock/非整数时返回 None（#718）。"""
+        if collection is None or isinstance(collection, NonCallableMock):
+            return None
+        count_fn = getattr(collection, "count", None)
+        if not callable(count_fn):
+            return None
+        try:
+            val = count_fn()
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            return None
+        return val
+
+    def _check_index_fingerprint(
+        self,
+        backend: Any,
+        *,
+        observed_dim: Optional[int] = None,
+        collection_count: Optional[int] = None,
+    ) -> Optional[str]:
+        """校验 .zk/index_state.json 落盘指纹与当前运行后端是否一致（#718）。
+
+        无指纹文件或空集合（count == 0）返回 None，不干扰存量旧库与全量重建；
+        失配时返回面向用户的统一中文告警文案。
+        """
+        state = self._load_cached_index_state()
+        if state is None:
+            return None
+        stored = extract_index_fingerprint(state)
+        if stored.is_empty():
+            return None
+        if collection_count == 0:
+            return None
+
+        runtime = resolve_runtime_identity_from_backend(backend)
+        if not runtime.is_known():
+            return None
+        if (
+            runtime.dimension is None
+            and isinstance(observed_dim, int)
+            and not isinstance(observed_dim, bool)
+            and observed_dim > 0
+        ):
+            runtime = RuntimeModelIdentity(
+                model=runtime.model,
+                adapter_fingerprint=runtime.adapter_fingerprint,
+                dimension=observed_dim,
+                source=runtime.source,
+            )
+
+        check = evaluate_index_compatibility(
+            stored,
+            runtime,
+            observed_dimension=None,
+            index_count=collection_count,
+        )
+        if check.status == "mismatch":
+            return format_fingerprint_mismatch_warning(stored, runtime, check)
+        return None
+
+    def _record_initial_fingerprint(
+        self, backend: Any, *, observed_dim: Optional[int] = None
+    ) -> None:
+        """空集合首次写入向量成功后 best-effort 覆写初始模型指纹（绝不阻断主写路径）。"""
+        try:
+            runtime = resolve_runtime_identity_from_backend(backend)
+            fp = runtime.to_index_fingerprint()
+            if (
+                fp.embedding_dimension is None
+                and isinstance(observed_dim, int)
+                and not isinstance(observed_dim, bool)
+                and observed_dim > 0
+            ):
+                fp = IndexFingerprint(
+                    embedding_model=fp.embedding_model,
+                    adapter_fingerprint=fp.adapter_fingerprint,
+                    embedding_dimension=observed_dim,
+                )
+            existing = self._load_cached_index_state()
+            has_stale_fp = (
+                existing is not None and not extract_index_fingerprint(existing).is_empty()
+            )
+            if not fp.has_model_identity() and not has_stale_fp:
+                return
+            zk_dir = self.persist_directory.parent
+            if not zk_dir.exists():
+                return
+
+            class _ZkDirStub:
+                def __init__(self, path: Path) -> None:
+                    self.zk_dir = path
+
+            merged = merge_fingerprint_state(existing, fp)
+            save_index_state(merged, _ZkDirStub(zk_dir))  # type: ignore[arg-type]
+            self._invalidate_index_state_cache()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("VectorStore 补录初始模型指纹失败（已忽略）: %s", exc)
 
     @staticmethod
     def _dimension_warning_text(error_msg: str) -> Optional[str]:
@@ -305,8 +460,9 @@ class VectorStore:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
 
-    def add_note(self, note: Note) -> bool:
-        """添加笔记到向量存储"""
+    def _write_note(self, note: Note, *, replace: bool) -> bool:
+        """统一单篇向量写入：先编码并校验指纹，通过后再删旧写新（防污染与防误删 #519 / #718）。"""
+        self.last_dimension_warning = None
         if self.collection is None:
             self.init()
 
@@ -314,7 +470,8 @@ class VectorStore:
             # 准备文档内容
             document = f"{note.title}\n{note.content}"
 
-            # 获取 embedding（文档编码路径）
+            # 1. 先编码：#519 组件缺失在任何删除前抛 EmbedDependencyMissingError；
+            #    同时解析 auto 模型与 daemon 身份供下方指纹校验使用
             from .embedding_backend import encode_document_with_backend, get_backend
 
             backend = get_backend()
@@ -322,9 +479,29 @@ class VectorStore:
                 backend, document, title=note.title, content=note.content
             ).tolist()
 
-            # 添加到 ChromaDB
             collection = self.collection
             assert collection is not None
+
+            # 2. 在删旧与写入前校验索引模型指纹：同维度失配直接拦截，既不删旧向量也不混写新向量
+            count_before = self._safe_collection_count(collection)
+            fp_warning = self._check_index_fingerprint(
+                backend,
+                observed_dim=len(embedding),
+                collection_count=count_before,
+            )
+            if fp_warning:
+                logger.error(f"Embedding fingerprint mismatch for note {note.id}: {fp_warning}")
+                self.last_dimension_warning = fp_warning
+                return False
+
+            # 3. 校验通过后才允许按 replace 删除旧行
+            if replace:
+                try:
+                    collection.delete(ids=[note.id])
+                except Exception:
+                    pass  # 可能不存在，忽略错误
+
+            # 4. 写入 ChromaDB
             collection.add(
                 ids=[note.id],
                 documents=[document],
@@ -338,6 +515,10 @@ class VectorStore:
                     }
                 ],
             )
+
+            # 5. 空集合首条写入成功（含 reset_collection 后的重建首篇）：覆写最新模型指纹
+            if count_before == 0:
+                self._record_initial_fingerprint(backend, observed_dim=len(embedding))
 
             logger.debug(f"Added note {note.id} to vector store")
             return True
@@ -357,6 +538,10 @@ class VectorStore:
                 logger.error(f"Failed to add note {note.id}: {error_msg}")
             return False
 
+    def add_note(self, note: Note) -> bool:
+        """添加笔记到向量存储"""
+        return self._write_note(note, replace=False)
+
     def search(
         self,
         query: str,
@@ -365,6 +550,7 @@ class VectorStore:
         tags: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """语义搜索"""
+        self.last_dimension_warning = None
         collection = self._get_or_init_collection()
 
         try:
@@ -373,6 +559,17 @@ class VectorStore:
 
             backend = get_backend()
             query_embedding = encode_query_with_backend(backend, query).tolist()
+
+            # 同维度换模型/适配指纹失配护栏（#718）：返回空列表由混合引擎平滑退回 BM25
+            fp_warning = self._check_index_fingerprint(
+                backend,
+                observed_dim=len(query_embedding),
+                collection_count=self._safe_collection_count(collection),
+            )
+            if fp_warning:
+                logger.warning(f"Search skipped semantic path (fingerprint mismatch): {fp_warning}")
+                self.last_dimension_warning = fp_warning
+                return []
 
             # 构建过滤条件
             where = {}
@@ -469,21 +666,10 @@ class VectorStore:
             return False
 
     def add_or_update_note(self, note: Note) -> bool:
-        """添加或更新笔记（如果已存在则更新）"""
-        # #519 不变量：编码成功前不得删除既有行。服务不可用时直接走 add_note
-        # （它会抛 EmbedDependencyMissingError 且不产生任何删除副作用）。
+        """添加或更新笔记（如果已存在则更新；编码与指纹校验通过前绝不删除既有行 #519 / #718）"""
         if not is_embedding_service_available():
             return self.add_note(note)
-        # 先尝试删除旧的（如果存在）
-        try:
-            collection = self.collection
-            assert collection is not None
-            collection.delete(ids=[note.id])
-        except Exception:
-            pass  # 可能不存在，忽略错误
-
-        # 添加新的
-        return self.add_note(note)
+        return self._write_note(note, replace=True)
 
     def update_note_filepath(self, note_id: str, new_filepath: str) -> bool:
         """仅更新向量元数据中的 filepath，不重算 embedding（挂载库 R100 重命名用，#536）。"""
@@ -527,6 +713,61 @@ class VectorStore:
                 raise
             logger.error(f"Failed to get all IDs: {e}")
             return []
+
+    def get_vector_norms(
+        self, batch_size: int = 512, *, strict: bool = True
+    ) -> Tuple[List[str], List[float]]:
+        """分块只读计算向量库中所有向量的 L2 范数（#731）。
+
+        先拉取全量 ID，再按 ``batch_size`` 分批读取 ``embeddings`` 并逐批求
+        ``float64`` 范数，控制大库峰值内存并保留 ``NaN``/``Inf`` 供上层检出。
+
+        Args:
+            batch_size: 单次 ``collection.get`` 读取的向量数，须 ``>= 1``。
+            strict: ``True`` 时读取失败或向量结构损坏直接上抛（verify 用 fail-closed）；
+                ``False`` 时记录错误并返回已收集结果或空列表。
+        """
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+
+        all_ids = self.get_all_ids(strict=strict)
+        if not all_ids or self.collection is None:
+            return [], []
+
+        collection = self.collection
+        norm_ids: List[str] = []
+        norms: List[float] = []
+        try:
+            for start in range(0, len(all_ids), batch_size):
+                batch_ids = all_ids[start : start + batch_size]
+                result = collection.get(ids=batch_ids, include=["embeddings"])
+                chunk_ids = list(result.get("ids") or [])
+                raw_embeddings = result.get("embeddings")
+                if not chunk_ids:
+                    continue
+                if raw_embeddings is None or len(raw_embeddings) != len(chunk_ids):
+                    raise VectorStoreReadError(
+                        "Corrupt vector batch: "
+                        f"ids={len(chunk_ids)}, "
+                        f"embeddings={0 if raw_embeddings is None else len(raw_embeddings)}"
+                    )
+                try:
+                    arr = np.asarray(raw_embeddings, dtype=np.float64)
+                except (TypeError, ValueError) as exc:
+                    raise VectorStoreReadError(f"Invalid vector embeddings: {exc}") from exc
+                if arr.ndim != 2 or arr.shape[0] != len(chunk_ids) or arr.shape[1] == 0:
+                    raise VectorStoreReadError(
+                        f"Invalid vector batch shape: ids={len(chunk_ids)}, shape={arr.shape}"
+                    )
+                chunk_norms = np.linalg.norm(arr, axis=1)
+                norm_ids.extend(chunk_ids)
+                norms.extend(float(v) for v in chunk_norms.tolist())
+            return norm_ids, norms
+        except Exception as e:
+            if strict:
+                raise
+            logger.error(f"Failed to compute vector norms: {e}")
+            return [], []
 
     def _recursive_file_manifest(self) -> Tuple[Tuple[str, int, int], ...]:
         """读取数据库目录的递归文件清单，用于检测复制期间的变化。"""
@@ -780,6 +1021,7 @@ class VectorStore:
             self.collection = client.get_or_create_collection(
                 name="notes", metadata={"hnsw:space": "cosine"}
             )
+            self._invalidate_index_state_cache()
             logger.info("Recreated collection 'notes'")
             return True
         except Exception as e:

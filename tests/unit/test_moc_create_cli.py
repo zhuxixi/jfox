@@ -241,11 +241,13 @@ def test_create_propagates_resolution_and_skips_stability():
     assert diagnose.call_args.kwargs["suggest_resolution"] == 2.0
     assert diagnose.call_args.kwargs["k"] == 15
     assert diagnose.call_args.kwargs["min_sim_percentile"] is None
+    assert diagnose.call_args.kwargs["link_weight"] == 0.5
     assert diagnose.call_args.kwargs["compute_stability"] is False
     payload = json.loads(_strip_ansi(result.output))
     assert payload["resolution"] == 2.0
     assert payload["k"] == 15
     assert payload["min_sim_percentile"] is None
+    assert payload["link_weight"] == 0.5
 
 
 def test_create_propagates_k_and_min_sim_percentile_without_kb_collision():
@@ -270,6 +272,8 @@ def test_create_propagates_k_and_min_sim_percentile_without_kb_collision():
                 "10",
                 "--min-sim-percentile",
                 "85",
+                "--link-weight",
+                "0",
                 "-k",
                 "work",
                 "--json",
@@ -280,9 +284,11 @@ def test_create_propagates_k_and_min_sim_percentile_without_kb_collision():
     mock_use_kb.assert_called_once_with("work")
     assert diagnose.call_args.kwargs["k"] == 10
     assert diagnose.call_args.kwargs["min_sim_percentile"] == 85.0
+    assert diagnose.call_args.kwargs["link_weight"] == 0.0
     payload = json.loads(_strip_ansi(result.output))
     assert payload["k"] == 10
     assert payload["min_sim_percentile"] == 85.0
+    assert payload["link_weight"] == 0.0
 
 
 @pytest.mark.parametrize(
@@ -291,6 +297,8 @@ def test_create_propagates_k_and_min_sim_percentile_without_kb_collision():
         (["--k", "0"], "k must be at least 1"),
         (["--min-sim-percentile", "-1"], "min_sim_percentile must be between 0 and 100"),
         (["--min-sim-percentile", "101"], "min_sim_percentile must be between 0 and 100"),
+        (["--link-weight", "-0.1"], "link_weight must be non-negative"),
+        (["--link-weight", "nan"], "link_weight must be non-negative"),
     ],
 )
 def test_create_validates_knn_options_in_json_mode(args, message):

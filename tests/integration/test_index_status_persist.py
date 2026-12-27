@@ -36,6 +36,7 @@ class TestIndexStatusFields:
             "last_repair",
             "last_repair_repaired",
             "last_repair_removed",
+            "model_fingerprint",
         }
         assert "total_indexed" not in data
         assert "pending_changes" not in data
@@ -45,6 +46,8 @@ class TestIndexStatusFields:
         # 全新临时库无 repair 计数记录（缺失键为 None，非 0）
         assert data["last_repair_repaired"] is None
         assert data["last_repair_removed"] is None
+        assert data["model_fingerprint"]["indexed_model"] == "unknown"
+        assert data["model_fingerprint"]["status"] == "empty"
 
     def test_status_table_mode_renders(self, cli):
         self._reset_global_config_cache()

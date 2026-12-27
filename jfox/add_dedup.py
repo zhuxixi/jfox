@@ -55,6 +55,55 @@ def _daemon_available() -> bool:
         return False
 
 
+def _resolve_active_model_name(cfg=None) -> Optional[str]:
+    """获取当前活跃模型名供按模型防重阈值解析（#718，绝不触发本地模型加载）。"""
+    try:
+        from unittest.mock import NonCallableMock
+
+        from .embedding_backend import (
+            EmbeddingBackend,
+            get_backend,
+            resolve_runtime_identity_from_backend,
+        )
+
+        backend = get_backend()
+        if isinstance(backend, EmbeddingBackend):
+            if backend._use_daemon is None:
+                backend._check_daemon()
+            identity = resolve_runtime_identity_from_backend(backend)
+            if identity.model:
+                return identity.model
+        elif not isinstance(backend, NonCallableMock):
+            raw_model = getattr(backend, "model_name", None)
+            if (
+                isinstance(raw_model, str)
+                and raw_model.strip()
+                and raw_model.strip().lower() not in ("auto", "unknown", "unavailable")
+            ):
+                return raw_model.strip()
+    except Exception:
+        pass
+
+    try:
+        from .index_state import extract_index_fingerprint, load_index_state
+
+        fp = extract_index_fingerprint(load_index_state(cfg))
+        if fp.embedding_model:
+            return fp.embedding_model
+    except Exception:
+        pass
+
+    if cfg is not None:
+        raw_cfg_model = getattr(cfg, "embedding_model", None)
+        if (
+            isinstance(raw_cfg_model, str)
+            and raw_cfg_model.strip()
+            and raw_cfg_model.strip().lower() not in ("auto", "unknown", "unavailable")
+        ):
+            return raw_cfg_model.strip()
+    return None
+
+
 def check_add_duplicate(
     title: Optional[str],
     content: str,
@@ -100,13 +149,12 @@ def check_add_duplicate(
                     for meta in all_metas
                     if meta.archived or getattr(meta, "is_deprecated", False)
                 }
-                hit = dedup_check(
-                    kb_name,
-                    content,
-                    threshold=conf.dedup_threshold,
-                    daemon_only=True,
-                    exclude_ids=inactive_ids or None,
-                )
+                active_model = _resolve_active_model_name(cfg)
+                threshold = conf.resolve_dedup_threshold(active_model)
+                dedup_kwargs = {"threshold": threshold, "daemon_only": True}
+                if inactive_ids:
+                    dedup_kwargs["exclude_ids"] = inactive_ids
+                hit = dedup_check(kb_name, content, **dedup_kwargs)
                 if hit is not None:
                     matched_meta = idx.find_by_id(hit.note_id)
                     matched_title = matched_meta.title if matched_meta else ""

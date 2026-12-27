@@ -12,6 +12,7 @@ from jfox.bm25_index import BM25Index
 from jfox.config import ZKConfig
 from jfox.moc.cluster import (
     DEFAULT_K,
+    DEFAULT_LINK_WEIGHT,
     DEFAULT_RESOLUTION,
     MAX_DENSE_CLUSTER_NOTES,
     MocDiagnoseError,
@@ -24,7 +25,9 @@ from jfox.moc.cluster import (
     cluster_labels,
     compute_similarity,
     diagnose_moc_density,
+    extract_permanent_link_edges,
     find_clusters,
+    fuse_explicit_links,
     semantic_orphan_indices,
     similarity_floor,
 )
@@ -948,3 +951,153 @@ def test_find_clusters_is_deterministic_and_uses_fixed_parameters():
         "resolution": 1.0,
         "seed": 42,
     }
+
+
+def _meta_with_links(
+    note_id: str,
+    links: list[str],
+    *,
+    note_type: NoteType = NoteType.PERMANENT,
+    archived: bool = False,
+) -> NoteMeta:
+    return NoteMeta(
+        id=note_id,
+        title=f"Title {note_id}",
+        type=note_type,
+        filepath=f"/tmp/{note_id}.md",
+        links=links,
+        archived=archived,
+    )
+
+
+def test_link_fusion_extract_excludes_non_permanent_archived_self_and_dangling():
+    """#732 防泄漏：仅保留活跃已向量化 permanent 之间的去重无向边。"""
+    live_ids = ["p0", "p1", "p2", "s0", "a0"]
+    all_meta = {
+        "p0": _meta_with_links("p0", ["p0", "p1", "s0", "a0", "missing", "unvectorized"]),
+        "p1": _meta_with_links("p1", ["p0", "p2"]),
+        "p2": _meta_with_links("p2", ["p1"]),
+        "s0": _meta_with_links("s0", ["p0", "p1", "p2"], note_type=NoteType.STRUCTURE),
+        "a0": _meta_with_links("a0", ["p0", "p2"], archived=True),
+        "unvectorized": _meta_with_links("unvectorized", ["p0"]),
+    }
+
+    edges = extract_permanent_link_edges(live_ids, all_meta)
+
+    assert edges == [(0, 1), (1, 2)]
+
+
+def test_link_fusion_sem_degsqrt_weights_and_hub_dampening():
+    """#732 sem_degsqrt：精确计算度对称惩罚边权、叠加已有边并跳过非正/NaN 相似度。"""
+    sim = np.array(
+        [
+            [0.0, 0.8, 0.6, -0.2, float("nan")],
+            [0.8, 0.0, 0.5, 0.4, 0.3],
+            [0.6, 0.5, 0.0, 0.4, 0.3],
+            [-0.2, 0.4, 0.4, 0.0, 0.2],
+            [float("nan"), 0.3, 0.3, 0.2, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    base = nx.Graph()
+    base.add_nodes_from(range(5))
+    base.add_edge(0, 1, weight=0.8)
+
+    # 节点 0 连向 1, 2, 3, 4（度 4）；节点 1 只连 0（度 1）；含双向重复 (1, 0) 与自环 (2, 2)。
+    edges = [(0, 1), (1, 0), (0, 2), (0, 3), (0, 4), (2, 2)]
+    fused = fuse_explicit_links(base, sim, edges, link_weight=0.5)
+
+    # 默认 in_place=False 不修改原图。
+    assert set(base.edges()) == {(0, 1)}
+    assert base[0][1]["weight"] == pytest.approx(0.8)
+
+    # (0, 1) 已有语义边 0.8 + 0.5 * 0.8 / sqrt(4 * 1) = 1.0。
+    assert fused[0][1]["weight"] == pytest.approx(0.8 + 0.5 * 0.8 / 2.0)
+    # (0, 2) 新建边 0.5 * 0.6 / sqrt(4 * 1) = 0.15。
+    assert fused[0][2]["weight"] == pytest.approx(0.5 * 0.6 / 2.0)
+    # (0, 3) 负相似度、(0, 4) NaN 均跳过不建边。
+    assert not fused.has_edge(0, 3)
+    assert not fused.has_edge(0, 4)
+
+
+def test_link_fusion_zero_weight_and_empty_edges_match_pure_mknn():
+    """#732 冷启动与逃生舱：link_weight=0 或零链接库与纯 mKNN 逐边逐权完全一致。"""
+    sim = compute_similarity(VECTORS)
+    base = build_knn_graph(sim, k=2)
+
+    same_zero = fuse_explicit_links(base, sim, [(0, 2), (1, 3)], link_weight=0.0)
+    same_empty = fuse_explicit_links(base, sim, [], link_weight=DEFAULT_LINK_WEIGHT)
+
+    for candidate in (same_zero, same_empty):
+        assert set(candidate.edges()) == set(base.edges())
+        for u, v in base.edges():
+            assert candidate[u][v]["weight"] == pytest.approx(base[u][v]["weight"])
+
+
+def test_link_fusion_in_place_and_validation_errors():
+    sim = np.array([[0.0, 0.5], [0.5, 0.0]], dtype=np.float32)
+    graph = nx.Graph()
+    graph.add_nodes_from([0, 1])
+
+    returned = fuse_explicit_links(graph, sim, [(0, 1)], link_weight=0.5, in_place=True)
+    assert returned is graph
+    assert graph[0][1]["weight"] == pytest.approx(0.25)
+
+    with pytest.raises(ValueError, match="link_weight"):
+        fuse_explicit_links(graph, sim, [(0, 1)], link_weight=-0.1)
+    with pytest.raises(ValueError, match="link_weight"):
+        fuse_explicit_links(graph, sim, [(0, 1)], link_weight=float("nan"))
+    with pytest.raises(ValueError, match="out of range"):
+        fuse_explicit_links(graph, sim, [(0, 5)], link_weight=0.5)
+    with pytest.raises(ValueError, match="square matrix"):
+        fuse_explicit_links(graph, np.zeros((2, 3), dtype=np.float32), [(0, 1)], link_weight=0.5)
+
+
+def test_diagnose_link_weight_propagates_and_validates():
+    """#732 diagnose_moc_density 透传 link_weight 并在 link_weight > 0 时融合显式边。"""
+    config = ZKConfig(base_dir=Path("/tmp/moc-link-fusion-test"))
+    # p0 与 p1 语义高度相似、p2 略偏离（k=1 下 p2 与 p0/p1 不互邻），但有显式链 p2 -> p0/p1。
+    metas = [
+        _meta_with_links("p0", ["p1", "p2"]),
+        _meta_with_links("p1", ["p0", "p2"]),
+        _meta_with_links("p2", ["p0", "p1"]),
+    ]
+    embeddings = np.array(
+        [
+            [1.0, 0.0],
+            [0.99, 0.14],
+            [0.6, 0.8],
+        ],
+        dtype=np.float32,
+    )
+    vector_store = MagicMock()
+    vector_store.get_all_embeddings.return_value = (["p0", "p1", "p2"], [{}, {}, {}], embeddings)
+    note_index = MagicMock()
+    note_index.get_all_meta.return_value = metas
+    graph = MagicMock()
+    graph.build.return_value = graph
+    graph.graph.in_degree.return_value = 0
+    graph.graph.out_degree.return_value = 0
+
+    with (
+        patch("jfox.moc.cluster.get_note_index", return_value=note_index),
+        patch("jfox.moc.cluster.VectorStore", return_value=vector_store),
+        patch("jfox.moc.cluster.BM25Index", return_value=MagicMock(doc_ids=[], doc_types=[])),
+        patch("jfox.moc.cluster.KnowledgeGraph", return_value=graph),
+    ):
+        pure = diagnose_moc_density(
+            config, [1.0], min_size=3, suggest_resolution=1.0, top=5, k=1, link_weight=0.0
+        )
+        fused = diagnose_moc_density(
+            config, [1.0], min_size=3, suggest_resolution=1.0, top=5, k=1, link_weight=0.5
+        )
+        with pytest.raises(ValueError, match="link_weight"):
+            diagnose_moc_density(
+                config, [1.0], min_size=2, suggest_resolution=1.0, top=5, link_weight=-0.5
+            )
+
+    assert pure.suggest is not None and pure.suggest.link_weight == 0.0
+    assert pure.resolution_sweep[0].cluster_count == 0  # k=1 纯语义下 p2 孤立，凑不够 min_size=3
+    assert fused.suggest is not None and fused.suggest.link_weight == 0.5
+    assert fused.resolution_sweep[0].cluster_count == 1  # 显式链将 p2 拉入三人社区
+    assert fused.suggest.clusters[0].size == 3

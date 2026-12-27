@@ -60,7 +60,14 @@ class IncompatibleModelError(RuntimeError):
 
 @dataclass(frozen=True)
 class ModelProfile:
-    """Embedding 模型适配画像（不可变数据契约）。"""
+    """Embedding 模型适配画像（不可变数据契约）。
+
+    字段语义说明：
+    - ``max_seq_length`` 为声明式能力元数据（模型宣称的最大上下文窗口，供诊断与 #720 模型雷达参考）；
+      运行时不在 ``EmbeddingBackend.load()`` 中强制覆写 ``SentenceTransformer.max_seq_length``，
+      以尊重模型包自身 ``sentence_bert_config.json`` 的安全截断上限，防止 32K+ 长上下文模型在
+      低显存显卡上遇到长笔记时触发 O(L^2) 显存溢出（PR #729 Advisory #2）。
+    """
 
     model_id: str
     query_prompt_name: Optional[str] = None
@@ -70,6 +77,7 @@ class ModelProfile:
     normalize_embeddings: Optional[bool] = None
     default_dimension: Optional[int] = None
     truncate_dim: Optional[int] = None
+    # 声明式能力元数据（非运行时强制截断覆写，详见类 docstring）
     max_seq_length: Optional[int] = None
     dtype_policy: DtypePolicy = "default"
     config_kwargs: Mapping[str, Any] = field(default_factory=dict)
@@ -148,6 +156,8 @@ BUILTIN_MODEL_PROFILES: Dict[str, ModelProfile] = {
         dtype_policy="prefer_bf16",
         source="builtin",
     ),
+    # 注：该模型上游 config.json 含 auto_map 且 model_type="new"，在未原生内建该类型的
+    # transformers 版本上需显式开启 embedding_allow_remote_code=true 或 JFOX_EMBED_TRUST_REMOTE_CODE=1
     "Alibaba-NLP/gte-multilingual-base": ModelProfile(
         model_id="Alibaba-NLP/gte-multilingual-base",
         default_dimension=768,
@@ -232,7 +242,9 @@ def _validate_config_compatibility(
                     model_name,
                     "requires_trust_remote_code",
                     f"config.json 含 auto_map 且 model_type={model_type!r} 未内建在当前 transformers，"
-                    "默认禁止 trust_remote_code",
+                    "默认禁止 trust_remote_code（确认可信后可执行 "
+                    "`jfox config set embedding_allow_remote_code true` 或设置 "
+                    "JFOX_EMBED_TRUST_REMOTE_CODE=1 启用）",
                 )
             return
         if isinstance(model_type, str) and model_type and not native_supported:
@@ -245,7 +257,9 @@ def _validate_config_compatibility(
         raise IncompatibleModelError(
             model_name,
             "requires_trust_remote_code",
-            "config.json 含 auto_map 且无法确认原生架构支持，默认禁止 trust_remote_code",
+            "config.json 含 auto_map 且无法确认原生架构支持，默认禁止 trust_remote_code"
+            "（确认可信后可执行 `jfox config set embedding_allow_remote_code true` 或设置 "
+            "JFOX_EMBED_TRUST_REMOTE_CODE=1 启用）",
         )
 
 
@@ -517,3 +531,113 @@ def compute_adapter_fingerprint(profile: ModelProfile) -> str:
         "utf-8"
     )
     return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def profile_requires_encode_mode(profile: ModelProfile) -> bool:
+    """判定模型画像是否依赖非对称 query/document 编码协议或 MRL 截断（#718 / PR #729 A3）。"""
+    return any(
+        (
+            bool(profile.query_prompt_name),
+            bool(profile.query_prefix),
+            bool(profile.document_prompt_name),
+            bool(profile.document_template),
+            profile.truncate_dim is not None,
+        )
+    )
+
+
+def detect_daemon_drift(
+    configured_model: Optional[str],
+    expected_profile: Optional[ModelProfile],
+    remote_model: Optional[str],
+    remote_fingerprint: Optional[str],
+    *,
+    encode_mode: EncodeMode = "document",
+    has_title_or_content: bool = False,
+) -> Optional[str]:
+    """检测运行中 daemon 与客户端配置/编码协议是否漂移（纯函数，零误报兼容旧 daemon 与 auto）。
+
+    检测两类风险：
+    1. 显式配置了模型（非 None / 非 "auto"）或显式画像，但运行中的 daemon 模型或适配指纹不一致；
+    2. 运行中 daemon 为旧版（/health 未上报 adapter_fingerprint），且目标模型依赖非对称编码协议
+       （旧服务端会静默丢弃 mode / titles / contents）。
+
+    对于 configured_model 为 None/"auto" 且服务对称模型（如 BAAI/bge-m3）的场景，绝不误报，
+    以保护无 [embed] 精简 CLI 与尚未重启的存量 daemon。
+    """
+    cfg_model = (
+        configured_model.strip()
+        if isinstance(configured_model, str)
+        and configured_model.strip()
+        and configured_model.strip().lower() != "auto"
+        else None
+    )
+    rem_model = (
+        remote_model.strip()
+        if isinstance(remote_model, str)
+        and remote_model.strip()
+        and remote_model.strip().lower() not in ("unknown", "unavailable")
+        else None
+    )
+    rem_fp = (
+        remote_fingerprint.strip()
+        if isinstance(remote_fingerprint, str) and remote_fingerprint.strip()
+        else None
+    )
+
+    can_compare_fp = expected_profile is not None and expected_profile.source != "fallback"
+
+    if cfg_model is not None and rem_model is not None:
+        if rem_model != cfg_model:
+            return (
+                f"运行中的 embedding daemon 模型 ({rem_model}) 与当前配置 ({cfg_model}) 不一致，"
+                "请执行 `jfox daemon restart` 使新配置生效。"
+            )
+        if can_compare_fp and rem_fp is not None:
+            assert expected_profile is not None
+            exp_fp = compute_adapter_fingerprint(expected_profile)
+            if rem_fp != exp_fp:
+                return (
+                    f"运行中的 embedding daemon 适配指纹 ({rem_fp}) 与当前画像 ({exp_fp}) 不一致，"
+                    "请执行 `jfox daemon restart` 同步最新适配配置。"
+                )
+    elif (
+        can_compare_fp
+        and expected_profile is not None
+        and expected_profile.model_id
+        and expected_profile.model_id.lower() != "auto"
+        and rem_fp is not None
+    ):
+        exp_fp = compute_adapter_fingerprint(expected_profile)
+        if rem_fp != exp_fp:
+            return (
+                f"运行中的 embedding daemon 适配指纹 ({rem_fp}) 与当前画像 ({exp_fp}) 不一致，"
+                "请执行 `jfox daemon restart` 同步最新适配配置。"
+            )
+
+    if rem_fp is None:
+        eff_profile: Optional[ModelProfile] = None
+        if (
+            expected_profile is not None
+            and expected_profile.model_id
+            and expected_profile.model_id.lower() != "auto"
+        ):
+            eff_profile = expected_profile
+        elif cfg_model is not None:
+            eff_profile = get_builtin_profile(cfg_model)
+        elif rem_model is not None:
+            eff_profile = get_builtin_profile(rem_model)
+
+        if eff_profile is not None and profile_requires_encode_mode(eff_profile):
+            extra = (
+                "（本次请求包含 query/title/content 非对称编码参数）"
+                if (encode_mode != "document" or has_title_or_content)
+                else ""
+            )
+            return (
+                f"运行中的 embedding daemon 版本过旧（/health 未上报 adapter_fingerprint），"
+                f"模型 '{eff_profile.model_id}' 的非对称编码参数可能被旧服务端静默忽略{extra}，"
+                "请执行 `jfox daemon restart` 重启更新。"
+            )
+
+    return None
