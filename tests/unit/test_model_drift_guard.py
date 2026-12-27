@@ -1097,3 +1097,165 @@ class TestPrePushRegressionGuards:
         assert st_after is not None
         assert st_after["embedding_model"] == "Qwen/Qwen3-Embedding-0.6B"
         assert st_after["adapter_fingerprint"] == "cccc3333dddd4444"
+
+    def test_mount_sync_full_interrupted_recovers_via_incremental_sync(self, tmp_path: Path):
+        """#718 CR-1：--full 在 reset_collection 前先写 semantic_pending 检查点，中途崩溃后增量同步自动补全。"""
+        from jfox.mount.state import load_mount_state
+        from jfox.mount.sync import execute_mount_sync
+
+        source_dir = tmp_path / "src_crash"
+        source_dir.mkdir()
+        (source_dir / "a.md").write_text(
+            "---\nid: '20261227020001'\ntitle: NoteA\ntype: permanent\n---\n\nBody A\n",
+            encoding="utf-8",
+        )
+        (source_dir / "b.md").write_text(
+            "---\nid: '20261227020002'\ntitle: NoteB\ntype: permanent\n---\n\nBody B\n",
+            encoding="utf-8",
+        )
+        kb_root = tmp_path / "kb_root_crash"
+        entry = KnowledgeBaseEntry(
+            name="crash_ro",
+            path=str(source_dir),
+            created="2026-12-27",
+            readonly=True,
+            mount_type="dir",
+        )
+        mount_cfg = ZKConfig.for_entry(entry, kb_root=kb_root)
+        fake_bm25 = types.SimpleNamespace(
+            check_stale_and_reload=lambda: None,
+            add_documents_batch=lambda docs: len(docs),
+            remove_documents_batch=lambda ids: len(ids),
+        )
+
+        # 1. 先完成一次基线同步，落盘干净的 mount_state.json（semantic_pending=[]）
+        indexed_ids: set[str] = set()
+        crash_on_second = False
+        upsert_calls = 0
+
+        class _InterruptibleStore:
+            def reset_collection(self):
+                # 断言 reset 执行时磁盘已先落盘 semantic_pending 检查点
+                ckpt = load_mount_state(mount_cfg.zk_dir)
+                assert ckpt is not None
+                assert set(ckpt.semantic_pending) == {"a.md", "b.md"}
+                indexed_ids.clear()
+                return True
+
+            def add_or_update_note(self, note):
+                nonlocal upsert_calls
+                upsert_calls += 1
+                if crash_on_second and upsert_calls == 2:
+                    raise KeyboardInterrupt("simulated Ctrl-C mid --full")
+                indexed_ids.add(note.id)
+                return True
+
+            def delete_notes_batch(self, ids):
+                return True
+
+        store = _InterruptibleStore()
+        qwen = _StubModelBackend("Qwen/Qwen3-Embedding-0.6B", "cccc3333dddd4444", dim=4)
+        with patch("jfox.embedding_backend.get_backend", return_value=qwen):
+            rep_init = execute_mount_sync(
+                entry,
+                force_full=False,
+                kb_root=kb_root,
+                vector_store=store,
+                bm25_index=fake_bm25,
+                embed_available_fn=lambda: True,
+            )
+            assert rep_init.errors == []
+            assert indexed_ids == {"20261227020001", "20261227020002"}
+
+            # 2. 执行 --full 但在第 2 篇模拟 KeyboardInterrupt 崩溃
+            crash_on_second = True
+            upsert_calls = 0
+            with pytest.raises(KeyboardInterrupt, match="simulated Ctrl-C"):
+                execute_mount_sync(
+                    entry,
+                    force_full=True,
+                    kb_root=kb_root,
+                    vector_store=store,
+                    bm25_index=fake_bm25,
+                    embed_available_fn=lambda: True,
+                )
+            # 此时仅回填了 1 篇，但 mount_state.json 保留了待补全检查点
+            assert len(indexed_ids) == 1
+            st_mid = load_mount_state(mount_cfg.zk_dir)
+            assert st_mid is not None
+            assert set(st_mid.semantic_pending) == {"a.md", "b.md"}
+
+            # 3. 后续普通增量同步（force_full=False，模拟 daemon auto-sync）自动补齐全部缺失向量
+            crash_on_second = False
+            rep_recover = execute_mount_sync(
+                entry,
+                force_full=False,
+                kb_root=kb_root,
+                vector_store=store,
+                bm25_index=fake_bm25,
+                embed_available_fn=lambda: True,
+            )
+        assert rep_recover.errors == []
+        assert indexed_ids == {"20261227020001", "20261227020002"}
+        st_final = load_mount_state(mount_cfg.zk_dir)
+        assert st_final is not None
+        assert st_final.semantic_pending == []
+
+    def test_mount_sync_full_aborts_reset_when_checkpoint_save_fails(self, tmp_path: Path):
+        """#718 CR-1 fail-closed：落盘检查点失败时不得清空既有向量集合。"""
+        from jfox.mount.sync import execute_mount_sync
+
+        source_dir = tmp_path / "src_fail_ckpt"
+        source_dir.mkdir()
+        (source_dir / "a.md").write_text(
+            "---\nid: '20261227020010'\ntitle: NoteA\ntype: permanent\n---\n\nBody A\n",
+            encoding="utf-8",
+        )
+        kb_root = tmp_path / "kb_root_fail_ckpt"
+        entry = KnowledgeBaseEntry(
+            name="ckpt_fail_ro",
+            path=str(source_dir),
+            created="2026-12-27",
+            readonly=True,
+            mount_type="dir",
+        )
+        fake_bm25 = types.SimpleNamespace(
+            check_stale_and_reload=lambda: None,
+            add_documents_batch=lambda docs: len(docs),
+            remove_documents_batch=lambda ids: len(ids),
+        )
+        reset_called = []
+
+        class _GuardStore:
+            def reset_collection(self):
+                reset_called.append(True)
+                return True
+
+            def add_or_update_note(self, note):
+                return True
+
+            def delete_notes_batch(self, ids):
+                return True
+
+        store = _GuardStore()
+        qwen = _StubModelBackend("Qwen/Qwen3-Embedding-0.6B", "cccc3333dddd4444", dim=4)
+        with patch("jfox.embedding_backend.get_backend", return_value=qwen):
+            execute_mount_sync(
+                entry,
+                force_full=False,
+                kb_root=kb_root,
+                vector_store=store,
+                bm25_index=fake_bm25,
+                embed_available_fn=lambda: True,
+            )
+            with patch("jfox.mount.sync.save_mount_state", return_value=False):
+                rep = execute_mount_sync(
+                    entry,
+                    force_full=True,
+                    kb_root=kb_root,
+                    vector_store=store,
+                    bm25_index=fake_bm25,
+                    embed_available_fn=lambda: True,
+                )
+        assert reset_called == []
+        assert any("pre-reset checkpoint" in e for e in rep.errors)

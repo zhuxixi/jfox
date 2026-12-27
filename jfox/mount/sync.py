@@ -539,10 +539,27 @@ def execute_mount_sync(
             warnings=warnings,
         )
 
-        # #718 B3：force_full 全量同步且扫描健康时先重置旧向量集合，确保同/跨维度换模型可迁移重建
+        # #718 B3：force_full 全量同步且扫描健康时先重置旧向量集合，确保同/跨维度换模型可迁移重建。
+        # 防崩溃静默丢索引：reset_collection() 清空向量前先把全部待写文件落盘为 semantic_pending
+        # 检查点；若中途被 Ctrl-C/进程崩溃打断，下一次增量同步（含 daemon auto-sync）会自动补回全部向量。
         if force_full and semantic_enabled and vector_store is not None and not scan_errors:
             reset_fn = getattr(vector_store, "reset_collection", None)
             if callable(reset_fn):
+                checkpoint_pending = sorted(pending_set | set(plan.to_upsert))
+                if prev_state is not None and checkpoint_pending:
+                    checkpoint_state = MountState(
+                        last_commit=prev_state.last_commit,
+                        filter_signature=prev_state.filter_signature,
+                        files=dict(prev_files),
+                        semantic_pending=checkpoint_pending,
+                        last_synced=prev_state.last_synced,
+                    )
+                    if not save_mount_state(cfg.zk_dir, checkpoint_state):
+                        report.errors.append(
+                            "failed to persist pre-reset checkpoint to mount_state.json; "
+                            "aborted full vector reset"
+                        )
+                        return report
                 reset_fn()
 
         new_files: Dict[str, TrackedFile] = dict(prev_files)
