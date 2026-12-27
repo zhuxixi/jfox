@@ -73,7 +73,7 @@ for _lib in (
 logger = logging.getLogger(__name__)
 
 # config set 支持的配置项
-_VALID_CONFIG_KEYS = {"device", "embedding_model", "batch_size"}
+_VALID_CONFIG_KEYS = {"device", "embedding_model", "batch_size", "embedding_allow_remote_code"}
 
 # 创建应用
 app = typer.Typer(
@@ -236,9 +236,250 @@ def _display_dimension(value: Optional[int]) -> str:
     return "unknown" if value is None else str(value)
 
 
-def _index_status_payload(vs_stats: dict, bm25_stats: dict, state: Optional[dict]) -> dict:
-    """#539 组装 index status 输出（纯函数，JSON/table 两态共用取数源）。"""
+def _build_index_model_fingerprint_payload(
+    state: Optional[dict],
+    *,
+    current: Optional[Any] = None,
+    observed_dimension: Optional[int] = None,
+    index_count: Optional[int] = None,
+) -> dict:
+    """#718 组装索引模型指纹与一致性状态载荷（纯函数，JSON/table 两态共用）。"""
+    from .index_state import (
+        UNKNOWN_MODEL_LABEL,
+        RuntimeModelIdentity,
+        evaluate_index_compatibility,
+        extract_index_fingerprint,
+    )
+
+    stored = extract_index_fingerprint(state)
+    runtime = (
+        current
+        if isinstance(current, RuntimeModelIdentity)
+        else RuntimeModelIdentity(source="unknown")
+    )
+    check = evaluate_index_compatibility(
+        stored,
+        runtime,
+        observed_dimension=observed_dimension,
+        index_count=index_count,
+    )
+    return {
+        "indexed_model": stored.embedding_model or UNKNOWN_MODEL_LABEL,
+        "indexed_fingerprint": stored.adapter_fingerprint,
+        "indexed_dimension": check.indexed_dimension,
+        "current_model": runtime.model,
+        "current_fingerprint": runtime.adapter_fingerprint,
+        "current_dimension": runtime.dimension,
+        "current_source": runtime.source,
+        "status": check.status,
+        "consistent": check.consistent,
+        "mismatch_reasons": list(check.reasons),
+    }
+
+
+def _resolve_readonly_runtime_identity() -> Any:
+    """纯只读解析当前运行期模型身份（绝不加载本地模型或下载权重，#718）。"""
+    from .daemon.process import get_daemon_status
+    from .index_state import RuntimeModelIdentity
+
+    try:
+        daemon_info = get_daemon_status()
+    except Exception:
+        daemon_info = None
+
+    if isinstance(daemon_info, dict):
+        raw_model = daemon_info.get("model")
+        model_val = (
+            raw_model.strip()
+            if isinstance(raw_model, str)
+            and raw_model.strip()
+            and raw_model.strip().lower() not in ("auto", "unknown", "unavailable")
+            else None
+        )
+        raw_fp = daemon_info.get("adapter_fingerprint")
+        fp_val = raw_fp.strip() if isinstance(raw_fp, str) and raw_fp.strip() else None
+        raw_dim = daemon_info.get("dimension")
+        dim_val = (
+            raw_dim
+            if isinstance(raw_dim, int) and not isinstance(raw_dim, bool) and raw_dim > 0
+            else None
+        )
+        return RuntimeModelIdentity(
+            model=model_val,
+            adapter_fingerprint=fp_val,
+            dimension=dim_val,
+            source="daemon",
+        )
+
+    try:
+        from .embedding_backend import (
+            _backend as cached_backend,
+        )
+        from .embedding_backend import (
+            resolve_runtime_identity_from_backend,
+        )
+
+        if cached_backend is not None and getattr(cached_backend, "model", None) is not None:
+            return resolve_runtime_identity_from_backend(cached_backend)
+    except Exception:
+        pass
+
+    cfg_model = str(getattr(config, "embedding_model", "") or "").strip()
+    if cfg_model and cfg_model.lower() != "auto":
+        from .model_adapter import compute_adapter_fingerprint, resolve_model_profile
+
+        profile = resolve_model_profile(cfg_model)
+        dim_val = (
+            profile.truncate_dim if profile.truncate_dim is not None else profile.default_dimension
+        )
+        # 未加载且未探测本地目录的未知自定义模型（source=="fallback"）不猜测适配指纹，
+        # 避免与运行端 auto_probe 出的真实指纹误报漂移（#718）。
+        fp_val = compute_adapter_fingerprint(profile) if profile.source != "fallback" else None
+        return RuntimeModelIdentity(
+            model=cfg_model,
+            adapter_fingerprint=fp_val,
+            dimension=dim_val,
+            source="config",
+        )
+
+    return RuntimeModelIdentity(source="unknown")
+
+
+def _peek_vector_store_dimension(vector_store: Any) -> Optional[int]:
+    """从已打开的 VectorStore 做一次最佳努力的只读 peek(limit=1) 获取存量维度（#718）。"""
+    try:
+        coll = getattr(vector_store, "collection", None)
+        if coll is None:
+            return None
+        peek = coll.peek(limit=1)
+        embeddings = peek.get("embeddings") if isinstance(peek, dict) else None
+        if embeddings is not None and len(embeddings) > 0:
+            dim = len(embeddings[0])
+            if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0:
+                return dim
+    except Exception:
+        pass
+    return None
+
+
+def _build_daemon_index_consistency(info: Optional[dict]) -> Optional[dict]:
+    """纯只读比对运行中 daemon 与当前默认库 .zk/index_state.json 的指纹一致性（#718）。"""
+    if not isinstance(info, dict):
+        return None
+    from .config import ZKConfig
+    from .index_state import (
+        UNKNOWN_MODEL_LABEL,
+        RuntimeModelIdentity,
+        evaluate_index_compatibility,
+        extract_index_fingerprint,
+        load_index_state,
+    )
+    from .model_adapter import detect_daemon_drift, resolve_model_profile
+
+    raw_model = info.get("model")
+    model_val = (
+        raw_model.strip()
+        if isinstance(raw_model, str)
+        and raw_model.strip()
+        and raw_model.strip().lower() not in ("auto", "unknown", "unavailable")
+        else None
+    )
+    raw_fp = info.get("adapter_fingerprint")
+    fp_val = raw_fp.strip() if isinstance(raw_fp, str) and raw_fp.strip() else None
+    raw_dim = info.get("dimension")
+    dim_val = (
+        raw_dim
+        if isinstance(raw_dim, int) and not isinstance(raw_dim, bool) and raw_dim > 0
+        else None
+    )
+    runtime = RuntimeModelIdentity(
+        model=model_val,
+        adapter_fingerprint=fp_val,
+        dimension=dim_val,
+        source="daemon",
+    )
+
+    search_engine = info.get("search_engine")
+    target_kb = (
+        search_engine.get("kb")
+        if isinstance(search_engine, dict) and isinstance(search_engine.get("kb"), str)
+        else None
+    )
+    target_cfg = config
+    if target_kb:
+        try:
+            from .global_config import get_global_config_manager
+
+            entry = get_global_config_manager().get_kb_entry(target_kb)
+            if entry is not None:
+                target_cfg = ZKConfig.for_entry(entry)
+        except Exception:
+            pass
+    else:
+        try:
+            target_kb = current_kb_name()
+        except Exception:
+            target_kb = config.base_dir.name
+
+    state = load_index_state(target_cfg)
+    stored = extract_index_fingerprint(state)
+    chroma_count = (
+        search_engine.get("chroma_count")
+        if isinstance(search_engine, dict)
+        and isinstance(search_engine.get("chroma_count"), int)
+        and not isinstance(search_engine.get("chroma_count"), bool)
+        else None
+    )
+    check = evaluate_index_compatibility(stored, runtime, index_count=chroma_count)
+
+    cfg_model = str(getattr(config, "embedding_model", "") or "").strip()
+    candidate_profile = (
+        resolve_model_profile(cfg_model) if cfg_model and cfg_model.lower() != "auto" else None
+    )
+    expected_profile = (
+        candidate_profile
+        if candidate_profile is not None and candidate_profile.source != "fallback"
+        else None
+    )
+    config_drift = detect_daemon_drift(
+        cfg_model or None,
+        expected_profile,
+        model_val,
+        fp_val,
+    )
+
+    payload: Dict[str, Any] = {
+        "kb": target_kb,
+        "indexed_model": stored.embedding_model or UNKNOWN_MODEL_LABEL,
+        "indexed_fingerprint": stored.adapter_fingerprint,
+        "indexed_dimension": check.indexed_dimension,
+        "status": check.status,
+        "consistent": check.consistent,
+        "mismatch_reasons": list(check.reasons),
+    }
+    if config_drift:
+        payload["config_drift"] = config_drift
+    return payload
+
+
+def _index_status_payload(
+    vs_stats: dict,
+    bm25_stats: dict,
+    state: Optional[dict],
+    *,
+    model_fingerprint: Optional[dict] = None,
+) -> dict:
+    """#539 / #718 组装 index status 输出（纯函数，JSON/table 两态共用取数源）。"""
     state = state or {}
+    raw_total = vs_stats.get("total_notes") if isinstance(vs_stats, dict) else None
+    index_count = (
+        raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) else None
+    )
+    fp_block = (
+        model_fingerprint
+        if isinstance(model_fingerprint, dict)
+        else _build_index_model_fingerprint_payload(state, index_count=index_count)
+    )
     return {
         "vector_store": vs_stats,
         "bm25_indexed": bm25_stats.get("indexed", 0),
@@ -246,20 +487,21 @@ def _index_status_payload(vs_stats: dict, bm25_stats: dict, state: Optional[dict
         "last_repair": state.get("last_repair"),
         "last_repair_repaired": state.get("repaired"),
         "last_repair_removed": state.get("removed"),
+        "model_fingerprint": fp_block,
     }
 
 
 def _write_path_warnings(vs) -> dict:
-    """#620 写路径告警字段（add / repair JSON 共用；条件写入，空值不出现）。
+    """#620 / #718 写路径告警字段（add / edit / repair JSON 共用；条件写入，空值不出现）。
 
-    入参 duck-typed：缺属性或值为 None 视为无告警。
+    入参 duck-typed：缺属性、值为 None 或非字符串（如未显式置空的 MagicMock）均视为无告警。
     """
     warnings = {}
     dim_warning = getattr(vs, "last_dimension_warning", None)
-    if dim_warning:
+    if isinstance(dim_warning, str) and dim_warning:
         warnings["vector_dimension_warning"] = dim_warning
     embed_warning = getattr(vs, "last_embed_warning", None)
-    if embed_warning:
+    if isinstance(embed_warning, str) and embed_warning:
         warnings["semantic_index_warning"] = embed_warning
     return warnings
 
@@ -1719,12 +1961,25 @@ def _warn_dimension_change(new_model: str):
             except Exception:  # noqa: BLE001 - best-effort cleanup
                 pass
 
-    # 有已有索引 + 换了模型 = 需要重建
+    # 有已有索引 + 换了模型 = 需要重建（含同维度换模型与阈值重校准提醒，#718）
     console.print(
         f"\n[yellow]⚠ 模型已更改为 {new_model}[/yellow]\n"
-        f"[yellow]  如果检索结果异常，请重建索引:[/yellow]\n"
-        f"  jfox index rebuild\n"
+        "[yellow]  即使新旧模型维度相同，向量空间也不可混用；请依次重启 daemon 并重建索引：[/yellow]\n"
+        "  jfox daemon restart\n"
+        "  jfox index rebuild\n"
+        "[yellow]  切换模型后建议运行 `jfox similarity stats` 并检查 ~/.zk_config.json 中的 "
+        "similarity / note_add.dedup_threshold 阈值校准。[/yellow]\n"
     )
+
+
+def _parse_cli_bool_config(key: str, raw_value: str) -> bool:
+    """严格解析 CLI `config set` 布尔字符串；非法输入抛 ValueError。"""
+    norm = raw_value.strip().lower()
+    if norm in ("true", "1", "yes", "on"):
+        return True
+    if norm in ("false", "0", "no", "off"):
+        return False
+    raise ValueError(f"{key} 仅支持布尔值（true/false），收到: {raw_value!r}")
 
 
 def _config_set_impl(key: str, value: str):
@@ -1742,28 +1997,31 @@ def _config_set_impl(key: str, value: str):
         data = {}
 
     # 类型转换
+    parsed_value: Any = value
     if key == "batch_size":
-        value = int(value)  # type: ignore[assignment]
+        parsed_value = int(value)
+    elif key == "embedding_allow_remote_code":
+        parsed_value = _parse_cli_bool_config(key, value)
 
     # 写入配置
-    data[key] = value
+    data[key] = parsed_value
     config_path.parent.mkdir(parents=True, exist_ok=True)
     with open(config_path, "w", encoding="utf-8") as f:
         yaml.dump(data, f, allow_unicode=True, sort_keys=False)
 
     # 同步更新内存中的 config 对象
-    setattr(config, key, value if key != "batch_size" else int(value))
+    setattr(config, key, parsed_value)
 
     # 重置 backend 单例，让新配置在下次使用时生效
     from .embedding_backend import reset_backend
 
     reset_backend()
 
-    console.print(f"[green]✓ {key} = {value}[/green]")
+    console.print(f"[green]✓ {key} = {parsed_value}[/green]")
 
-    # 切换模型时检查维度
+    # 切换模型时检查维度与重建提醒
     if key == "embedding_model":
-        _warn_dimension_change(value)
+        _warn_dimension_change(str(parsed_value))
 
 
 @app.command(name="config")
@@ -1781,6 +2039,7 @@ def config_cmd(
         jfox config set device auto
         jfox config set embedding_model BAAI/bge-m3
         jfox config set embedding_model auto
+        jfox config set embedding_allow_remote_code true
     """
     try:
         if action == "set":
@@ -2811,12 +3070,11 @@ def _edit_impl(
             # CR-B1：与 add 成功 result 同型的条件字段，仅在命中时写入
             result["kb_warning"] = kb_warning
 
-        # #519 语义组件缺失提示（对齐 add 的 JSON 字段模式）
+        # #519 / #718 写路径向量告警（语义组件缺失 + 模型维度/指纹失配，对齐 add / repair）
         from .vector_store import get_vector_store
 
-        embed_warning = get_vector_store().last_embed_warning
-        if embed_warning:
-            result["semantic_index_warning"] = embed_warning
+        vs = get_vector_store()
+        result.update(_write_path_warnings(vs))
 
         if output_format == "json":
             print(output_json(result))
@@ -2853,9 +3111,14 @@ def _edit_impl(
                     f"{'; '.join(ambiguous_links)}[/yellow]"
                 )
 
+            dim_warning = getattr(vs, "last_dimension_warning", None)
+            if isinstance(dim_warning, str) and dim_warning:
+                console.print(f"  [yellow]⚠ {dim_warning}[/yellow]")
+                console.print("  [yellow]笔记已更新，但向量索引未刷新（旧向量已保留）。[/yellow]")
+
             # #519 语义组件缺失提示（对齐 dim warning 的展示模式）
-            embed_warning = get_vector_store().last_embed_warning
-            if embed_warning:
+            embed_warning = getattr(vs, "last_embed_warning", None)
+            if isinstance(embed_warning, str) and embed_warning:
                 console.print(f"  [yellow]⚠ {embed_warning}[/yellow]")
                 console.print("  [yellow]笔记已更新，但语义索引未刷新。[/yellow]")
     else:
@@ -3440,11 +3703,18 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
         notes = note_module.list_notes(limit=None, include_archived=True)
         success = bm25_index.rebuild_from_notes(notes)
 
-        # #539：成功路径落盘索引状态（失败不写）
+        # #539 / #718：成功路径落盘索引状态（失败不写；rebuild-bm25 保留既有向量模型指纹）
         if success:
-            from .index_state import build_rebuild_state, save_index_state
+            from .index_state import build_rebuild_state, load_index_state, save_index_state
 
-            save_index_state(build_rebuild_state(semantic=False, notes=len(notes)), config)
+            save_index_state(
+                build_rebuild_state(
+                    semantic=False,
+                    notes=len(notes),
+                    existing_state=load_index_state(config),
+                ),
+                config,
+            )
 
         result = {
             "success": success,
@@ -3490,15 +3760,32 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
         indexer = Indexer(config, vector_store)
 
         if action == "status":
-            # #539：只显示真实持久化状态（watcher 内存计数器在 CLI 一次性进程中
-            # 结构性读不到非零值，已删除）
+            # #539 / #718：只显示真实持久化状态与索引模型指纹一致性（绝不加载模型）
             from .bm25_index import get_bm25_index
-            from .index_state import load_index_state
+            from .index_state import extract_index_fingerprint, load_index_state
 
             vs_stats = vector_store.get_stats()
             bm25_stats = get_bm25_index().get_stats()
             state = load_index_state(config)
-            payload = _index_status_payload(vs_stats, bm25_stats, state)
+            stored_fp = extract_index_fingerprint(state)
+            vs_total = vs_stats.get("total_notes", 0)
+            observed_dim = (
+                _peek_vector_store_dimension(vector_store)
+                if stored_fp.embedding_dimension is None
+                and isinstance(vs_total, int)
+                and vs_total > 0
+                else None
+            )
+            runtime_id = _resolve_readonly_runtime_identity()
+            fp_payload = _build_index_model_fingerprint_payload(
+                state,
+                current=runtime_id,
+                observed_dimension=observed_dim,
+                index_count=vs_total if isinstance(vs_total, int) else None,
+            )
+            payload = _index_status_payload(
+                vs_stats, bm25_stats, state, model_fingerprint=fp_payload
+            )
 
             if output_format == "json":
                 print(output_json({"success": True, **payload}))
@@ -3519,14 +3806,66 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                 else:
                     last_repair_display = str(last_repair or "Never")
                 table.add_row("Last Repair", last_repair_display)
+
+                mf = payload["model_fingerprint"]
+                idx_parts = [str(mf["indexed_model"])]
+                if mf.get("indexed_dimension") is not None:
+                    idx_parts.append(f"dim={mf['indexed_dimension']}")
+                if mf.get("indexed_fingerprint"):
+                    idx_parts.append(f"fp={mf['indexed_fingerprint']}")
+                table.add_row("Index Model", " ".join(idx_parts))
+
+                if mf.get("current_model") or mf.get("current_dimension") is not None:
+                    cur_parts = [str(mf.get("current_model") or "unknown")]
+                    if mf.get("current_dimension") is not None:
+                        cur_parts.append(f"dim={mf['current_dimension']}")
+                    if mf.get("current_fingerprint"):
+                        cur_parts.append(f"fp={mf['current_fingerprint']}")
+                    cur_parts.append(f"[{mf.get('current_source', 'unknown')}]")
+                    cur_display = " ".join(cur_parts)
+                else:
+                    cur_display = "Unloaded (auto)"
+                table.add_row("Current Model", cur_display)
+
+                fp_status = mf.get("status")
+                if fp_status == "consistent":
+                    consistency_display = "[green]Consistent[/green]"
+                elif fp_status == "mismatch":
+                    reasons = ", ".join(mf.get("mismatch_reasons") or [])
+                    consistency_display = f"[red]Mismatch ({reasons})[/red]"
+                elif fp_status == "legacy_unknown":
+                    consistency_display = (
+                        "[yellow]Unknown (legacy index — run jfox index rebuild to record)[/yellow]"
+                    )
+                elif fp_status == "empty":
+                    consistency_display = "[dim]Empty[/dim]"
+                else:
+                    consistency_display = "[dim]Unknown (runtime unloaded)[/dim]"
+                table.add_row("Model Consistency", consistency_display)
                 console.print(table)
+                if fp_status == "mismatch":
+                    console.print(
+                        "[yellow]⚠ 索引与当前模型不一致，请执行 `jfox index rebuild` 重建索引，"
+                        "并检查 `jfox similarity stats` 与 ~/.zk_config.json 中的 "
+                        "similarity / note_add.dedup_threshold 阈值校准。[/yellow]"
+                    )
 
         elif action == "rebuild":
             from .embedding_backend import (
+                EmbeddingBackend,
                 format_embed_hint,
+                get_backend,
                 is_embedding_service_available,
+                resolve_runtime_identity_from_backend,
+            )
+            from .index_state import (
+                build_rebuild_state,
+                load_index_state,
+                merge_fingerprint_state,
+                save_index_state,
             )
 
+            existing_state = load_index_state(config)
             semantic_available = is_embedding_service_available()
             count = 0
             if semantic_available:
@@ -3548,14 +3887,57 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
             notes = note_module.list_notes(limit=None, include_archived=True)
             bm25_success = bm25_index.rebuild_from_notes(notes)
 
-            # #539：成功路径落盘索引状态（失败不写）
-            if bm25_success:
-                from .index_state import build_rebuild_state, save_index_state
-
-                save_index_state(
-                    build_rebuild_state(semantic=semantic_available, notes=len(notes)),
-                    config,
+            # #539 / #718：仅在实际成功写入至少一条向量（count > 0）且后端已真实就绪时落盘新指纹；
+            # 若 semantic_available=False 则未动向量库，保留既有指纹；若库非空但 count==0 则不虚报 semantic=True。
+            rebuilt_runtime = None
+            verified_fp = False
+            if semantic_available and count > 0:
+                backend_obj = get_backend()
+                rebuilt_runtime = resolve_runtime_identity_from_backend(backend_obj)
+                runtime_verified = (
+                    rebuilt_runtime.source in ("daemon", "local")
+                    if isinstance(backend_obj, EmbeddingBackend)
+                    else True
                 )
+                verified_fp = (
+                    runtime_verified and rebuilt_runtime.to_index_fingerprint().has_model_identity()
+                )
+
+            semantic_rebuilt = semantic_available and (count > 0 or len(notes) == 0)
+            if bm25_success:
+                if semantic_rebuilt and verified_fp and rebuilt_runtime is not None:
+                    save_index_state(
+                        build_rebuild_state(
+                            semantic=True,
+                            notes=len(notes),
+                            embedding_model=rebuilt_runtime.model,
+                            adapter_fingerprint=rebuilt_runtime.adapter_fingerprint,
+                            embedding_dimension=rebuilt_runtime.dimension,
+                        ),
+                        config,
+                    )
+                elif semantic_available:
+                    # 向量集合已由 index_all() reset：不沿用已失效的旧指纹，也不落盘未验证的伪指纹
+                    save_index_state(
+                        build_rebuild_state(
+                            semantic=semantic_rebuilt,
+                            notes=len(notes),
+                        ),
+                        config,
+                    )
+                else:
+                    save_index_state(
+                        build_rebuild_state(
+                            semantic=False,
+                            notes=len(notes),
+                            existing_state=existing_state,
+                        ),
+                        config,
+                    )
+            elif semantic_rebuilt and verified_fp and rebuilt_runtime is not None:
+                # BM25 失败但向量库已重建：仍刷新向量指纹防止残留旧模型指纹导致后续误判（#718 B1）
+                fp = rebuilt_runtime.to_index_fingerprint()
+                save_index_state(merge_fingerprint_state(existing_state, fp), config)
 
             result = {
                 "success": True,
@@ -4615,6 +4997,7 @@ def daemon(
             table.add_row("模型", info["model"])
             table.add_row("维度", _display_dimension(info.get("dimension")))
             table.add_row("设备", info.get("device", "unknown"))
+            table.add_row("适配指纹", info.get("adapter_fingerprint") or "未上报（旧版 daemon）")
             console.print(table)
         else:
             console.print("[green]✓ Daemon 运行中但状态查询失败[/green]")
@@ -4723,16 +5106,23 @@ def daemon(
 
         elif action == "status":
             info = get_daemon_status()
+            index_consistency = _build_daemon_index_consistency(info)
             fmt = "json" if json_output else output_format
             if fmt == "json":
                 from .formatters import OutputFormatter
 
+                daemon_block = (
+                    {**info, "index_consistency": index_consistency}
+                    if isinstance(info, dict)
+                    else None
+                )
                 payload = {
                     "success": True,
                     "running": info is not None,
-                    "daemon": info,
+                    "daemon": daemon_block,
                     "search_engine": (info or {}).get("search_engine"),
                     "git_sync": (info or {}).get("git_sync"),
+                    "index_consistency": index_consistency,
                 }
                 print(OutputFormatter.to_json(payload))
             else:
@@ -4746,6 +5136,31 @@ def daemon(
                     table.add_row("模型", info.get("model", "unknown"))
                     table.add_row("维度", _display_dimension(info.get("dimension")))
                     table.add_row("设备", info.get("device", "unknown"))
+                    table.add_row(
+                        "适配指纹",
+                        info.get("adapter_fingerprint") or "[dim]未上报（旧版 daemon）[/dim]",
+                    )
+                    if isinstance(index_consistency, dict):
+                        ic_kb = index_consistency.get("kb") or "default"
+                        ic_status = index_consistency.get("status")
+                        if ic_status == "consistent":
+                            ic_text = f"[green]一致[/green] (kb={ic_kb})"
+                        elif ic_status == "mismatch":
+                            ic_reasons = ", ".join(index_consistency.get("mismatch_reasons") or [])
+                            ic_text = f"[red]失配[/red] (kb={ic_kb}: {ic_reasons})"
+                        elif ic_status == "legacy_unknown":
+                            ic_text = (
+                                f"[yellow]未记录[/yellow] (kb={ic_kb}，存量旧索引，rebuild 后记录)"
+                            )
+                        elif ic_status == "empty":
+                            ic_text = f"[dim]空索引[/dim] (kb={ic_kb})"
+                        else:
+                            ic_text = f"[dim]未就绪[/dim] (kb={ic_kb})"
+                        table.add_row("索引一致性", ic_text)
+                        if index_consistency.get("config_drift"):
+                            table.add_row(
+                                "配置漂移", f"[yellow]{index_consistency['config_drift']}[/yellow]"
+                            )
                     search_engine = info.get("search_engine")
                     if search_engine and search_engine.get("ready"):
                         table.add_row(

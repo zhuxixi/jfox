@@ -324,6 +324,7 @@ def _snapshot_kb_config():
         base_dir=Path(config.base_dir),
         embedding_model=config.embedding_model,
         embedding_dimension=config.embedding_dimension,
+        embedding_allow_remote_code=config.embedding_allow_remote_code,
         device=config.device,
         batch_size=config.batch_size,
         default_semantic_top=config.default_semantic_top,

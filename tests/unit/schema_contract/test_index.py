@@ -14,7 +14,10 @@ def test_index_status_fields_documented():
     text = DOC.read_text(encoding="utf-8")
     assert (
         "`status`：`success, vector_store, bm25_indexed, last_rebuild, last_repair, "
-        "last_repair_repaired, last_repair_removed`" in text
+        "last_repair_repaired, last_repair_removed, model_fingerprint{"
+        "indexed_model,indexed_fingerprint,indexed_dimension,"
+        "current_model,current_fingerprint,current_dimension,"
+        "current_source,status,consistent,mismatch_reasons[]}`" in text
     )
 
 

@@ -18,7 +18,12 @@ from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence
 import numpy as np
 
 from .config import ZKConfig
-from .index_state import load_index_state
+from .index_state import (
+    evaluate_index_compatibility,
+    extract_index_fingerprint,
+    format_fingerprint_mismatch_warning,
+    load_index_state,
+)
 from .models import NoteType
 from .note_index import NoteMeta
 
@@ -112,7 +117,9 @@ DIMENSION_DEFAULT_PASS_BELOW: Mapping[int, int] = {
 }
 QUANTILE_POINTS = (50, 75, 90, 95, 99)
 
-PolicySource = Literal["default", "dimension_default", "global_config", "kb_config", "cli"]
+PolicySource = Literal[
+    "default", "dimension_default", "global_config", "model_config", "kb_config", "cli"
+]
 
 
 @dataclass(frozen=True)
@@ -145,11 +152,12 @@ def resolve_policy(
     *,
     dimension: int = 0,
     kb_name: Optional[str] = None,
+    model_name: Optional[str] = None,
     config_policy: Optional[Any] = None,
     cli_pass_below: Optional[int] = None,
     cli_gray_below: Optional[int] = None,
 ) -> ResolvedPolicy:
-    """Resolve effective S2 policy across CLI > KB config > global config > dimension default.
+    """Resolve effective S2 policy across CLI > KB config > model config > global config > dimension default.
 
     Config-layer conflicts fall back safely to the built-in dimension default with a warning.
     Explicit CLI overrides are validated strictly and raise ``ValueError`` when invalid.
@@ -164,6 +172,7 @@ def resolve_policy(
         cand_pass = base_pass
         cand_gray = base_gray
         used_global = False
+        used_model = False
         used_kb = False
 
         g_pass = _valid_int_percentile(getattr(config_policy, "pass_below", None), low=0, high=99)
@@ -174,6 +183,26 @@ def resolve_policy(
         if g_gray is not None:
             cand_gray = g_gray
             used_global = True
+
+        model_overrides = getattr(config_policy, "model_overrides", None)
+        norm_model = (
+            model_name.strip()
+            if isinstance(model_name, str)
+            and model_name.strip()
+            and model_name.strip().lower() not in ("auto", "unknown", "unavailable")
+            else None
+        )
+        if norm_model and isinstance(model_overrides, Mapping):
+            mov = model_overrides.get(norm_model)
+            if mov is not None:
+                m_pass = _valid_int_percentile(getattr(mov, "pass_below", None), low=0, high=99)
+                m_gray = _valid_int_percentile(getattr(mov, "gray_below", None), low=1, high=100)
+                if m_pass is not None:
+                    cand_pass = m_pass
+                    used_model = True
+                if m_gray is not None:
+                    cand_gray = m_gray
+                    used_model = True
 
         overrides = getattr(config_policy, "overrides", None)
         if kb_name and isinstance(overrides, Mapping):
@@ -188,17 +217,24 @@ def resolve_policy(
                     cand_gray = ov_gray
                     used_kb = True
 
-        if used_global or used_kb:
+        if used_global or used_model or used_kb:
             if 0 <= cand_pass < cand_gray <= 100:
                 eff_pass, eff_gray = cand_pass, cand_gray
-                source = "kb_config" if used_kb else "global_config"
+                if used_kb:
+                    source = "kb_config"
+                elif used_model:
+                    source = "model_config"
+                else:
+                    source = "global_config"
             else:
                 logger.warning(
-                    "Invalid configured similarity policy (pass_below=%s, gray_below=%s for kb=%s); "
+                    "Invalid configured similarity policy "
+                    "(pass_below=%s, gray_below=%s for kb=%s, model=%s); "
                     "falling back to built-in default %s/%s",
                     cand_pass,
                     cand_gray,
                     kb_name,
+                    norm_model,
                     base_pass,
                     base_gray,
                 )
@@ -501,8 +537,18 @@ def save_cached_baseline(cfg: ZKConfig, baseline: Baseline) -> bool:
 
 
 def current_model_name(cfg: ZKConfig) -> str:
-    """Best-effort model label without loading the model."""
-    return str(cfg.embedding_model or "auto")
+    """Best-effort model label without loading the model.
+
+    Prefers concrete ``cfg.embedding_model``; when ``auto``/empty, falls back to
+    the concrete ``embedding_model`` recorded in ``.zk/index_state.json`` (#718).
+    """
+    raw_cfg = str(cfg.embedding_model or "").strip()
+    if raw_cfg and raw_cfg.lower() != "auto":
+        return raw_cfg
+    fp = extract_index_fingerprint(load_index_state(cfg))
+    if fp.embedding_model:
+        return fp.embedding_model
+    return raw_cfg or "auto"
 
 
 def compute_baseline(
@@ -637,6 +683,7 @@ def check_candidate(
     policy = resolve_policy(
         dimension=dimension,
         kb_name=resolved_kb,
+        model_name=current_model_name(cfg),
         config_policy=policy_config,
         cli_pass_below=pass_below,
         cli_gray_below=gray_below,
@@ -696,6 +743,33 @@ def check_candidate(
             policy=policy,
             warnings=warnings,
         )
+
+    # 同维度换模型/适配指纹失配 fail-closed 拦截（#718）：防止跨向量空间误判 verdict="new"
+    stored_fp = extract_index_fingerprint(load_index_state(cfg))
+    if stored_fp.has_model_identity():
+        from .embedding_backend import resolve_runtime_identity_from_backend
+
+        runtime = resolve_runtime_identity_from_backend(backend)
+        fp_check = evaluate_index_compatibility(
+            stored_fp,
+            runtime,
+            observed_dimension=int(live.matrix.shape[1]),
+        )
+        if fp_check.status == "mismatch":
+            return _unavailable(
+                format_fingerprint_mismatch_warning(
+                    stored_fp,
+                    runtime,
+                    fp_check,
+                    for_readonly_mount=bool(cfg.readonly),
+                    kb_name=resolved_kb,
+                ),
+                kb_name=resolved_kb,
+                candidate=candidate,
+                baseline=base,
+                policy=policy,
+                warnings=warnings,
+            )
 
     norms = np.linalg.norm(live.matrix, axis=1)
     denominator = np.where(norms == 0, 1.0, norms) * (float(np.linalg.norm(vector)) or 1.0)

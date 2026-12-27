@@ -504,6 +504,7 @@ def get_daemon_status() -> Optional[dict]:
         "model": health.get("model", "unknown"),
         "dimension": health.get("dimension"),
         "device": health.get("device", "unknown"),
+        "adapter_fingerprint": health.get("adapter_fingerprint"),
         "started_at": pid_data.get("started_at") if pid_data else None,
         "search_engine": search_engine,
         "git_sync": git_sync,
