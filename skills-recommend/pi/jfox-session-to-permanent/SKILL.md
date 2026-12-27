@@ -85,13 +85,14 @@ jfox kb list --json
   2. **语义与上下文匹配**：对照各可写库的 `description` 与当前仓库/主题上下文匹配（如纯 JFox 研发架构笔记路由到 `jfox`，其余通用/本机运维路由到 `<default_kb>`）；
   3. **保守兜底**：拿不准归属时回退本机 `<default_kb>`，并在 Step 4 审阅卡片中注明备选库供用户改判（同时禁止该条进入 Step 3.5 自动档）。
 
-把筛选结果列成候选清单给用户看一眼（这一步只是预告，草稿还没生成；候选多于 5 条时分批，规则见 Step 4；多库环境下顺带标出每条的预判目标库）：
+把筛选结果列成候选清单给用户看一眼（这一步只是预告，草稿还没生成；候选多于 5 条时分批，规则见 Step 4；每条同步预判原型 `subtype`、状态 `status` 及多库环境下的目标库）：
 
 ```
 候选知识点（N 条，N>5 时本次将分 ⌈N/5⌉ 批过）：
-1. [现状 → jfox] scripts/foo.sh 当前位于 X，用途是 Y，后续可能挪到 Z
-2. [ADR → <default_kb>] 某模块为何采用方案 A 而非 B，当前决策已落定
-3. [工具用法 → jfox] jfox suggest-links 的阈值含义与误命中坑
+1. [snapshot → jfox] scripts/foo.sh 当前位于 X，用途是 Y，后续可能挪到 Z
+2. [adr → <default_kb>] 某模块为何采用方案 A 而非 B，当前决策已落定
+3. [gotcha → jfox] jfox suggest-links 的阈值含义与误命中坑
+4. [eval/hypothesis → vocabo] 某假设待实测验证（需人工确认）
 ```
 
 ### Step 2: 强制去重（硬约束）
@@ -128,46 +129,57 @@ jfox suggest-links "<知识点一句话摘要>" --kb <target_kb> --json   # 阈�
 >
 > 支持 `codemode` 工具的宿主（如 Pi）可用 §codemode 加速 的模板一把全部候选的查询合并为一次调用；无此工具时直接跳过，按上述 bash 命令执行。
 
-### Step 3: 提炼 permanent 草稿
+### Step 3: 提炼 permanent 草稿（9 套原型 + 正交状态轴，#736）
 
-对「未记录」的候选起草新笔记，对「可补充」的候选准备追加内容。每条草稿都按下面的结构组织。
+对「未记录」的候选起草新笔记，对「可补充」的候选准备追加内容。**不再把所有知识塞进同一套四段模具**——起草前先判定该笔记属于哪一套原型（`subtype`，9 选 1）以及生命周期状态（`status`：`active` 或 `hypothesis`），让形式服从内容、不同类别的卡片第一眼就具备鲜明视觉轮廓。
 
-**一事实一笔记**：一条 permanent 笔记只讲一个知识点。如果一次会话有多个知识点，分别建多条，别塞进一条。
+**一事实一笔记 & 篇幅软预算**：一条 permanent 笔记只讲一个知识点；单个原型正文原则上控制在 **300–1,200 字**（若超 1,500 字，先审视是否揉进了多个子主题，应拆分为多卡或「1 概览 + N 子卡」）。
 
-**内容结构**（稳定核 + 类型段 + 易变细节）：
+#### 9 套原型模板目录（`subtype`）
+
+选择与知识形态最匹配的一套原型（内置模板已同步提供于 `jfox template list`，各专题库可在 `.zk/templates/` 下按领域覆写）；拿不准时选最接近项，不硬凑不合身的段落：
+
+| 分组 | 原型 (`subtype`) | 适用场景 | 推荐视觉微组件 | 核心骨架（省略无内容段落） | 篇幅参考 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **研发实操** | `gotcha` | 报错排查、工具陷阱、事故复盘 | `❌/✅` 对照块（重大事故加时间线与防呆清单） | `> **症状**：...` → `## 根因` → `## 对照修正` → `## 核验与防呆`（可选） | 300–600 字 |
+| **研发实操** | `playbook` | CLI 命令、运维步骤、配置手册 | 可复制代码块 + 参数表 | 一句话场景与前提 → `## 直接执行`（命令前置）→ `## 关键参数与注意` → `## 真源核对` | 300–800 字 |
+| **研发实操** | `mechanism` | 系统/模块内部工作原理与链路 | 5–8 行 ASCII/Mermaid 简图 | 一句话机制结论 → `## 运作链路` → `## 关键边界与不变量` → `## 关联组件` | 400–900 字 |
+| **研发实操** | `profile` | 机器、服务器、项目、个人长期档案 | Key-Value 速查表 | 一句话定位 → `## 基本信息与入口`（位置/环境/凭据路径）→ `## 架构与核心组件` → `## 常用运维与维护` | 400–1,000 字 |
+| **决策认知** | `adr` | 架构选型、流程拍板、方案取舍 | 方案取舍对比表 | `**结论**：...` → `## 触发背景与硬约束` → `## 方案取舍`（**必含被放弃选项及理由**）→ `## 推翻条件` | 500–1,000 字 |
+| **决策认知** | `rule` | 版权合规、架构约束、协作纪律、红线 | `❌/✅` 红黑线清单 | `**铁律**：...` → `## 触发情境` → `## 红黑线`（禁止/必须与后果）→ `## 合法例外与边界` | 300–700 字 |
+| **决策认知** | `eval` | 模型/框架/竞品/方案横向调研实测 | 横向对比矩阵 | `**结论**（截至 YYYY-MM-DD）：...` → `## 评测口径与对象` → `## 横向对比矩阵` → `## 对本方项目的含义` | 600–1,200 字 |
+| **决策认知** | `study` | 读书蒸馏、新语言/跨领域迁移学习 | 新旧认知对照表 | 一句话反直觉命题 → `## 新旧认知对照` → `## 底层逻辑与代价` → `## 落地映射与出处`（含书名/页码） | 500–1,000 字 |
+| **时效进度** | `snapshot` | 里程碑现状、路线图、阶段规划 | 组件/状态速查表 + 滚动日志 | 一句话当前阶段（截至 `YYYY-MM-DD`）→ `## 关键资产与状态速览` → `## 当前边界与已知缺口` → `## 变更日志` | 600–1,200 字 |
+
+**两两易混原型辨析口诀**：
+
+- **长期名片用 `profile`，阶段进度用 `snapshot`**（服务器/项目长期入口看 `profile`，M3/M4 里程碑或路线图截面看 `snapshot` 并标 `--as-of YYYY-MM-DD`）。
+- **系统内部怎么跑用 `mechanism`，读书/跨领域迁移用 `study`**（自家组件数据流用 `mechanism`，读《Rust 程序设计》或行研书的新旧对照用 `study`）。
+- **横向客观情报用 `eval`，拍板取舍用 `adr`，反复触发的禁令底线用 `rule`**（评测结果 ≠ 选型决策 ≠ 长期红线）。
+- **踩坑小陷阱与重大事故复盘共用 `gotcha`**（普通坑只写「症状 + 根因 + ❌/✅ 对照」；造成中断或损失的事故在末尾补「时间线 + 漏掉的信号 + 防呆清单」）。
+
+> **链路类的提醒**：一条 `mechanism` 笔记若在画多个组件的关系，本质是「迷你 structure note」——组件多了应考虑拆成一个 MOC（见 #376）+ 各组件独立笔记，而不是把所有组件塞进一条 fat note。
+>
+> **正交生命周期状态轴（`status`）**：
+>
+> - `active`（默认，落盘时省略不写）：已证实的事实、规则、决策或现状。
+> - `hypothesis`（传 `--status hypothesis`）：尚未实测证实的假设，正文须显式写出「验证方式 + 通过/枪毙线」，避免日后误当既定事实引用（且自动降入 Step 4 人工确认）。
+> - `deprecated`：旧结论被新笔记替代时，用 `jfox deprecate <旧ID> --by <新ID> --reason "<原因>" --kb <target_kb>` 打标，不再手工改旧标题加 `[已过时]` 前缀。
+
+**稳定核与易变细节分层 + 轻量依据尾注**：
+
+- 易变值（具体路径、版本号、端口、日期进度）归到操作/入口/速查区块，顶部结论与原理/取舍保持常青；只在确实出现易变值时附一句具体核对提醒（如「端口以 `docker-compose.yml` 为准」），不贴千篇一律的模板套话。
+- **依据锚点降级为轻量尾注**：不再把 `## 依据` 写成与正文平级的二级标题，统一放在正文末尾分割线之下：
 
 ```markdown
-<一句话结论。这条笔记最稳定、最值得未来记住的那句话，开门见山放第一句。>
+---
 
-## 为什么（背景与依据）
-<这条知识回答的是什么问题；成立的前提/约束/假设。
- 若是决策类：写当时的背景、选它的主要原因、以及认真考虑过但没选的替代方案——依据很大程度上在于"被丢弃的选项"。
- 没东西可写就整段省略，别硬凑。>
-
-## <类型段，选 0–1 个，标题写实>
-<按笔记内容从下方"类型段目录"选一个标题，或整段省略。>
-
-## 怎么用
-<什么场景下用、具体步骤或命令。结合示例或命令。>
+> 依据：<PR / commit / 实测文件路径 / 书名与页码>
 ```
 
-> **易变细节处理（写作指导，不是每条笔记的固定段）**：路径、版本号、端口、文件位置归到「## 怎么用」，它们是易变的"实现决策"，核（结论 + 为什么）不写具体值、保持常青。只有当「## 怎么用」里确实出现了这类易变值时，才在该段末尾加一句具体的核对提醒（如「端口以 docker-compose.yml 为准」）；没出现就不加——固定的模板话重复进每条笔记会掩盖该条的重点。
+- **自检**：把具体路径/命令区块遮住，剩下的「核心结论 + 依据/取舍/边界」是否还独立成立？且打开笔记第一屏，是否 3 秒内就能凭视觉结构认出它属于 9 套原型中的哪一类？
 
-**选标题的原则**：标题要写实、具体——写这条笔记实际在讲的主题，不套抽象类别名；一段一个主题，不用「A与B」复合标题（如不要「运行速度与耗电量」，要拆成两段或选其一）。
-
-**类型段目录**：按笔记内容选 0–1 个标题；方法/调试类通常省略，直接并进「## 怎么用」。
-
-| 笔记内容 | 类型段标题 | 这一段写什么 |
-|---|---|---|
-| 机制 / 原理 | `## 它怎么工作` | 系统/工具的运作机制、各部分如何配合 |
-| 现状快照 | `## 当前现状` | 脚本/文件/端口/配置的当前位置与状态 |
-| 自动化链路 | `## 链路与组件` | 多组件串联的链路与各组件职责 |
-| 纯概念 | `## 概念` | 可复用的概念、原理、术语解释 |
-| 方法 / 调试 | （省略） | 直接写进「## 怎么用」 |
-
-> **链路类的提醒**：一条笔记若在画多个组件的关系，本质是「迷你 structure note」——组件多了应考虑拆成一个 MOC（见 #376）+ 各组件独立笔记，而不是把所有组件塞进一条 fat note。
-
-**自检**：把「## 怎么用」整段遮住，剩下的「结论 + 为什么 + 类型段」是否还独立成立、还有价值？是→分层成功；否→核里写进了易变细节，把具体路径/版本挪到「## 怎么用」。
+**选标题的原则**：标题要写实、具体、简洁——写这条笔记实际在讲的单一主题，不套抽象类别名，不用「A、B 与 C 现状」把三个独立知识点硬揉进同一标题。
 
 **写作规范（遵循 clear-reports 段落写作法）**：草稿正文要按下面五条规则写，目的是让读者用最少的力气看懂——permanent 笔记是写给未来的自己看的，清晰比简短更重要。
 
@@ -189,8 +201,8 @@ jfox suggest-links "<知识点一句话摘要>" --kb <target_kb> --json   # 阈�
 |------|----------|--------|
 | S1 证据锚点 | 每条核心事实或决策有明确出处：文件路径类事实用 `test -e <path>` 实测存在；命令类须本会话实际执行过；issue/PR 号真实可查；ADR/概念结论须有本会话用户明确确认或已落盘/提交的实证 | 降人工档 |
 | S2 去重余量 | ① `jfox search --type permanent --all-kb` 无「已覆盖」或跨库重叠命中（仅 `可补充` 走下方 S4 校验）；② 新笔记追加 `jfox similarity check --kb <target_kb> --title "<草稿标题>" --content-file <草稿正文文件> --json`：`verdict=new` 通过；`gray` 灰色区降人工；`covered` 降人工并按「可补充/已覆盖」走原流程；`unavailable` / 命令不存在 / 无 verdict 字段 / 非零退出 = 信号缺失 → 降人工（fail-closed，不得退回 0.5/0.65）；分位阈值由 `jfox similarity stats --kb <target_kb>` 暴露，内置按维度校准默认值（512 维 `20/90` 源自 #586，1024 维 `bge-m3` `45/90` 源自 #714），并支持 `~/.zk_config.json` 的 `similarity` 全局/按库配置覆写及 CLI `--pass-below`/`--gray-below` 临时覆写；③ 补查 `jfox search --type candidate --kb <target_kb>` 无同主题 pending；④ 落库前重跑一次 `jfox similarity check`（带 `--kb <target_kb>`，防并行会话窗口，基线有缓存） | 灰色区/异常降人工 |
-| S3 类型白名单 | 放行：① 现状快照（文件/脚本/配置位置）、工具/命令用法、已发生且可验证的事实；② **会话内已落定且有明确依据的 ADR / 设计决策**（满足 S1 证据锚点，无待定措辞）；③ **清晰的概念/机制结论**（基于本会话代码、文档或实测得出，与已有 permanent 无矛盾）。排除：未验证推测、未决待办（含「待定 / 建议 / 后续再定 / 假设」等未落定信号）、个人临时偏好、与已有笔记冲突或矛盾的信息——**S3 排除 ≠ 不沉淀**，这些照常提炼并汇总到 Step 4 人工确认，只是不进自动档 | 降人工档 |
-| S4 安全变更边界 | 放行两类：① `jfox add` 新增笔记；② **同库末尾增量追加的 `jfox edit`**——必须已在 Step 2 精确命中同目标库 `<target_kb>` 已有 permanent ID，仅在正文末尾追加带日期的增量段落（`## 更新（YYYY-MM-DD）` + `## 依据`），不修改或删除原有正文结构，且写入前必须先经 `jfox show <id> --kb <target_kb> --json` 核对 `updated` 未晚于 Step 2 基线并全量读取原 `tags`（`jfox edit --tag` 会替换全部标签，严禁只传 `--tag auto-distilled` 导致原标签丢失）。涉及重写、改标题、结构大改或跨库补充的一律走人工确认 | 重写/冲突走人工 |
+| S3 类型白名单 | 放行：① 现状快照（`snapshot`/`profile`，文件/脚本/配置位置）、工具/命令用法（`playbook`/`gotcha`）、已发生且可验证的事实与规则（`rule`/`eval`）；② **会话内已落定且有明确依据的 ADR / 设计决策**（`adr`，满足 S1 证据锚点，无待定措辞）；③ **清晰的概念/机制结论**（`mechanism`/`study`，基于本会话代码、文档或实测得出，与已有 permanent 无矛盾）。排除：未验证推测（含 `status: hypothesis` 待验证假设）、未决待办（含「待定 / 建议 / 后续再定 / 假设」等未落定信号）、个人临时偏好、与已有笔记冲突或矛盾的信息——**S3 排除 ≠ 不沉淀**，这些照常提炼并汇总到 Step 4 人工确认，只是不进自动档 | 降人工档 |
+| S4 安全变更边界 | 放行两类：① `jfox add` 新增笔记（按需带 `--subtype` / `--as-of`）；② **同库末尾增量追加的 `jfox edit`**——必须已在 Step 2 精确命中同目标库 `<target_kb>` 已有 permanent ID，仅在正文末尾追加带日期的增量段落（`snapshot` 优先追加到 `## 变更日志` 行，其余追加 `## 更新（YYYY-MM-DD）` + 尾注依据），不修改或删除原有正文结构，且写入前必须先经 `jfox show <id> --kb <target_kb> --json` 核对 `updated` 未晚于 Step 2 基线并全量读取原 `tags`（`jfox edit --tag` 会替换全部标签，严禁只传 `--tag auto-distilled` 导致原标签丢失）。涉及重写、改标题、结构大改或跨库补充的一律走人工确认 | 重写/冲突走人工 |
 | S5 fail-closed | 任一通道退化/异常/拿不准 → 降人工。检测动作：跑 `jfox daemon status` 确认 embedding daemon 在跑；抽查 `jfox search --json` 结果的 `search_mode` 是否全为 `keyword`（健康态为 `hybrid`）；自动追加前 `jfox show` 失败或无法解析原 `tags` → 降人工；**多库模式下若 `<target_kb>` 存在路由歧义（无法由显式规则或唯一匹配的库描述确定）或命中测试库/只读库，必须降回 Step 4 人工确认**。注意：`--json` 的 `warnings` 仅在组件缺失时写入，「成功且无 warnings」≠ 通道健康 | 降人工档 |
 
 三级分流：
@@ -220,6 +232,7 @@ jfox suggest-links "<知识点一句话摘要>" --kb <target_kb> --json   # 阈�
 本次拟沉淀 2 条 permanent：
 
 【1】新笔记：jfox suggest-links 的阈值含义与误命中坑
+原型 / 状态：gotcha | active
 目标库：jfox（依据：JFox 检索机制，匹配库描述「JFox 项目研发与架构知识库」）
 去重：未记录（--all-kb 无覆盖；jfox 库内关联 [[ChromaDB 索引重建]]）
 草稿：
@@ -356,8 +369,9 @@ jfox list --type permanent --limit 10 --kb <target_kb> --json
 用户确认并复核通过后再执行写入。**新笔记**用 `jfox add --kb <target_kb>`，**补充已有笔记**用 `jfox edit --kb <target_kb>` 追加。
 
 ```bash
-# 新笔记：内容含目标库内 [[wiki links]]，类型 permanent，显式传 --kb
+# 新笔记：内容含目标库内 [[wiki links]]，类型 permanent，显式传 --kb 与 --subtype（snapshot/eval 补 --as-of，假设补 --status hypothesis）
 jfox add "<包含 [[links]] 的草稿>" --title "<标题>" --type permanent \
+  --subtype <subtype> [--status hypothesis] [--as-of YYYY-MM-DD] \
   --kb <target_kb> --tag <tag1> --tag <tag2> --json
 
 # 长内容或含特殊字符，用 --content-file
@@ -365,7 +379,11 @@ cat > /tmp/note-draft.md << 'EOF'
 <草稿正文>
 EOF
 jfox add --content-file /tmp/note-draft.md --title "<标题>" --type permanent \
+  --subtype <subtype> [--as-of YYYY-MM-DD] \
   --kb <target_kb> --tag <tag1> --json
+
+# 若新笔记正式替代某条同库旧 permanent，落库后顺手打过时标记（不手改旧标题）
+jfox deprecate <旧笔记_id> --by <新笔记_id> --reason "<替代原因>" --kb <target_kb> --json
 
 # 补充已有笔记：把追加段落拼到原内容后，整体写回同一目标库
 # jfox show 默认输出原始 Markdown；--content-file 回灌时会剥 frontmatter 与 H1
@@ -385,8 +403,9 @@ jfox edit <已有笔记_id> --kb <target_kb> --content-file /tmp/existing.md
 # 落库前重跑一次 similarity check 复核去重结论（S2④，显式带 --kb 防并行会话窗口）
 jfox similarity check --kb <target_kb> --title "<标题>" --content-file /tmp/note-draft.md --json
 
-# 写入 permanent：带审计 tag 与显式 --kb；正文含「## 依据」锚点段
+# 写入 permanent：带审计 tag、原型 --subtype（snapshot/eval 附 --as-of）与显式 --kb；正文末尾含依据尾注（> 依据：...）
 jfox add --content-file /tmp/note-draft.md --title "<标题>" --type permanent \
+  --subtype <subtype> [--as-of YYYY-MM-DD] \
   --kb <target_kb> --tag auto-distilled --tag <主题tag> --json
 ```
 
@@ -396,7 +415,7 @@ jfox add --content-file /tmp/note-draft.md --title "<标题>" --type permanent \
 # 1. 先读取原笔记元数据（校验 updated 未晚于 Step 2 基线，并提取全部原 tags）
 jfox show <已有笔记_id> --kb <target_kb> --json
 
-# 2. 导出原正文并在末尾拼接带日期的增量段落（含 ## 依据）
+# 2. 导出原正文并在末尾拼接带日期的增量段落（snapshot 优先追加进 ## 变更日志，其余附尾注依据）
 jfox show <已有笔记_id> --kb <target_kb> > /tmp/existing-auto.md
 cat >> /tmp/existing-auto.md << 'EOF'
 
@@ -404,9 +423,9 @@ cat >> /tmp/existing-auto.md << 'EOF'
 
 <增量内容>
 
-## 依据
+---
 
-- <出处锚点>
+> 依据：<出处锚点>
 EOF
 
 # 3. 回写时必须传入全部原 tags + 去重追加 --tag auto-distilled
@@ -417,7 +436,7 @@ jfox edit <已有笔记_id> --kb <target_kb> --content-file /tmp/existing-auto.m
 
 - **不传 `--force`**：自动新增若返回 `skipped: duplicate`（#383 防重闸门命中），该条降级进人工档汇总队列，其余候选不受影响。自动新增的并发窗口由上方落库前重跑的 `jfox similarity check`（S2④）与 `#383` 服务端防重闸门共同覆盖，无需重复执行人工路径的二次轻复核。
 - **自动追加的并发与标签守卫**：`jfox show <id> --kb <target_kb> --json` 失败、无法解析 `tags`，或 `updated` 晚于 Step 2 基线（排除本会话自身写入）时，立即触发 S5 `fail-closed`，将该条降回 Step 4 人工档汇总队列，不得静默写入；回写时必须全量传入原有标签再去重追加 `--tag auto-distilled`，严禁只传 `--tag auto-distilled` 导致原标签丢失。
-- **自动档正文锚点**：自动新增与自动追加的正文均须含「## 依据」锚点段（记录核心事实或决策出处，与 S1 对应）。
+- **自动档正文锚点**：自动新增与自动追加的正文末尾均须含依据锚点（采用轻量尾注 `---\n\n> 依据：...`，记录核心事实或决策出处，与 S1 对应）。
 - **唯一高分语义 MOC 自动挂载（免弹窗，#709）**：对每条自动落库（或默认模式人工确认落库）的新笔记，检查 Step 2 采集的同目标库 `<target_kb>` 活跃 `type: structure` 信号（若该新笔记在 Step 4 经「改某条」改过正文/标题或目标库，严禁复用修改前的旧信号——须先以最终草稿与最终目标库重跑 `jfox suggest-links --kb <target_kb>` 刷新信号，或直接跳过自动挂载交 `jfox moc update --kb <target_kb>` 兜底）——仅当存在**唯一高分语义命中**（`match_type == "semantic"`、`score >= 0.75`，且仅有 1 条候选或最高分领先次高分 `>= 0.08`）时，落库后直接执行 `jfox moc add-member <MOC_ID> <NEW_NOTE_ID> --kb <target_kb> --json` 并记入审计清单；挂载失败不回滚已写入的笔记，照实报告失败 note ID、MOC ID、目标库与重试命令。其余情况（0 个、仅 keyword 命中、低分或存在近分歧义）直接跳过挂载，在审计清单末尾提示用户可用 `jfox moc update --kb <target_kb>` 批量兜底。
 - **统一事后审计清单**：全部批次结束且自动落库条目数 ≥ 1 时，必须输出一张汇总审计清单（含自动新增与自动追加），格式为：
 
@@ -538,7 +557,14 @@ return settled.map((s, i) =>
 // @options: {"max_output_tokens": 6000, "timeout_ms": 180000}
 // 防重闸门：不追加任何强制覆盖参数；add 返回 duplicate 即降级人工
 const drafts = [
-  { title: "笔记标题", body: "正文（含 [[链接]]）", topicTag: "主题标签", kb: "目标库名" },
+  {
+    title: "笔记标题",
+    body: "正文（含 [[链接]] 与末尾 > 依据：...）",
+    subtype: "adr", // 9 套原型之一：gotcha/playbook/mechanism/profile/adr/rule/eval/study/snapshot
+    asOf: null, // snapshot/eval 填 "YYYY-MM-DD"，其余 null
+    topicTag: "主题标签",
+    kb: "目标库名",
+  },
 ];
 
 // 统一兜底：bash 非零退出也会 resolve，解析失败不能把整批带崩
@@ -580,9 +606,11 @@ const settled = await Promise.allSettled(drafts.map(async (d, i) => {
     };
   }
 
+  const subtypeArg = d.subtype ? ` --subtype ${shq(d.subtype)}` : "";
+  const asOfArg = d.asOf ? ` --as-of ${shq(d.asOf)}` : "";
   const added = await run(
-    `jfox add ${kbArg} --content-file ${path} --title ${shq(d.title)} --type permanent ` +
-      `--tag auto-distilled --tag ${shq(d.topicTag)} --json`,
+    `jfox add ${kbArg} --content-file ${path} --title ${shq(d.title)} --type permanent` +
+      `${subtypeArg}${asOfArg} --tag auto-distilled --tag ${shq(d.topicTag)} --json`,
   );
   if (added.success) {
     return { title: d.title, kb: added.kb || d.kb, outcome: "added", note_id: added.id, verdict };
@@ -634,8 +662,9 @@ return {
 jfox kb list --json                                              # 发现本机 current 兜底库与全部可写库（过滤 readonly: true）
 jfox search "<query>" --type permanent --all-kb --json           # 跨库搜已有 permanent（防跨库重复）
 jfox suggest-links "<摘要>" --kb <target_kb> --json              # 目标库内语义找关联笔记与 MOC（阈值 ≥ 0.6；semantic/cosine 项按 ≥0.6；keyword 项按 threshold×0.5 准入，勿把 keyword 分当语义分过滤）
-jfox add ... --type permanent --kb <target_kb>                   # 显式指定目标库写入新 permanent 笔记
+jfox add ... --type permanent --subtype <原型> --kb <target_kb>  # 显式指定目标库与原型写入新 permanent 笔记（snapshot/eval 加 --as-of；假设加 --status hypothesis）
 jfox edit <id> --kb <target_kb> --content-file <path>            # 追加内容到目标库内已有 permanent 笔记
+jfox deprecate <旧id> --by <新id> --reason "<原因>" --kb <target_kb> --json  # 标记旧 permanent 过时并关联替代笔记
 jfox graph --stats --kb <target_kb> --json                       # 落库后看目标库图谱健康度
 ```
 

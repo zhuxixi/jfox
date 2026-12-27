@@ -178,7 +178,7 @@ except Exception as e:
 
 模式3 只用于高价值的单条 candidate，或模式1 里「中度相似」那档拿不准的条目。对每条按准确性分 A/B/C 三档处理，三档结构一致：先判断准确性、再走对应改写或拒绝流程。
 
-- **档 A（准确，无实质错误）**：先读 candidate 和它依据的永久笔记（frontmatter 里的 `grounded_by` 字段）；然后微调正文——清掉元段落、补上 `[[wiki link]]`、修正标题；把改写后的正文和 wiki-link 报告展示给用户，确认后写回正文，最后执行 `jfox candidates promote <id>` 晋升。
+- **档 A（准确，无实质错误）**：先读 candidate 和它依据的永久笔记（frontmatter 里的 `grounded_by` 字段）；然后微调正文——清掉元段落、补上 `[[wiki link]]`、修正标题并按 9 套原型目录（`gotcha`/`playbook`/`mechanism`/`profile`/`adr`/`rule`/`eval`/`study`/`snapshot`，见 `jfox-session-to-permanent` Step 3）对齐结构；把改写后的正文和 wiki-link 报告展示给用户，确认后写回正文，最后执行 `jfox candidates promote <id>` 晋升，并顺手 `jfox edit <id> --subtype <原型>` 补上原型标签。若新晋升笔记替代了某条同库旧 permanent，执行 `jfox deprecate <旧id> --by <id> --reason "<原因>"` 留痕替代关系。
 - **档 B（大部分对、局部有问题）**：先把所有需要澄清的问题一次性列出来，让用户批量回答；再据回答改写正文（包含档 A 的微调和补链），确认后 promote。
 - **档 C（整体不可信）**：给出不可信的依据——和哪条 permanent 冲突、或 grounding（合成依据）崩了；用户确认后执行 `jfox candidates reject <id> --reason "<原因>"`。
 
@@ -242,7 +242,7 @@ wiki-link 报告: <已有链验证 + suggest-links 推荐>
 
 ## 关键约束
 
-- **promote 命令本身不改正文**：晋升前要先用 `jfox edit <candidate_id> --content-file cleaned.md` 把清理、改写后的正文写回 candidate，再执行 `jfox candidates promote <id>`。promote 只负责改笔记类型、移动文件、回填 backlinks。
+- **promote 命令本身不改正文**：晋升前要先用 `jfox edit <candidate_id> --content-file cleaned.md` 把清理、改写后的正文写回 candidate，再执行 `jfox candidates promote <id>`。promote 只负责改笔记类型、移动文件、回填 backlinks；晋升完成后可用 `jfox edit <id> --subtype <原型>` 补充 9 套原型归类，或用 `jfox deprecate <旧id> --by <id>` 标记被覆盖的旧结论过时。
 - **补链阈值默认 ≥ 0.6**（与 organize skill 一致）；在模式1 或改写场景，candidate 正文较短，keyword 项可放宽到 0.4–0.5；cosine 项低于 0.6 多为噪声，按排序取并看 match_type。
 - **用户有最终决定权**：agent 负责判档和给依据，用户随时可以 override。
 - **溯源信息不能丢**：promote 会保留 `source_fragments` 和 `grounded_by`；清理时剥掉的只是正文里的 `## 来源` 段落，完整的溯源信息已经在 frontmatter 里。
