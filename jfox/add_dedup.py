@@ -1,6 +1,6 @@
 """add 落库防重（#383）：permanent 笔记创建前的双通道查重闸门。
 
-通道一（标题）：非 archived 同标题（大小写不敏感、不限类型）→ 拦截。
+通道一（标题）：非 archived/deprecated 同标题（大小写不敏感、不限类型）→ 拦截。
     wiki-link 按标题解析，同标题笔记会导致链接分裂，所以不限笔记类型。
 通道二（embedding）：复用 gem_synth.dedup 的正文余弦查重，仅 embedding
     daemon 可用时生效——daemon 不在时 dedup._embed 会退回本地模型加载
@@ -74,12 +74,15 @@ def check_add_duplicate(
 
         idx = get_note_index(cfg)
 
+        all_metas = None
+
         # 通道一：标题（零成本，先查；O(N) 扫描——_by_title 单值映射在
-        # 同标题多条 + archived 混存时不可靠，add 路径已有同量级扫描）
+        # 同标题多条 + archived/deprecated 混存时不可靠，add 路径已有同量级扫描）
         if title and conf.title_dedup:
+            all_metas = idx.get_all_meta()
             title_lower = title.lower()
-            for meta in idx.get_all_meta():
-                if meta.archived:
+            for meta in all_metas:
+                if meta.archived or getattr(meta, "is_deprecated", False):
                     continue
                 if meta.title.lower() == title_lower:
                     raise DuplicateNoteError(meta.id, meta.title, "title")
@@ -89,9 +92,20 @@ def check_add_duplicate(
             if _daemon_available():
                 from .dedup import _resolve_kb_name, dedup_check
 
+                if all_metas is None:
+                    all_metas = idx.get_all_meta()
                 kb_name = cfg.base_dir.name if cfg is not None else _resolve_kb_name(None)
+                inactive_ids = {
+                    meta.id
+                    for meta in all_metas
+                    if meta.archived or getattr(meta, "is_deprecated", False)
+                }
                 hit = dedup_check(
-                    kb_name, content, threshold=conf.dedup_threshold, daemon_only=True
+                    kb_name,
+                    content,
+                    threshold=conf.dedup_threshold,
+                    daemon_only=True,
+                    exclude_ids=inactive_ids or None,
                 )
                 if hit is not None:
                     matched_meta = idx.find_by_id(hit.note_id)

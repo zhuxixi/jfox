@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # 笔记生命周期事件注册表
 #
-# 核心存储层只"广播"生命周期事件（delete/archive/promote/reject），不主动调用
+# 核心存储层只"广播"生命周期事件（delete/archive/deprecate/promote/reject），不主动调用
 # 任何特性层。特性层（如 dedup 表同步）通过 register_lifecycle_hook
 # 订阅，依赖方向保持 特性 → 存储 单向（分层约束见 CLAUDE.md『Core Data Flow』）。
 # ---------------------------------------------------------------------------
@@ -28,7 +28,7 @@ def register_lifecycle_hook(event: str, callback: Any) -> None:
     """注册笔记生命周期回调（幂等：同一 callback 重复注册不叠加）。
 
     Args:
-        event: 事件名，约定 post_delete / post_archive / post_promote / post_reject
+        event: 事件名，约定 post_delete / post_archive / post_deprecate / post_promote / post_reject
         callback: 回调，签名 callback(note_id=<str>, note_type=<NoteType>, **payload)
     """
     cbs = _LIFECYCLE_HOOKS.setdefault(event, [])
@@ -658,7 +658,12 @@ def deprecate_note(
         n.superseded_by = superseded_by.strip() or None
     if reason is not None:
         n.deprecated_reason = reason.strip() or None
-    return update_note(n)
+    # 先持久化，成功后再广播 post_deprecate（同 archive_note / reject_note），
+    # 让 dedup_lifecycle 等订阅器清理该笔记的防重残留行。
+    ok = update_note(n)
+    if ok:
+        _dispatch("post_deprecate", note_id=note_id, note_type=n.type)
+    return ok
 
 
 def _format_unresolved_targets(targets: List[str]) -> str:

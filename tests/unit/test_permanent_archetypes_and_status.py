@@ -491,7 +491,7 @@ class TestRemoteSearchBackcompatAndFallback:
 class TestCliWorkflows:
     """CLI 端到端测试：add --template / deprecate / edit / list / search。"""
 
-    def _setup_isolated_env(self, tmp_path: Path, monkeypatch) -> Path:
+    def _setup_isolated_env(self, tmp_path: Path, monkeypatch, *, mock_dedup: bool = True) -> Path:
         kb_dir = tmp_path / "kb"
         kb_dir.mkdir(parents=True, exist_ok=True)
         cfg_file = tmp_path / "zk_config.json"
@@ -538,8 +538,11 @@ class TestCliWorkflows:
         fake_vs.last_embed_warning = None
         fake_vs.search.return_value = []
         monkeypatch.setattr(vs_mod, "get_vector_store", lambda: fake_vs)
-        monkeypatch.setattr("jfox.add_dedup.check_add_duplicate", lambda *args, **kwargs: None)
-        monkeypatch.setattr("jfox.add_dedup.record_added_permanent", lambda *args, **kwargs: None)
+        if mock_dedup:
+            monkeypatch.setattr("jfox.add_dedup.check_add_duplicate", lambda *args, **kwargs: None)
+            monkeypatch.setattr(
+                "jfox.add_dedup.record_added_permanent", lambda *args, **kwargs: None
+            )
 
         monkeypatch.setattr(
             "jfox.config.config.base_dir",
@@ -718,3 +721,88 @@ class TestCliWorkflows:
         assert "status" not in show_data
         assert "superseded_by" not in show_data
         assert show_data["subtype"] == "snapshot"
+
+    def test_deprecate_then_add_same_title_permanent_succeeds(self, tmp_path: Path, monkeypatch):
+        """作废旧笔记后创建同名替代永久笔记：防重闸门放行且 post_deprecate 清理 dedup 行（#736）。"""
+        import hashlib
+
+        import numpy as np
+
+        from jfox.dedup import DedupStore, set_store
+        from jfox.dedup_lifecycle import register_lifecycle
+        from jfox.global_config import NoteAddConfig
+
+        kb_dir = self._setup_isolated_env(tmp_path, monkeypatch, mock_dedup=False)
+        store = DedupStore(db_path=tmp_path / "synthesis_test.db")
+        set_store(store)
+        register_lifecycle()
+
+        class _StubBackend:
+            def encode_single(self, text: str, *, daemon_only: bool = False):
+                parts = [hashlib.sha256(f"{i}:{text}".encode()).digest()[:8] for i in range(4)]
+                vec = np.concatenate([np.frombuffer(p, dtype=np.uint8) for p in parts]).astype(
+                    np.float32
+                )
+                return vec / (np.linalg.norm(vec) + 1e-12)
+
+        monkeypatch.setattr("jfox.add_dedup._daemon_available", lambda: True)
+        monkeypatch.setattr("jfox.embedding_backend.get_backend", lambda: _StubBackend())
+        monkeypatch.setattr("jfox.add_dedup._load_note_add_config", lambda: NoteAddConfig())
+
+        body = (
+            "这是一段超过五十个字符的永久笔记正文，用来完整验证标题防重与正文余弦防重两条通道，"
+            "确保作废旧笔记后允许创建同名替代笔记。"
+        )
+        try:
+            # 1. 创建旧版永久笔记，并验证已写入 dedup 表
+            r_old = runner.invoke(
+                app,
+                ["add", body, "--title", "Deploy Strategy", "--type", "permanent", "--json"],
+            )
+            assert r_old.exit_code == 0, r_old.output
+            old_id = json.loads(r_old.output)["id"]
+            assert store.get_hash(kb_dir.name, old_id) is not None
+
+            # 2. 作废前再次添加同名笔记应被防重闸门拦截
+            r_dup = runner.invoke(
+                app,
+                [
+                    "add",
+                    "全新正文内容" * 10,
+                    "--title",
+                    "Deploy Strategy",
+                    "--type",
+                    "permanent",
+                    "--json",
+                ],
+            )
+            assert r_dup.exit_code != 0
+            dup_data = json.loads(r_dup.output)
+            assert dup_data["skipped"] == "duplicate"
+            assert dup_data["duplicate"]["matched_by"] == "title"
+
+            # 3. 作废旧笔记：触发 post_deprecate 钩子清理 dedup 行
+            r_dep = runner.invoke(
+                app,
+                ["deprecate", old_id, "--reason", "v2 replacement", "--json"],
+            )
+            assert r_dep.exit_code == 0, r_dep.output
+            assert store.get_hash(kb_dir.name, old_id) is None
+
+            # 4. 作废后无需 --force 即可创建同名且高相似正文的新替代永久笔记
+            r_new = runner.invoke(
+                app,
+                ["add", body, "--title", "Deploy Strategy", "--type", "permanent", "--json"],
+            )
+            assert r_new.exit_code == 0, r_new.output
+            new_id = json.loads(r_new.output)["id"]
+            assert new_id != old_id
+            assert store.get_hash(kb_dir.name, new_id) is not None
+
+            # 5. 同名消歧优先解析到活跃替代笔记
+            r_show = runner.invoke(app, ["show", "Deploy Strategy", "--json"])
+            assert r_show.exit_code == 0, r_show.output
+            assert json.loads(r_show.output)["id"] == new_id
+        finally:
+            set_store(None)
+            store.close()
