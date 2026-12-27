@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
-from typing import NoReturn, Optional
+from typing import Any, NoReturn, Optional
 
 import typer
 from rich.console import Console
@@ -24,6 +25,41 @@ _console = Console(legacy_windows=False, no_color=True, highlight=False)
 
 def _current_config() -> ZKConfig:
     return ZKConfig.for_kb(config.base_dir)
+
+
+def _current_similarity_config() -> Optional[Any]:
+    """读取全局配置中的 similarity 策略节（容错回 None，避免影响主命令）。"""
+    try:
+        from .global_config import get_global_config_manager
+
+        mgr = get_global_config_manager()
+        if mgr.config_path.exists():
+            mgr.reload()
+        return mgr.get_similarity_config()
+    except Exception:
+        return None
+
+
+def _resolve_active_kb_name(explicit_kb: Optional[str], cfg: ZKConfig) -> str:
+    """按 --kb > JFOX_KB > 注册表路径反查 > base_dir.name 顺序解析逻辑 KB 名。"""
+    if explicit_kb and explicit_kb.strip():
+        return explicit_kb.strip()
+    env_kb = os.environ.get("JFOX_KB", "").strip()
+    if env_kb:
+        return env_kb
+    try:
+        from .global_config import get_global_config_manager
+
+        target = cfg.base_dir.expanduser().resolve()
+        for entry in get_global_config_manager().list_knowledge_bases():
+            try:
+                if Path(entry.path).expanduser().resolve() == target:
+                    return entry.name
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return cfg.base_dir.name
 
 
 def _fail(message: str, output_format: str) -> NoReturn:
@@ -53,27 +89,39 @@ def stats_cmd(
     try:
         with use_kb(kb):
             cfg = _current_config()
+            kb_name = _resolve_active_kb_name(kb, cfg)
+            policy_config = _current_similarity_config()
             from .similarity import (
-                DEFAULT_GRAY_BELOW,
-                DEFAULT_PASS_BELOW,
                 MIN_BASELINE_NOTES,
                 baseline_public_dict,
                 compute_baseline,
                 current_model_name,
                 load_live_records,
+                resolve_policy,
             )
 
             records = load_live_records(cfg)
             baseline = compute_baseline(cfg, refresh=refresh, records=records)
+            dimension = (
+                int(records.matrix.shape[1])
+                if records.matrix.size
+                else (baseline.dimension if baseline is not None else 0)
+            )
+            policy = resolve_policy(
+                dimension=dimension,
+                kb_name=kb_name,
+                config_policy=policy_config,
+            )
             payload = {
                 "success": True,
-                "kb": cfg.base_dir.name,
+                "kb": kb_name,
                 "model": current_model_name(cfg),
-                "dimension": int(records.matrix.shape[1]) if records.matrix.size else 0,
+                "dimension": dimension,
                 "note_count": len(records.ids),
                 "sampled": baseline.sampled if baseline is not None else False,
                 "baseline": baseline_public_dict(baseline) if baseline is not None else None,
-                "policy": {"pass_below": DEFAULT_PASS_BELOW, "gray_below": DEFAULT_GRAY_BELOW},
+                "policy": policy.to_dict(),
+                "policy_source": policy.source,
                 "cached": baseline.from_cache if baseline is not None else False,
                 "computed_at": baseline.computed_at if baseline is not None else None,
                 "unavailable_reason": (
@@ -93,6 +141,10 @@ def stats_cmd(
         f"KB: {payload['kb']}  model: {payload['model']}  "
         f"dim: {payload['dimension']}  notes: {payload['note_count']}"
     )
+    _console.print(
+        f"Policy: {payload['policy']['pass_below']}/{payload['policy']['gray_below']} "
+        f"({payload['policy_source']})"
+    )
     if payload["baseline"] is None:
         _console.print(f"Unavailable: {payload['unavailable_reason']}")
         return
@@ -111,11 +163,20 @@ def check_cmd(
     title: Optional[str] = typer.Option(None, "--title"),
     exclude_id: Optional[str] = typer.Option(None, "--exclude-id"),
     top: int = typer.Option(3, "--top"),
-    # Literal defaults mirror jfox/similarity.py DEFAULT_PASS_BELOW/DEFAULT_GRAY_BELOW
-    # (kept literal so CLI startup stays lazy — importing similarity pulls numpy);
-    # tests/integration/test_similarity_cli.py pins them against the constants.
-    pass_below: int = typer.Option(20, "--pass-below"),
-    gray_below: int = typer.Option(90, "--gray-below"),
+    # Optional defaults stay None so CLI startup stays lazy (never importing
+    # jfox.similarity/numpy at module import time) and runtime policy resolution
+    # can distinguish omitted flags from explicit overrides (CLI > config > dimension default).
+    # tests/integration/test_similarity_cli.py pins both None defaults and core constants.
+    pass_below: Optional[int] = typer.Option(
+        None,
+        "--pass-below",
+        help="自动放行分位上限（默认按配置或维度校准：512维=20，1024维=45）",
+    ),
+    gray_below: Optional[int] = typer.Option(
+        None,
+        "--gray-below",
+        help="灰区与已覆盖分位分界线（默认按配置或内置 90）",
+    ),
     kb: Optional[str] = typer.Option(None, "--kb", "-k"),
     refresh: bool = typer.Option(False, "--refresh"),
     output_format: str = typer.Option("table", "--format", "-f"),
@@ -128,7 +189,11 @@ def check_cmd(
         _fail("format must be table or json", output_format)
     if (content_file is None) == (content is None):
         _fail("exactly one of --content-file / --content is required", output_format)
-    if not 0 <= pass_below < gray_below <= 100:
+    if pass_below is not None and not 0 <= pass_below < 100:
+        _fail("require 0 <= pass-below < gray-below <= 100", output_format)
+    if gray_below is not None and not 0 < gray_below <= 100:
+        _fail("require 0 <= pass-below < gray-below <= 100", output_format)
+    if pass_below is not None and gray_below is not None and not pass_below < gray_below:
         _fail("require 0 <= pass-below < gray-below <= 100", output_format)
 
     if content_file is not None:
@@ -142,6 +207,8 @@ def check_cmd(
     try:
         with use_kb(kb):
             cfg = _current_config()
+            kb_name = _resolve_active_kb_name(kb, cfg)
+            policy_config = _current_similarity_config()
             from .similarity import check_candidate
 
             payload = check_candidate(
@@ -152,6 +219,8 @@ def check_cmd(
                 top=top,
                 pass_below=pass_below,
                 gray_below=gray_below,
+                kb_name=kb_name,
+                policy_config=policy_config,
                 refresh=refresh,
             )
     except Exception as exc:

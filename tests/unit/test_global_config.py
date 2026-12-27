@@ -34,6 +34,7 @@ from jfox.global_config import (
     KnowledgeBaseEntry,
     PromptCaptureConfig,
     PromptJudgeConfig,
+    SimilarityConfig,
     get_global_config_manager,
     pick_fallback_default,
 )
@@ -1054,6 +1055,7 @@ SECTION_CLASSES = {
     "prompt_capture": PromptCaptureConfig,
     "prompt_judge": PromptJudgeConfig,
     "git_sync": GitSyncConfig,
+    "similarity": SimilarityConfig,
 }
 
 GOOD_PAYLOAD = {

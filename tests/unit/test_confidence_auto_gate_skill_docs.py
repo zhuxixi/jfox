@@ -113,13 +113,18 @@ def test_auto_mode_advances_chunks_continuously_and_aggregates_manual_items() ->
 
 
 def test_audit_rollback_prefers_archive_and_handles_moc_links() -> None:
-    """Rollback guidance must prefer reversible archive and unlink MOC before forced delete (#712)."""
+    """Rollback guidance must prefer reversible archive, unlink MOC before forced delete (#712),
+    and distinguish add rows from append rows (#715 low advisory)."""
     text = _read_text(SKILL_PATH)
     step35 = _section(text, "### Step 3.5:")
     assert "jfox archive" in step35
     assert "jfox unarchive" in step35
     assert "jfox moc remove-member" in step35
     assert "jfox delete --force" in step35
+    assert "「新增」行" in step35
+    assert "「追加」行" in step35
+    assert "切勿对其执行 `archive` 或 `delete`" in step35
+    assert "回撤本次末尾增量段" in step35
 
     step5 = _section(text, "### Step 5:")
     audit_block = step5[step5.index("#### 本次自动沉淀审计清单") :]
@@ -127,14 +132,35 @@ def test_audit_rollback_prefers_archive_and_handles_moc_links() -> None:
     unarchive_cmd = "jfox unarchive <ID> --kb <target_kb>"
     remove_cmd = "jfox moc remove-member <MOC_ID> <ID> --kb <target_kb>"
     delete_cmd = "jfox delete <ID> --kb <target_kb> --force"
+    edit_cmd = "jfox edit <ID> --kb <target_kb>"
 
     assert archive_cmd in audit_block
     assert unarchive_cmd in audit_block
     assert remove_cmd in audit_block
     assert delete_cmd in audit_block
+    assert edit_cmd in audit_block
     assert "--allow-dangling" not in audit_block
     assert audit_block.index(archive_cmd) < audit_block.index(delete_cmd)
     assert audit_block.index(remove_cmd) < audit_block.index(delete_cmd)
+    assert "「新增」行" in audit_block
+    assert "「追加」行" in audit_block
+    assert "切勿执行 `archive` 或 `delete`" in audit_block
+    assert "回撤本次末尾增量段" in audit_block
+    assert audit_block.index("「新增」行") < audit_block.index(archive_cmd)
+    assert audit_block.index("「追加」行") < audit_block.index(edit_cmd)
+
+
+def test_s2_policy_documents_dimension_calibration_and_config_override() -> None:
+    """S2② must document 512-dim (20/90) vs 1024-dim bge-m3 (45/90) defaults and config override (#714)."""
+    step35 = _section(_read_text(SKILL_PATH), "### Step 3.5:")
+    s2_rows = [line for line in step35.splitlines() if "S2 去重余量" in line]
+    assert len(s2_rows) == 1
+    row = s2_rows[0]
+    assert "512 维 `20/90`" in row
+    assert "1024 维 `bge-m3` `45/90`" in row
+    assert "#714" in row
+    assert "~/.zk_config.json" in row
+    assert "--pass-below" in row
 
 
 def test_edited_draft_moc_guard_applies_to_default_mode() -> None:

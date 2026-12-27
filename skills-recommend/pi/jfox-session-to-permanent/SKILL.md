@@ -188,7 +188,7 @@ jfox suggest-links "<知识点一句话摘要>" --kb <target_kb> --json   # 阈�
 | 信号 | 判定标准 | 失败时 |
 |------|----------|--------|
 | S1 证据锚点 | 每条核心事实或决策有明确出处：文件路径类事实用 `test -e <path>` 实测存在；命令类须本会话实际执行过；issue/PR 号真实可查；ADR/概念结论须有本会话用户明确确认或已落盘/提交的实证 | 降人工档 |
-| S2 去重余量 | ① `jfox search --type permanent --all-kb` 无「已覆盖」或跨库重叠命中（仅 `可补充` 走下方 S4 校验）；② 新笔记追加 `jfox similarity check --kb <target_kb> --title "<草稿标题>" --content-file <草稿正文文件> --json`：`verdict=new` 通过；`gray` 灰色区降人工；`covered` 降人工并按「可补充/已覆盖」走原流程；`unavailable` / 命令不存在 / 无 verdict 字段 / 非零退出 = 信号缺失 → 降人工（fail-closed，不得退回 0.5/0.65）；分位阈值由 `jfox similarity stats --kb <target_kb>` 暴露，初始 20/90（#586 dogfood 校准）；③ 补查 `jfox search --type candidate --kb <target_kb>` 无同主题 pending；④ 落库前重跑一次 `jfox similarity check`（带 `--kb <target_kb>`，防并行会话窗口，基线有缓存） | 灰色区/异常降人工 |
+| S2 去重余量 | ① `jfox search --type permanent --all-kb` 无「已覆盖」或跨库重叠命中（仅 `可补充` 走下方 S4 校验）；② 新笔记追加 `jfox similarity check --kb <target_kb> --title "<草稿标题>" --content-file <草稿正文文件> --json`：`verdict=new` 通过；`gray` 灰色区降人工；`covered` 降人工并按「可补充/已覆盖」走原流程；`unavailable` / 命令不存在 / 无 verdict 字段 / 非零退出 = 信号缺失 → 降人工（fail-closed，不得退回 0.5/0.65）；分位阈值由 `jfox similarity stats --kb <target_kb>` 暴露，内置按维度校准默认值（512 维 `20/90` 源自 #586，1024 维 `bge-m3` `45/90` 源自 #714），并支持 `~/.zk_config.json` 的 `similarity` 全局/按库配置覆写及 CLI `--pass-below`/`--gray-below` 临时覆写；③ 补查 `jfox search --type candidate --kb <target_kb>` 无同主题 pending；④ 落库前重跑一次 `jfox similarity check`（带 `--kb <target_kb>`，防并行会话窗口，基线有缓存） | 灰色区/异常降人工 |
 | S3 类型白名单 | 放行：① 现状快照（文件/脚本/配置位置）、工具/命令用法、已发生且可验证的事实；② **会话内已落定且有明确依据的 ADR / 设计决策**（满足 S1 证据锚点，无待定措辞）；③ **清晰的概念/机制结论**（基于本会话代码、文档或实测得出，与已有 permanent 无矛盾）。排除：未验证推测、未决待办（含「待定 / 建议 / 后续再定 / 假设」等未落定信号）、个人临时偏好、与已有笔记冲突或矛盾的信息——**S3 排除 ≠ 不沉淀**，这些照常提炼并汇总到 Step 4 人工确认，只是不进自动档 | 降人工档 |
 | S4 安全变更边界 | 放行两类：① `jfox add` 新增笔记；② **同库末尾增量追加的 `jfox edit`**——必须已在 Step 2 精确命中同目标库 `<target_kb>` 已有 permanent ID，仅在正文末尾追加带日期的增量段落（`## 更新（YYYY-MM-DD）` + `## 依据`），不修改或删除原有正文结构，且写入前必须先经 `jfox show <id> --kb <target_kb> --json` 核对 `updated` 未晚于 Step 2 基线并全量读取原 `tags`（`jfox edit --tag` 会替换全部标签，严禁只传 `--tag auto-distilled` 导致原标签丢失）。涉及重写、改标题、结构大改或跨库补充的一律走人工确认 | 重写/冲突走人工 |
 | S5 fail-closed | 任一通道退化/异常/拿不准 → 降人工。检测动作：跑 `jfox daemon status` 确认 embedding daemon 在跑；抽查 `jfox search --json` 结果的 `search_mode` 是否全为 `keyword`（健康态为 `hybrid`）；自动追加前 `jfox show` 失败或无法解析原 `tags` → 降人工；**多库模式下若 `<target_kb>` 存在路由歧义（无法由显式规则或唯一匹配的库描述确定）或命中测试库/只读库，必须降回 Step 4 人工确认**。注意：`--json` 的 `warnings` 仅在组件缺失时写入，「成功且无 warnings」≠ 通道健康 | 降人工档 |
@@ -201,7 +201,7 @@ jfox suggest-links "<知识点一句话摘要>" --kb <target_kb> --json   # 阈�
 | 中确信 | S1/S3/S4 过，S2 灰色区或证据偏弱 | 加入人工档汇总队列，末尾统一走 Step 4 确认 |
 | 低/排除 | S3 排除类、S1/S2/S4 失败、S5 触发 | 加入人工档汇总队列，末尾统一走 Step 4 确认 |
 
-审计与熔断：自动新增与自动追加的笔记均须带 `--tag auto-distilled`（自动追加须先全量保留原 `tags` 再去重合并，严禁覆盖清空原标签），并在全部批次结束后统一输出事后审计清单（每条一行：`动作 | 标题 | ID | 目标库 | MOC 挂载 | 放行依据摘要`，附可直接执行的 `jfox edit` / 首选可逆软删除 `jfox archive` 撤回命令，以及已挂 MOC 笔记的解绑删除指引）。用户 veto 或要求修改任一自动放行条 → **本会话剩余候选全部降回人工确认**。veto 路径：`jfox edit` / `jfox archive`（可用 `jfox unarchive` 恢复；彻底删除已挂 MOC 笔记须先 `jfox moc remove-member` 再 `jfox delete --force`）。随时回查：`jfox list --tag auto-distilled`。
+审计与熔断：自动新增与自动追加的笔记均须带 `--tag auto-distilled`（自动追加须先全量保留原 `tags` 再去重合并，严禁覆盖清空原标签），并在全部批次结束后统一输出事后审计清单（每条一行：`动作 | 标题 | ID | 目标库 | MOC 挂载 | 放行依据摘要`，按「新增」行与「追加」行分别给出撤回命令）。用户 veto 或要求修改任一自动放行条 → **本会话剩余候选全部降回人工确认**。veto 路径须区分行别：① **「新增」行**：首选可逆软删除 `jfox archive`（可用 `jfox unarchive` 恢复），彻底删除已挂 MOC 的新增笔记须先 `jfox moc remove-member` 再 `jfox delete --force`；② **「追加」行**（ID 指向用户既有 permanent 笔记，**切勿对其执行 `archive` 或 `delete`**）：仅用 `jfox edit` 回撤本次末尾增量段（并按需重传原 `tags` 移除 `auto-distilled`）。随时回查：`jfox list --tag auto-distilled`。
 
 > 支持 `codemode` 工具的宿主（如 Pi）可用 §codemode 加速 的模板二把自动新增的去重检查与写入合并为一次调用（S1 的 `test -e`、S5 的 `daemon status` 与自动追加的 `jfox show` 核对仍按本节要求执行）；无此工具时直接跳过。
 
@@ -429,7 +429,10 @@ jfox edit <已有笔记_id> --kb <target_kb> --content-file /tmp/existing-auto.m
 | 新增 | <标题> | <ID> | <target_kb> | <MOC 标题或「跳过，可 moc update 兜底」> | S1 路径/命令实测 + S2 verdict=new |
 | 追加 | <已有标题> | <ID> | <target_kb> | — | S1 依据 + S4 同库末尾追加（保留原 tags） |
 
-> 如需撤回或微调，首选编辑或可逆软删除：`jfox edit <ID> --kb <target_kb>` / `jfox archive <ID> --kb <target_kb>`（可用 `jfox unarchive <ID> --kb <target_kb>` 恢复）；如需彻底删除已挂 MOC 的笔记，先执行 `jfox moc remove-member <MOC_ID> <ID> --kb <target_kb>` 解除入链，再执行 `jfox delete <ID> --kb <target_kb> --force`；随时回查所有自动沉淀：`jfox list --tag auto-distilled --kb <target_kb>`。
+> 如需撤回或微调，请按「动作」列区分行别：
+> - **「新增」行**：首选编辑或可逆软删除 `jfox archive <ID> --kb <target_kb>`（可用 `jfox unarchive <ID> --kb <target_kb>` 恢复）；如需彻底删除已挂 MOC 的新增笔记，先执行 `jfox moc remove-member <MOC_ID> <ID> --kb <target_kb>` 解除入链，再执行 `jfox delete <ID> --kb <target_kb> --force`。
+> - **「追加」行**（ID 指向既有笔记，**切勿执行 `archive` 或 `delete`**）：仅用 `jfox edit <ID> --kb <target_kb>` 回撤本次末尾增量段（如需顺带移除 `auto-distilled` 标签，须全量回传原有 `tags`）。
+> - 随时回查所有自动沉淀：`jfox list --tag auto-distilled --kb <target_kb>`。
 ```
 
 - 判断不了档位或目标库有歧义时按中/低档处理（fail-closed）。

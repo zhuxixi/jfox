@@ -9,13 +9,17 @@ import pytest
 pytestmark = [pytest.mark.unit, pytest.mark.fast]
 
 from jfox.config import ZKConfig
+from jfox.global_config import SimilarityConfig, SimilarityPolicyOverride
 from jfox.models import NoteType
 from jfox.note_index import NoteMeta
 from jfox.similarity import (
     DEFAULT_GRAY_BELOW,
     DEFAULT_PASS_BELOW,
+    DEFAULT_PASS_BELOW_1024,
+    DIMENSION_DEFAULT_PASS_BELOW,
     MIN_BASELINE_NOTES,
     Baseline,
+    ResolvedPolicy,
     SimilarityError,
     baseline_is_usable,
     baseline_query_indices,
@@ -23,11 +27,13 @@ from jfox.similarity import (
     classify_vector_id,
     classify_verdict,
     compute_baseline,
+    default_policy_for_dimension,
     filter_live_records,
     load_cached_baseline,
     nearest_neighbor_scores,
     percentile_rank,
     quantiles,
+    resolve_policy,
     save_cached_baseline,
     serialize_document,
     stats_path,
@@ -575,5 +581,163 @@ def test_check_candidate_rejects_invalid_policy(tmp_path):
             gray_below=50,
             records=_check_records(),
             baseline=_check_baseline(),
+            backend=_StubBackend([1.0, 0.0, 0.0]),
+        )
+
+
+def test_default_policy_for_dimension_whitelist():
+    assert default_policy_for_dimension(512) == (DEFAULT_PASS_BELOW, DEFAULT_GRAY_BELOW) == (20, 90)
+    assert (
+        default_policy_for_dimension(1024)
+        == (DEFAULT_PASS_BELOW_1024, DEFAULT_GRAY_BELOW)
+        == (45, 90)
+    )
+    assert DIMENSION_DEFAULT_PASS_BELOW[1024] == 45
+    # Uncalibrated dimensions stay conservatively on DEFAULT_PASS_BELOW (20)
+    assert default_policy_for_dimension(0) == (20, 90)
+    assert default_policy_for_dimension(3) == (20, 90)
+    assert default_policy_for_dimension(768) == (20, 90)
+    assert default_policy_for_dimension(1536) == (20, 90)
+
+
+def test_resolve_policy_precedence_and_sources():
+    assert resolve_policy(dimension=512) == ResolvedPolicy(20, 90, "default")
+    assert resolve_policy(dimension=1024) == ResolvedPolicy(45, 90, "dimension_default")
+
+    global_cfg = SimilarityConfig(pass_below=35)
+    assert resolve_policy(dimension=1024, kb_name="default", config_policy=global_cfg) == (
+        ResolvedPolicy(35, 90, "global_config")
+    )
+
+    # Global partial override preserves dimension-calibrated pass_below when only gray_below is set
+    gray_only = SimilarityConfig(gray_below=85)
+    assert resolve_policy(dimension=1024, kb_name="default", config_policy=gray_only) == (
+        ResolvedPolicy(45, 85, "global_config")
+    )
+
+    kb_cfg = SimilarityConfig(
+        pass_below=35,
+        overrides={"jfox": SimilarityPolicyOverride(pass_below=42, gray_below=88)},
+    )
+    assert resolve_policy(dimension=1024, kb_name="jfox", config_policy=kb_cfg) == (
+        ResolvedPolicy(42, 88, "kb_config")
+    )
+    assert resolve_policy(dimension=1024, kb_name="default", config_policy=kb_cfg) == (
+        ResolvedPolicy(35, 90, "global_config")
+    )
+
+    # CLI always wins over KB/global config and dimension default
+    assert resolve_policy(
+        dimension=1024,
+        kb_name="jfox",
+        config_policy=kb_cfg,
+        cli_pass_below=25,
+    ) == ResolvedPolicy(25, 88, "cli")
+    assert resolve_policy(
+        dimension=1024,
+        kb_name="jfox",
+        config_policy=kb_cfg,
+        cli_pass_below=15,
+        cli_gray_below=80,
+    ) == ResolvedPolicy(15, 80, "cli")
+
+
+def test_resolve_policy_falls_back_on_cross_layer_config_conflict(caplog):
+    # Global pass_below=95 conflicts with built-in gray_below=90 -> safe fallback
+    conflict_global = SimilarityConfig(pass_below=95)
+    with caplog.at_level("WARNING", logger="jfox.similarity"):
+        resolved = resolve_policy(dimension=1024, kb_name="jfox", config_policy=conflict_global)
+    assert resolved == ResolvedPolicy(45, 90, "dimension_default")
+
+    # Global pass_below=85 + KB gray_below=80 conflicts -> safe fallback
+    conflict_kb = SimilarityConfig(
+        pass_below=85,
+        overrides={"jfox": SimilarityPolicyOverride(gray_below=80)},
+    )
+    resolved_kb = resolve_policy(dimension=1024, kb_name="jfox", config_policy=conflict_kb)
+    assert resolved_kb == ResolvedPolicy(45, 90, "dimension_default")
+
+
+def test_resolve_policy_rejects_invalid_cli_overrides():
+    # Single-sided CLI gray_below=40 conflicts with 1024-dim default pass_below=45
+    with pytest.raises(ValueError):
+        resolve_policy(dimension=1024, cli_gray_below=40)
+    with pytest.raises(ValueError):
+        resolve_policy(dimension=512, cli_pass_below=95)
+    with pytest.raises(ValueError):
+        resolve_policy(dimension=1024, cli_pass_below=True)  # type: ignore[arg-type]
+
+
+def test_check_candidate_uses_1024_dim_calibrated_default_vs_512_dim(tmp_path):
+    """Same p33.3 candidate is `new` on 1024-dim (45/90) and `gray` on 512-dim (20/90)."""
+    cfg = _cfg(tmp_path)
+    # Build orthonormal bases where candidate has cosine 0.65 -> p33.3 against [0.5, 0.6, 0.7, 0.8, 0.9, 0.95]
+    nn_vals = np.array([0.5, 0.6, 0.7, 0.8, 0.9, 0.95], dtype=np.float32)
+
+    for dim, expected_pass, expected_source, expected_verdict in (
+        (512, 20, "default", "gray"),
+        (1024, 45, "dimension_default", "new"),
+    ):
+        matrix = np.zeros((3, dim), dtype=np.float32)
+        matrix[0, 0] = 1.0
+        matrix[1, 1] = 1.0
+        matrix[2, 2] = 1.0
+        cand = np.zeros(dim, dtype=np.float32)
+        cand[0] = 0.65
+        cand[3] = float(np.sqrt(1.0 - 0.65**2))
+
+        payload = check_candidate(
+            cfg,
+            "新笔记标题",
+            "新笔记正文",
+            records=_records(matrix),
+            baseline=_baseline(dimension=dim, note_count=6, nn_values=nn_vals),
+            backend=_StubBackend(cand),
+        )
+        assert payload["policy"] == {"pass_below": expected_pass, "gray_below": 90}
+        assert payload["policy_source"] == expected_source
+        assert payload["top1"]["percentile"] == pytest.approx(33.3, abs=0.1)
+        assert payload["verdict"] == expected_verdict
+
+
+def test_check_candidate_applies_kb_config_and_rejects_empty_kb_bad_cli(tmp_path):
+    cfg = _cfg(tmp_path)
+    matrix = np.zeros((3, 1024), dtype=np.float32)
+    matrix[0, 0] = 1.0
+    matrix[1, 1] = 1.0
+    matrix[2, 2] = 1.0
+    cand = np.zeros(1024, dtype=np.float32)
+    cand[0] = 0.65
+    cand[3] = float(np.sqrt(1.0 - 0.65**2))
+    nn_vals = np.array([0.5, 0.6, 0.7, 0.8, 0.9, 0.95], dtype=np.float32)
+
+    sim_cfg = SimilarityConfig(
+        pass_below=50,
+        overrides={"jfox": SimilarityPolicyOverride(pass_below=25)},
+    )
+    payload = check_candidate(
+        cfg,
+        "标题",
+        "正文",
+        kb_name="jfox",
+        policy_config=sim_cfg,
+        records=_records(matrix),
+        baseline=_baseline(dimension=1024, note_count=6, nn_values=nn_vals),
+        backend=_StubBackend(cand),
+    )
+    assert payload["kb"] == "jfox"
+    assert payload["policy"] == {"pass_below": 25, "gray_below": 90}
+    assert payload["policy_source"] == "kb_config"
+    assert payload["verdict"] == "gray"
+
+    # Single-sided invalid CLI arg fails loudly even on empty KB (unavailable baseline)
+    with pytest.raises(ValueError):
+        check_candidate(
+            cfg,
+            "标题",
+            "正文",
+            pass_below=95,
+            records=_check_records(),
+            baseline=None,
             backend=_StubBackend([1.0, 0.0, 0.0]),
         )
