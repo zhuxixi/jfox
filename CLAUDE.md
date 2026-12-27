@@ -168,14 +168,15 @@ Four jobs in `.github/workflows/integration-test.yml`:
 
 ## Release Tooling
 
-单一 `jfox` CLI 发版轨道（#696 已移除不再维护的 cc-plugin、kimi-plugin 与三件套编排轨道）：
+单一 `jfox` CLI 发版轨道（#696 已移除不再维护的 cc-plugin、kimi-plugin 与三件套编排轨道；#734 升格为确定性全链路编排脚本 `scripts/release.py`）：
 
-| 轨道 | skill | helper | 发版方式 |
-|------|-------|--------|----------|
-| jfox CLI | `jfox-release`（`skills-recommend/pi/jfox-release/`） | `.claude/skills/release/release_helper.py` | bump `pyproject.toml` + `jfox/__init__.py` + `uv.lock` + `CHANGELOG.md` → PR → tag `v*` + GitHub Release（触发 PyPI publish） |
+| 轨道 | skill | 正式脚本 | 发版方式 |
+|------|-------|----------|----------|
+| jfox CLI | `jfox-release`（`skills-recommend/pi/jfox-release/`） | `scripts/release.py`（`.claude/skills/release/release_helper.py` 保留兼容包装） | 临时隔离 worktree bump `pyproject.toml` + `jfox/__init__.py` + `uv.lock` + `CHANGELOG.md` → 纯发版 PR 快速 CI（跳过 `test-fast`，仅跑 `lint` + `quality-gate`）→ squash 合并 → `mergeCommit` `verify` → `gh release create --target <merge_sha>`（触发 PyPI publish） |
 
-- `release_helper.py verify`（#333）：创建 jfox GitHub Release 前核对 `last_tag..HEAD` 功能 commit 的 PR 号是否都进 CHANGELOG 顶段，防 bump 后被外部 PR 抢先合入致漏项（v1.1.0/v1.5.0 踩过）。
-- CHANGELOG 条目格式受 markdownlint 约束（MD022/MD032：标题/列表前后空行）：`release_helper.py` 的 `generate_changelog` 已合规（#431），发版后手补条目（verify 兜底，如 #432/#433）同样须守，否则 CI lint job 挂。
+- `scripts/release.py check|bump|verify|run`（#734）：`auto` 模式仅在 `last_tag..origin/main` 含 `feat`/`fix`/`perf` 提交时按 `patch` 发版，纯 `docs`/`chore`/`test` 安静跳过（exit 0）；更新 `CHANGELOG.md` 时自动清理历史残留 `## [Unreleased]` 段；`verify` 支持 `--ref <sha> --version <X.Y.Z>` 在合并提交对象树上核对无并发 PR 漏项，且创建 Release 强制锁定 `--target <merge_sha>` 杜绝孤儿 tag。
+- 纯发版 PR 快速通道（`.github/workflows/integration-test.yml`）：`detect-release-only` 仅对 `base=main` 且只修改发版四文件（且 `pyproject.toml`/`jfox/__init__.py` diff 严格为单行版本号替换）的 PR 输出 `release_only=true`，跳过 27 分钟 `test-fast`，经 `lint` + `quality-gate`（`if: always()`）放行。
+- CHANGELOG 条目格式受 markdownlint 约束（MD022/MD032：标题/列表前后空行）：`scripts/release.py` 的 `generate_changelog` 已合规（#431），发版后手补条目（verify 兜底，如 #432/#433）同样须守，否则 CI lint job 挂。
 
 ## Windows Notes
 

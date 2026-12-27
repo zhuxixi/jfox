@@ -44,6 +44,126 @@ env:
   PYTHONUTF8: 1
 
 jobs:
+  # ============ 纯发版 PR 检测（仅改发版四文件且不含业务代码改动时跳过 test-fast）============
+  detect-release-only:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      release_only: ${{ steps.check.outputs.release_only }}
+      reason: ${{ steps.check.outputs.reason }}
+    steps:
+    - name: Detect release-only PR
+      id: check
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        EVENT_NAME: ${{ github.event_name }}
+        BASE_REF: ${{ github.base_ref }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+      run: |
+        python3 - <<'PY'
+        import json
+        import os
+        import re
+        import subprocess
+        import sys
+
+        ALLOWED_FILES = {
+            "pyproject.toml",
+            "jfox/__init__.py",
+            "uv.lock",
+            "CHANGELOG.md",
+        }
+        VERSION_LINE_PATTERNS = {
+            "pyproject.toml": re.compile(r'^\s*version\s*=\s*"\d+\.\d+\.\d+"\s*$'),
+            "jfox/__init__.py": re.compile(r'^\s*__version__\s*=\s*"\d+\.\d+\.\d+"\s*$'),
+        }
+
+        def emit(release_only: bool, reason: str) -> None:
+            val = "true" if release_only else "false"
+            safe_reason = reason.replace("\n", " ").replace("\r", " ")
+            print(f"release_only={val} ({safe_reason})")
+            out_path = os.environ.get("GITHUB_OUTPUT")
+            if out_path:
+                with open(out_path, "a", encoding="utf-8") as fh:
+                    fh.write(f"release_only={val}\n")
+                    fh.write(f"reason={safe_reason}\n")
+
+        event_name = os.environ.get("EVENT_NAME", "")
+        base_ref = os.environ.get("BASE_REF", "")
+        pr_number = os.environ.get("PR_NUMBER", "")
+        repo = os.environ.get("GITHUB_REPOSITORY", "")
+
+        if event_name != "pull_request":
+            emit(False, f"event={event_name}")
+            sys.exit(0)
+        if base_ref != "main":
+            emit(False, f"base_ref={base_ref}")
+            sys.exit(0)
+        if not pr_number or not repo:
+            emit(False, "missing_pr_context")
+            sys.exit(1)
+
+        proc = subprocess.run(
+            ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr_number}/files"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            print(proc.stderr, file=sys.stderr)
+            emit(False, "gh_api_failed")
+            sys.exit(1)
+
+        pages = json.loads(proc.stdout)
+        files = []
+        for page in pages:
+            if isinstance(page, list):
+                files.extend(page)
+            elif isinstance(page, dict):
+                files.append(page)
+
+        if not files:
+            emit(False, "empty_pr_files")
+            sys.exit(0)
+
+        for item in files:
+            filename = item.get("filename", "")
+            status = item.get("status", "")
+            if filename not in ALLOWED_FILES:
+                emit(False, f"disallowed_file:{filename}")
+                sys.exit(0)
+            if status != "modified" or item.get("previous_filename"):
+                emit(False, f"disallowed_status:{filename}:{status}")
+                sys.exit(0)
+            pattern = VERSION_LINE_PATTERNS.get(filename)
+            if pattern is not None:
+                patch = item.get("patch")
+                if not isinstance(patch, str) or not patch.strip():
+                    emit(False, f"missing_patch:{filename}")
+                    sys.exit(0)
+                added = [
+                    line[1:]
+                    for line in patch.splitlines()
+                    if line.startswith("+") and not line.startswith("+++")
+                ]
+                removed = [
+                    line[1:]
+                    for line in patch.splitlines()
+                    if line.startswith("-") and not line.startswith("---")
+                ]
+                if len(added) != 1 or len(removed) != 1:
+                    emit(False, f"unexpected_version_diff_count:{filename}")
+                    sys.exit(0)
+                if not pattern.match(added[0]) or not pattern.match(removed[0]):
+                    emit(False, f"non_version_change:{filename}")
+                    sys.exit(0)
+
+        emit(True, "release_only_verified")
+        PY
+
   # ============ Lint 检查 ============
   lint:
     runs-on: ubuntu-latest
@@ -65,10 +185,10 @@ jobs:
       run: uv sync --extra dev
 
     - name: Run ruff check
-      run: uv run ruff check jfox/ tests/
+      run: uv run ruff check jfox/ tests/ scripts/
 
     - name: Run black check
-      run: uv run black --check jfox/ tests/
+      run: uv run black --check jfox/ tests/ scripts/
 
     - name: Set up Node
       uses: actions/setup-node@v4
@@ -100,10 +220,13 @@ jobs:
           exit 1
         fi
 
-  # ============ 快速测试（PR 和 push 触发）============
+  # ============ 快速测试（PR 和 push 触发；纯发版四文件 PR 自动跳过）============
   test-fast:
+    needs: [detect-release-only]
     runs-on: ${{ matrix.os }}
-    if: github.event_name != 'workflow_dispatch' || github.event.inputs.test_type == 'fast'
+    if: |
+      (github.event_name != 'workflow_dispatch' || github.event.inputs.test_type == 'fast') &&
+      needs.detect-release-only.outputs.release_only != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -289,20 +412,38 @@ jobs:
   # ============ 质量门禁（所有必须测试通过才算成功）============
   quality-gate:
     runs-on: ubuntu-latest
-    needs: [lint, test-fast]
+    needs: [detect-release-only, lint, test-fast]
     if: always()
     steps:
     - name: Check all jobs passed
       run: |
+        echo "detect-release-only: ${{ needs.detect-release-only.result }} (release_only=${{ needs.detect-release-only.outputs.release_only }}, reason=${{ needs.detect-release-only.outputs.reason }})"
         echo "lint: ${{ needs.lint.result }}"
         echo "test-fast: ${{ needs.test-fast.result }}"
-        if [[ "${{ needs.lint.result }}" == "success" && ("${{ needs.test-fast.result }}" == "success" || "${{ needs.test-fast.result }}" == "skipped") ]]; then
-          echo "Quality gate passed!"
-          exit 0
-        else
-          echo "Quality gate FAILED!"
+        if [[ "${{ needs.detect-release-only.result }}" != "success" ]]; then
+          echo "Quality gate FAILED: detect-release-only did not succeed!"
           exit 1
         fi
+        if [[ "${{ needs.lint.result }}" != "success" ]]; then
+          echo "Quality gate FAILED: lint did not succeed!"
+          exit 1
+        fi
+        if [[ "${{ needs.test-fast.result }}" == "success" ]]; then
+          echo "Quality gate passed (full fast tests)!"
+          exit 0
+        fi
+        if [[ "${{ needs.test-fast.result }}" == "skipped" ]]; then
+          if [[ "${{ needs.detect-release-only.outputs.release_only }}" == "true" ]]; then
+            echo "Quality gate passed (release-only fast track)!"
+            exit 0
+          fi
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ github.event.inputs.test_type }}" != "fast" ]]; then
+            echo "Quality gate passed (workflow_dispatch non-fast)!"
+            exit 0
+          fi
+        fi
+        echo "Quality gate FAILED!"
+        exit 1
 
   # ============ 覆盖率报告（解析 test-fast 的 coverage artifact）============
   coverage:
