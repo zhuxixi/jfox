@@ -2,6 +2,14 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
+## [1.26.1] - 2026-12-27
+
+### Features
+
+- **eval**: add retrieval quality evaluation engine, frozen corpus, and golden set (#452) (#743)
+
+[1.26.1]: https://github.com/zhuxixi/jfox/compare/v1.26.0...v1.26.1
+
 ## [1.26.0] - 2026-12-27
 
 ### Features
