@@ -206,12 +206,12 @@ def _content_hash(content: str) -> str:
 
 
 def _embed(text: str, daemon_only: bool = False) -> Optional[np.ndarray]:
-    """经 embedding daemon 取向量。daemon 不可用返回 None（调用方降级）。
+    """经 embedding daemon 取文档向量。daemon 不可用返回 None（调用方降级）。
 
     daemon_only=True 时绝不触发本地模型加载（#383 add 防重路径红线）。"""
-    from .embedding_backend import get_backend
+    from .embedding_backend import encode_document_with_backend, get_backend
 
-    vec = get_backend().encode_single(text, daemon_only=daemon_only)
+    vec = encode_document_with_backend(get_backend(), text, daemon_only=daemon_only)
     return np.asarray(vec, dtype=np.float32)
 
 

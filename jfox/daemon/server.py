@@ -11,10 +11,10 @@ import logging
 import os
 import threading
 from contextlib import asynccontextmanager
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 logger = logging.getLogger(__name__)
 
@@ -603,11 +603,27 @@ class HealthResponse(BaseModel):
     dimension: int
     device: str  # 实际使用的设备
     pid: int
+    adapter_fingerprint: Optional[str] = None
 
 
 class EncodeRequest(BaseModel):
     texts: List[str]
     batch_size: int = 32
+    mode: Literal["document", "query"] = "document"
+    titles: Optional[List[Optional[str]]] = None
+    contents: Optional[List[str]] = None
+
+    @model_validator(mode="after")
+    def _validate_parallel_lengths(self) -> "EncodeRequest":
+        if self.titles is not None and len(self.titles) != len(self.texts):
+            raise ValueError(
+                f"titles length ({len(self.titles)}) must match texts length ({len(self.texts)})"
+            )
+        if self.contents is not None and len(self.contents) != len(self.texts):
+            raise ValueError(
+                f"contents length ({len(self.contents)}) must match texts length ({len(self.texts)})"
+            )
+        return self
 
 
 class SearchRequest(BaseModel):
@@ -635,6 +651,9 @@ class EncodeResponse(BaseModel):
 
 class EncodeSingleRequest(BaseModel):
     text: str
+    mode: Literal["document", "query"] = "document"
+    title: Optional[str] = None
+    content: Optional[str] = None
 
 
 class ShutdownResponse(BaseModel):
@@ -661,13 +680,17 @@ def health():
             "dimension": 0,
             "device": "none",
             "pid": os.getpid(),
+            "adapter_fingerprint": None,
         }
+    raw_fp = getattr(_backend, "adapter_fingerprint", None)
+    adapter_fp = raw_fp if isinstance(raw_fp, str) else None
     return HealthResponse(
         status="ok",
         model=_backend.model_name,
         dimension=_backend.dimension,
         device=_backend.resolved_device,
         pid=os.getpid(),
+        adapter_fingerprint=adapter_fp,
     )
 
 
@@ -684,7 +707,16 @@ def encode(req: EncodeRequest):
     """批量文本编码（模型不可用时返回结构化 503，不崩）"""
     if _backend is None:
         raise HTTPException(status_code=503, detail="embedding model unavailable")
-    embeddings = _backend.encode(req.texts, batch_size=req.batch_size)
+    if req.mode == "document" and req.titles is None and req.contents is None:
+        embeddings = _backend.encode(req.texts, batch_size=req.batch_size)
+    else:
+        embeddings = _backend.encode(
+            req.texts,
+            batch_size=req.batch_size,
+            mode=req.mode,
+            titles=req.titles,
+            contents=req.contents,
+        )
     return EncodeResponse(
         embeddings=embeddings.tolist(),
         dimension=_backend.dimension,
@@ -696,7 +728,15 @@ def encode_single(req: EncodeSingleRequest):
     """单文本编码（模型不可用时返回结构化 503，不崩）"""
     if _backend is None:
         raise HTTPException(status_code=503, detail="embedding model unavailable")
-    embedding = _backend.encode_single(req.text)
+    if req.mode == "document" and req.title is None and req.content is None:
+        embedding = _backend.encode_single(req.text)
+    else:
+        embedding = _backend.encode_single(
+            req.text,
+            mode=req.mode,
+            title=req.title,
+            content=req.content,
+        )
     return EncodeSingleResponse(
         embedding=embedding.tolist(),
         dimension=_backend.dimension,

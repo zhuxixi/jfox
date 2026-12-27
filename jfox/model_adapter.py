@@ -1,0 +1,519 @@
+"""Embedding 多模型适配层（纯逻辑与数据契约，#717）。
+
+本模块集中管理：
+1. 内置模型画像（ModelProfile）与注册表；
+2. 未知模型目录的只读 JSON 自动探测（Auto-Probe）与安全护栏（默认禁 trust_remote_code）；
+3. 硬件算力感知的精度解析与 SentenceTransformer 构造规格；
+4. 查询（query）/ 文档（document）编码输入整形与确定性适配指纹。
+
+注意：模块顶层严禁导入 torch / transformers / sentence_transformers，
+以守住 CLI 延迟导入（#678）与精简安装软依赖降级（#519）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Set, Tuple
+
+logger = logging.getLogger(__name__)
+
+EncodeMode = Literal["document", "query"]
+DtypePolicy = Literal["default", "prefer_bf16", "no_fp16", "fp32"]
+ProfileSource = Literal["builtin", "auto_probe", "fallback"]
+IncompatibleReason = Literal[
+    "requires_trust_remote_code",
+    "unsupported_model_type",
+    "invalid_config",
+]
+
+# Auto-Probe 自动匹配 config_sentence_transformers.json 中 prompts 的键优先级
+_QUERY_PROMPT_CANDIDATES: Tuple[str, ...] = (
+    "query",
+    "SearchQuery",
+    "web_search_query",
+    "retrieval_query",
+    "s2p_query",
+)
+_DOCUMENT_PROMPT_CANDIDATES: Tuple[str, ...] = (
+    "document",
+    "Retrieval-document",
+    "passage",
+)
+
+
+class IncompatibleModelError(RuntimeError):
+    """模型与当前运行环境或安全策略不兼容时抛出的结构化错误。"""
+
+    def __init__(self, model_name: str, reason: IncompatibleReason, detail: str = "") -> None:
+        self.model_name = model_name
+        self.reason: IncompatibleReason = reason
+        self.detail = detail
+        msg = f"模型 '{model_name}' 不兼容 ({reason})"
+        if detail:
+            msg = f"{msg}: {detail}"
+        super().__init__(msg)
+
+
+@dataclass(frozen=True)
+class ModelProfile:
+    """Embedding 模型适配画像（不可变数据契约）。"""
+
+    model_id: str
+    query_prompt_name: Optional[str] = None
+    query_prefix: Optional[str] = None
+    document_prompt_name: Optional[str] = None
+    document_template: Optional[str] = None
+    normalize_embeddings: Optional[bool] = None
+    default_dimension: Optional[int] = None
+    truncate_dim: Optional[int] = None
+    max_seq_length: Optional[int] = None
+    dtype_policy: DtypePolicy = "default"
+    config_kwargs: Mapping[str, Any] = field(default_factory=dict)
+    tokenizer_kwargs: Mapping[str, Any] = field(default_factory=dict)
+    source: ProfileSource = "builtin"
+
+
+# 内置主流开源模型画像（按精确模型 ID 匹配）
+# 注意：BAAI/bge-m3 与 BAAI/bge-small-zh-v1.5 保持无指令、default 精度，
+# 确保与既有索引、阈值及构造签名 100% 向后兼容。
+BUILTIN_MODEL_PROFILES: Dict[str, ModelProfile] = {
+    "BAAI/bge-m3": ModelProfile(
+        model_id="BAAI/bge-m3",
+        default_dimension=1024,
+        max_seq_length=8192,
+        dtype_policy="default",
+        source="builtin",
+    ),
+    "BAAI/bge-small-zh-v1.5": ModelProfile(
+        model_id="BAAI/bge-small-zh-v1.5",
+        default_dimension=512,
+        max_seq_length=512,
+        dtype_policy="default",
+        source="builtin",
+    ),
+    "Qwen/Qwen3-Embedding-0.6B": ModelProfile(
+        model_id="Qwen/Qwen3-Embedding-0.6B",
+        query_prompt_name="query",
+        query_prefix="Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:",
+        normalize_embeddings=True,
+        default_dimension=1024,
+        max_seq_length=32768,
+        dtype_policy="prefer_bf16",
+        tokenizer_kwargs={"padding_side": "left"},
+        source="builtin",
+    ),
+    "Qwen/Qwen3-Embedding-4B": ModelProfile(
+        model_id="Qwen/Qwen3-Embedding-4B",
+        query_prompt_name="query",
+        query_prefix="Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:",
+        normalize_embeddings=True,
+        default_dimension=2560,
+        max_seq_length=32768,
+        dtype_policy="prefer_bf16",
+        tokenizer_kwargs={"padding_side": "left"},
+        source="builtin",
+    ),
+    "Qwen/Qwen3-Embedding-8B": ModelProfile(
+        model_id="Qwen/Qwen3-Embedding-8B",
+        query_prompt_name="query",
+        query_prefix="Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:",
+        normalize_embeddings=True,
+        default_dimension=4096,
+        max_seq_length=32768,
+        dtype_policy="prefer_bf16",
+        tokenizer_kwargs={"padding_side": "left"},
+        source="builtin",
+    ),
+    "microsoft/harrier-oss-v1-0.6b": ModelProfile(
+        model_id="microsoft/harrier-oss-v1-0.6b",
+        query_prompt_name="web_search_query",
+        query_prefix="Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ",
+        normalize_embeddings=True,
+        default_dimension=1024,
+        max_seq_length=32768,
+        dtype_policy="prefer_bf16",
+        source="builtin",
+    ),
+    "microsoft/harrier-oss-v1-270m": ModelProfile(
+        model_id="microsoft/harrier-oss-v1-270m",
+        query_prompt_name="web_search_query",
+        query_prefix="Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ",
+        normalize_embeddings=True,
+        default_dimension=640,
+        max_seq_length=32768,
+        dtype_policy="prefer_bf16",
+        source="builtin",
+    ),
+    "Alibaba-NLP/gte-multilingual-base": ModelProfile(
+        model_id="Alibaba-NLP/gte-multilingual-base",
+        default_dimension=768,
+        max_seq_length=8192,
+        dtype_policy="default",
+        source="builtin",
+    ),
+    "google/embeddinggemma-2": ModelProfile(
+        model_id="google/embeddinggemma-2",
+        query_prompt_name="SearchQuery",
+        query_prefix="task: search result | query: ",
+        document_template="title: {title} | text: {content}",
+        normalize_embeddings=True,
+        default_dimension=768,
+        max_seq_length=8192,
+        dtype_policy="no_fp16",
+        config_kwargs={"vision_config": None, "audio_config": None},
+        source="builtin",
+    ),
+}
+
+
+def get_builtin_profile(model_name: str) -> Optional[ModelProfile]:
+    """按精确模型 ID 查询内置画像；未命中返回 None。"""
+    return BUILTIN_MODEL_PROFILES.get(model_name)
+
+
+def get_installed_model_types() -> Optional[Set[str]]:
+    """惰性查询当前已安装 transformers 原生支持的 model_type 集合。
+
+    未安装 transformers 时返回 None。
+    """
+    try:
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+        return set(CONFIG_MAPPING.keys())
+    except Exception:
+        return None
+
+
+def _read_json_dict(path: Path, *, model_name: str, required: bool) -> Optional[Dict[str, Any]]:
+    """安全读取 JSON 字典，绝不执行目标目录内任何代码。"""
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if required:
+            raise IncompatibleModelError(
+                model_name, "invalid_config", f"无法解析 {path.name}: {exc}"
+            ) from exc
+        logger.warning("忽略损坏的可选适配文件 %s: %s", path, exc)
+        return None
+
+    if not isinstance(data, dict):
+        if required:
+            raise IncompatibleModelError(
+                model_name, "invalid_config", f"{path.name} 顶层必须为 JSON 对象"
+            )
+        logger.warning("忽略非对象格式的可选适配文件 %s", path)
+        return None
+
+    return data
+
+
+def _validate_config_compatibility(
+    model_name: str,
+    config_data: Mapping[str, Any],
+    *,
+    installed_model_types: Optional[Set[str]],
+    allow_remote_code: bool,
+) -> None:
+    """基于 config.json 校验模型架构兼容性与远程代码安全边界。"""
+    model_type = config_data.get("model_type")
+    auto_map = config_data.get("auto_map")
+    has_auto_map = isinstance(auto_map, dict) and len(auto_map) > 0
+
+    if installed_model_types is not None:
+        native_supported = isinstance(model_type, str) and model_type in installed_model_types
+        if has_auto_map and not native_supported:
+            if not allow_remote_code:
+                raise IncompatibleModelError(
+                    model_name,
+                    "requires_trust_remote_code",
+                    f"config.json 含 auto_map 且 model_type={model_type!r} 未内建在当前 transformers，"
+                    "默认禁止 trust_remote_code",
+                )
+            return
+        if isinstance(model_type, str) and model_type and not native_supported:
+            raise IncompatibleModelError(
+                model_name,
+                "unsupported_model_type",
+                f"当前已安装 transformers 不支持 model_type={model_type!r}",
+            )
+    elif has_auto_map and not allow_remote_code:
+        raise IncompatibleModelError(
+            model_name,
+            "requires_trust_remote_code",
+            "config.json 含 auto_map 且无法确认原生架构支持，默认禁止 trust_remote_code",
+        )
+
+
+def _has_non_empty_prompt(prompts: Mapping[str, Any], key: str) -> bool:
+    """判定 prompts 映射中 key 是否存在且为非空字符串（兼容 ST 5.x 默认空串 {"query": ""}）。"""
+    val = prompts.get(key)
+    return isinstance(val, str) and bool(val)
+
+
+def probe_model_dir(
+    model_dir: Path,
+    *,
+    model_name: Optional[str] = None,
+    installed_model_types: Optional[Set[str]] = None,
+    allow_remote_code: bool = False,
+) -> ModelProfile:
+    """只读探测本地模型目录，自动生成 ModelProfile 并执行安全校验。
+
+    仅读取 config.json（必需）与 config_sentence_transformers.json（可选）。
+    """
+    resolved_name = model_name or model_dir.name
+    config_path = model_dir / "config.json"
+    if not config_path.is_file():
+        raise IncompatibleModelError(
+            resolved_name, "invalid_config", f"目录 {model_dir} 缺少 config.json"
+        )
+
+    config_data = _read_json_dict(config_path, model_name=resolved_name, required=True)
+    assert config_data is not None
+
+    _validate_config_compatibility(
+        resolved_name,
+        config_data,
+        installed_model_types=installed_model_types,
+        allow_remote_code=allow_remote_code,
+    )
+
+    hidden_size = config_data.get("hidden_size")
+    default_dim = hidden_size if isinstance(hidden_size, int) and hidden_size > 0 else None
+
+    max_pos = config_data.get("max_position_embeddings")
+    max_seq_len = max_pos if isinstance(max_pos, int) and max_pos > 0 else None
+
+    raw_dtype = config_data.get("dtype") or config_data.get("torch_dtype")
+    dtype_policy: DtypePolicy = (
+        "prefer_bf16"
+        if isinstance(raw_dtype, str) and raw_dtype.strip().lower() == "bfloat16"
+        else "default"
+    )
+
+    query_prompt_name: Optional[str] = None
+    document_prompt_name: Optional[str] = None
+    st_config_path = model_dir / "config_sentence_transformers.json"
+    if st_config_path.is_file():
+        st_cfg = _read_json_dict(st_config_path, model_name=resolved_name, required=False)
+        prompts = st_cfg.get("prompts") if isinstance(st_cfg, dict) else None
+        if isinstance(prompts, dict):
+            for key in _QUERY_PROMPT_CANDIDATES:
+                if _has_non_empty_prompt(prompts, key):
+                    query_prompt_name = key
+                    break
+            for key in _DOCUMENT_PROMPT_CANDIDATES:
+                if _has_non_empty_prompt(prompts, key):
+                    document_prompt_name = key
+                    break
+
+    return ModelProfile(
+        model_id=resolved_name,
+        query_prompt_name=query_prompt_name,
+        document_prompt_name=document_prompt_name,
+        default_dimension=default_dim,
+        max_seq_length=max_seq_len,
+        dtype_policy=dtype_policy,
+        source="auto_probe",
+    )
+
+
+def resolve_model_profile(
+    model_name: str,
+    *,
+    probe_dir: Optional[Path] = None,
+    explicit_profile: Optional[ModelProfile] = None,
+    installed_model_types: Optional[Set[str]] = None,
+    allow_remote_code: bool = False,
+) -> ModelProfile:
+    """按优先级解析模型画像：显式传入 > 内置注册表 > 本地目录 Auto-Probe > 默认回退。
+
+    当 probe_dir 存在且包含 config.json 时，即使命中内置画像或显式画像，也会执行
+    config.json 架构兼容性与安全护栏校验；若 probe_dir 不存在或缺少 config.json，
+    则平滑跳过磁盘探测不报错。
+    """
+    has_config = probe_dir is not None and (probe_dir / "config.json").is_file()
+    if has_config:
+        assert probe_dir is not None
+        config_data = _read_json_dict(
+            probe_dir / "config.json", model_name=model_name, required=True
+        )
+        assert config_data is not None
+        _validate_config_compatibility(
+            model_name,
+            config_data,
+            installed_model_types=installed_model_types,
+            allow_remote_code=allow_remote_code,
+        )
+
+    if explicit_profile is not None:
+        return explicit_profile
+
+    builtin = get_builtin_profile(model_name)
+    if builtin is not None:
+        return builtin
+
+    if has_config:
+        assert probe_dir is not None
+        return probe_model_dir(
+            probe_dir,
+            model_name=model_name,
+            installed_model_types=installed_model_types,
+            allow_remote_code=allow_remote_code,
+        )
+
+    return ModelProfile(model_id=model_name, source="fallback")
+
+
+def resolve_torch_dtype_name(
+    dtype_policy: DtypePolicy,
+    device: str,
+    cuda_capability: Optional[Tuple[int, int]] = None,
+) -> Optional[str]:
+    """根据模型精度策略、目标设备与 CUDA Compute Capability 解析目标精度名。
+
+    返回值：
+    - None：保持 SentenceTransformer 默认行为，不传额外 dtype 参数；
+    - "bfloat16"：仅在 CUDA Ampere 及以上（SM >= 8.0）启用；
+    - "float32"：Turing（如 RTX 2080 Ti SM 7.5）、CPU、未知算力或显式 fp32 策略。
+    """
+    if dtype_policy == "default":
+        return None
+    if dtype_policy == "fp32":
+        return "float32"
+    if dtype_policy in ("prefer_bf16", "no_fp16"):
+        if device.startswith("cuda") and cuda_capability is not None and cuda_capability >= (8, 0):
+            return "bfloat16"
+        return "float32"
+    raise ValueError(f"Unsupported dtype_policy: {dtype_policy!r}")
+
+
+def build_st_init_spec(
+    profile: ModelProfile,
+    *,
+    device: str,
+    cuda_capability: Optional[Tuple[int, int]] = None,
+    allow_remote_code: bool = False,
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """构造 SentenceTransformer 声明式初始化规格：(st_kwargs, dtype_name)。
+
+    仅在存在非默认覆写时写入 st_kwargs，确保默认模型（如 BGE-M3 / bge-small-zh）
+    返回 ({}, None)，不向 SentenceTransformer 传递多余关键字参数。
+    """
+    dtype_name = resolve_torch_dtype_name(profile.dtype_policy, device, cuda_capability)
+    st_kwargs: Dict[str, Any] = {}
+    if profile.config_kwargs:
+        st_kwargs["config_kwargs"] = dict(profile.config_kwargs)
+    if profile.tokenizer_kwargs:
+        st_kwargs["tokenizer_kwargs"] = dict(profile.tokenizer_kwargs)
+    if profile.truncate_dim is not None:
+        st_kwargs["truncate_dim"] = profile.truncate_dim
+    if allow_remote_code:
+        st_kwargs["trust_remote_code"] = True
+    return st_kwargs, dtype_name
+
+
+def validate_encode_inputs(
+    texts: Sequence[str],
+    *,
+    mode: EncodeMode = "document",
+    titles: Optional[Sequence[Optional[str]]] = None,
+    contents: Optional[Sequence[str]] = None,
+) -> None:
+    """前置校验 encode 参数合法性（在调用 daemon 或本地模型前执行）。"""
+    if mode not in ("document", "query"):
+        raise ValueError(f"Unsupported encode mode: {mode!r} (expected 'document' or 'query')")
+    if titles is not None and len(titles) != len(texts):
+        raise ValueError(f"titles length ({len(titles)}) must match texts length ({len(texts)})")
+    if contents is not None and len(contents) != len(texts):
+        raise ValueError(
+            f"contents length ({len(contents)}) must match texts length ({len(texts)})"
+        )
+
+
+def prepare_encode_call(
+    profile: ModelProfile,
+    texts: Sequence[str],
+    *,
+    mode: EncodeMode = "document",
+    titles: Optional[Sequence[Optional[str]]] = None,
+    contents: Optional[Sequence[str]] = None,
+    available_prompts: Optional[Mapping[str, Any]] = None,
+) -> Tuple[List[str], Dict[str, Any]]:
+    """按模型画像与编码模式整形输入文本，并生成 SentenceTransformer.encode 附加参数。"""
+    validate_encode_inputs(texts, mode=mode, titles=titles, contents=contents)
+
+    prepared_texts: List[str] = list(texts)
+    encode_kwargs: Dict[str, Any] = {}
+
+    if mode == "query":
+        if profile.query_prompt_name:
+            if available_prompts is not None and not _has_non_empty_prompt(
+                available_prompts, profile.query_prompt_name
+            ):
+                logger.warning(
+                    "模型 '%s' 缺少有效预配置提示词 '%s'，已回退处理",
+                    profile.model_id,
+                    profile.query_prompt_name,
+                )
+                if profile.query_prefix:
+                    prepared_texts = [f"{profile.query_prefix}{t}" for t in prepared_texts]
+            else:
+                encode_kwargs["prompt_name"] = profile.query_prompt_name
+        elif profile.query_prefix:
+            prepared_texts = [f"{profile.query_prefix}{t}" for t in prepared_texts]
+    else:
+        if profile.document_template:
+            rendered: List[str] = []
+            for idx, text in enumerate(prepared_texts):
+                raw_title = titles[idx] if titles is not None else None
+                norm_title = (
+                    raw_title.strip()
+                    if isinstance(raw_title, str) and raw_title.strip()
+                    else "none"
+                )
+                body = contents[idx] if contents is not None else text
+                rendered.append(profile.document_template.format(title=norm_title, content=body))
+            prepared_texts = rendered
+        elif profile.document_prompt_name:
+            if available_prompts is not None and not _has_non_empty_prompt(
+                available_prompts, profile.document_prompt_name
+            ):
+                logger.warning(
+                    "模型 '%s' 缺少有效预配置文档提示词 '%s'，已跳过 prompt_name",
+                    profile.model_id,
+                    profile.document_prompt_name,
+                )
+            else:
+                encode_kwargs["prompt_name"] = profile.document_prompt_name
+
+    if profile.truncate_dim is not None:
+        encode_kwargs["truncate_dim"] = profile.truncate_dim
+        # MRL 截断后必须重新做 L2 归一化，防止余弦相似度排序静默退化
+        encode_kwargs["normalize_embeddings"] = True
+    elif profile.normalize_embeddings is not None:
+        encode_kwargs["normalize_embeddings"] = profile.normalize_embeddings
+
+    return prepared_texts, encode_kwargs
+
+
+def compute_adapter_fingerprint(profile: ModelProfile) -> str:
+    """计算模型适配层的确定性 16 位指纹摘要（预留给 #718 索引模型指纹持久化）。"""
+    payload = {
+        "model_id": profile.model_id,
+        "query_prompt_name": profile.query_prompt_name,
+        "query_prefix": profile.query_prefix,
+        "document_prompt_name": profile.document_prompt_name,
+        "document_template": profile.document_template,
+        "truncate_dim": profile.truncate_dim,
+        "normalize_embeddings": profile.normalize_embeddings,
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()[:16]
