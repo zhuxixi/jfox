@@ -2,6 +2,17 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
+## [1.25.0] - 2026-12-27
+
+### Features
+
+- **release**: add deterministic release orchestrator and release-only CI fast track (#734) (#737)
+- **index**: add vector norm audit in index verify and guard legacy local SBERT cache (#731) (#733)
+- **similarity**: calibrate 1024-dim bge-m3 pass_below=45, add config overrides, and refine SKILL rollback guidance (#714) (#730)
+- **embedding**: add multi-model adapter layer and query/document encode split (#717) (#729)
+
+[1.25.0]: https://github.com/zhuxixi/jfox/compare/v1.24.0...v1.25.0
+
 ## [1.24.0] - 2026-12-27
 
 ### Features
