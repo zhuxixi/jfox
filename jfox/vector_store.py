@@ -86,11 +86,17 @@ def _format_unavailable_message(exc: BaseException) -> str:
 class VectorStore:
     """向量存储封装"""
 
-    def __init__(self, persist_directory: Optional[Path] = None):
+    def __init__(
+        self,
+        persist_directory: Optional[Path] = None,
+        *,
+        backend: Any = None,
+    ):
         if persist_directory is None:
             persist_directory = config.chroma_dir
 
         self.persist_directory = persist_directory
+        self._backend: Any = backend
         self.client: Any = None
         self.collection: Any = None
         self._read_only_tempdir: Optional[tempfile.TemporaryDirectory[str]] = None
@@ -109,6 +115,14 @@ class VectorStore:
         self._cached_index_state_entry: Optional[
             Tuple[Tuple[int, int, int], Optional[Dict[str, Any]]]
         ] = None
+
+    def _resolve_backend(self) -> Any:
+        """返回显式注入的嵌入后端，未注入时回退全局单例 get_backend()（#452/#719）。"""
+        if self._backend is not None:
+            return self._backend
+        from .embedding_backend import get_backend
+
+        return get_backend()
 
     def _index_state_path(self) -> Path:
         """返回与当前向量目录同级的 .zk/index_state.json 路径。"""
@@ -472,9 +486,9 @@ class VectorStore:
 
             # 1. 先编码：#519 组件缺失在任何删除前抛 EmbedDependencyMissingError；
             #    同时解析 auto 模型与 daemon 身份供下方指纹校验使用
-            from .embedding_backend import encode_document_with_backend, get_backend
+            from .embedding_backend import encode_document_with_backend
 
-            backend = get_backend()
+            backend = self._resolve_backend()
             embedding = encode_document_with_backend(
                 backend, document, title=note.title, content=note.content
             ).tolist()
@@ -555,9 +569,9 @@ class VectorStore:
 
         try:
             # 获取查询向量（非对称查询编码路径）
-            from .embedding_backend import encode_query_with_backend, get_backend
+            from .embedding_backend import encode_query_with_backend
 
-            backend = get_backend()
+            backend = self._resolve_backend()
             query_embedding = encode_query_with_backend(backend, query).tolist()
 
             # 同维度换模型/适配指纹失配护栏（#718）：返回空列表由混合引擎平滑退回 BM25
@@ -667,7 +681,7 @@ class VectorStore:
 
     def add_or_update_note(self, note: Note) -> bool:
         """添加或更新笔记（如果已存在则更新；编码与指纹校验通过前绝不删除既有行 #519 / #718）"""
-        if not is_embedding_service_available():
+        if self._backend is None and not is_embedding_service_available():
             return self.add_note(note)
         return self._write_note(note, replace=True)
 

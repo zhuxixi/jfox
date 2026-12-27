@@ -358,6 +358,16 @@ uv run python scripts/generate_docs.py
 
 CI fails when the committed reference is stale.
 
+### Retrieval quality evaluation
+
+Run deterministic retrieval benchmarks (`NDCG@10`, `Recall@5`, `Recall@10`, `MRR`, `unique_notes@10`, `unjudged_rate@10`, and `no_answer` distance stats) against the frozen benchmark corpus or your own frozen KB snapshot:
+
+```bash
+uv run python scripts/eval_retrieval.py --golden tests/data/golden_set.yaml
+```
+
+See [docs/retrieval-eval.md](docs/retrieval-eval.md) for baseline comparison (`--baseline`), private KB snapshot freezing (`freeze`), candidate pooling (`pool`), and incremental re-annotation workflows.
+
 ## Privacy
 
 JFox is local-first, but not every optional integration is offline:
