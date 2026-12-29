@@ -689,6 +689,108 @@ jfox eval bench [OPTIONS]
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 | `output` | `--output, -o` | PATH | no | — | — | no | no |
 
+## `jfox eval radar-discover`
+
+Discover candidate embedding models from pluggable sources, apply zero-weight admission checks, and deduplicate against the evaluation ledger.
+
+**Usage**:
+
+```text
+jfox eval radar-discover [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `config` | `--config, -c` | PATH | no | — | — | no | no |
+| `manual` | `--manual, -m` | TEXT | no | — | — | yes | no |
+| `manual_file` | `--manual-file` | PATH | no | — | — | no | no |
+| `hardware_profile` | `--hardware-profile` | TEXT | no | `gpu` | — | no | no |
+| `golden` | `--golden, -g` | PATH | no | — | — | no | no |
+| `corpus` | `--corpus` | PATH | no | — | — | no | no |
+| `snapshot_hash` | `--snapshot-hash` | TEXT | no | — | — | no | no |
+| `ledger` | `--ledger` | PATH | no | — | — | no | no |
+| `offline` | `--offline` | BOOL | no | `false` | — | no | yes |
+| `allow_remote_code` | `--allow-remote-code / --no-allow-remote-code` | BOOL | no | — | — | no | yes |
+| `allow_unlisted_license` | `--allow-unlisted-license / --no-allow-unlisted-license` | BOOL | no | — | — | no | yes |
+| `timeout_seconds` | `--timeout-seconds` | FLOAT | no | — | — | no | no |
+| `export_model_meta` | `--export-model-meta` | PATH | no | — | — | no | no |
+| `save_ledger` | `--save-ledger` | BOOL | no | `false` | — | no | yes |
+| `output_format` | `--format, -f` | TEXT | no | `markdown` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+| `output` | `--output, -o` | PATH | no | — | — | no | no |
+
+## `jfox eval radar-ledger`
+
+Inspect, record, and update human disposition decisions in the model radar evaluation ledger.
+
+**Usage**:
+
+```text
+jfox eval radar-ledger COMMAND [ARGS]...
+```
+
+## `jfox eval radar-ledger decide`
+
+Record or clear a human disposition decision (rejected_by_human, wontfix, approved, or clear) for a model revision.
+
+**Usage**:
+
+```text
+jfox eval radar-ledger decide [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `model` | `--model, -m` | TEXT | yes | — | — | no | no |
+| `revision` | `--revision, -r` | TEXT | yes | — | — | no | no |
+| `decision` | `--decision, -d` | TEXT | yes | — | — | no | no |
+| `hardware_profile` | `--hardware-profile` | TEXT | no | `*` | — | no | no |
+| `reason` | `--reason` | TEXT | no | — | — | no | no |
+| `issue_number` | `--issue-number` | INTEGER | no | — | — | no | no |
+| `decided_by` | `--decided-by` | TEXT | no | — | — | no | no |
+| `ledger` | `--ledger` | PATH | no | — | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `jfox eval radar-ledger list`
+
+List recorded model radar evaluations and human disposition decisions from the persistent ledger.
+
+**Usage**:
+
+```text
+jfox eval radar-ledger list [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `ledger` | `--ledger` | PATH | no | — | — | no | no |
+| `hardware_profile` | `--hardware-profile` | TEXT | no | — | — | no | no |
+| `verdict` | `--verdict` | TEXT | no | — | — | no | no |
+| `model` | `--model` | TEXT | no | — | — | no | no |
+| `include_decisions` | `--include-decisions / --no-include-decisions` | BOOL | no | `true` | — | no | yes |
+| `output_format` | `--format, -f` | TEXT | no | `markdown` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `jfox eval radar-ledger record`
+
+Atomically record results from a jfox eval bench JSON report into the model radar evaluation ledger.
+
+**Usage**:
+
+```text
+jfox eval radar-ledger record [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `bench_report` | `--bench-report, -b` | PATH | yes | — | — | no | no |
+| `ledger` | `--ledger` | PATH | no | — | — | no | no |
+| `issue_number` | `--issue-number` | INTEGER | no | — | — | no | no |
+| `issue_url` | `--issue-url` | TEXT | no | — | — | no | no |
+| `report_path` | `--report-path` | TEXT | no | — | — | no | no |
+| `include_baseline` | `--include-baseline` | BOOL | no | `false` | — | no | yes |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
 ## `jfox fragments`
 
 Inspect historical session fragments (read-only after capture retirement).

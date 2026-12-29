@@ -167,3 +167,56 @@ uv run jfox eval bench \
 | `incompatible` | `30` | 协议不合规、门控受限、需要 `trust_remote_code`、离线未缓存、超时、OOM 或运行失败 |
 
 > `--cleanup-unselected-cache` 具备 4 重防误删护栏：仅删除**本轮新下载**且最终判定为 `keep_current` / `incompatible` 的精确单模型缓存目录，永久保留运行前既有缓存、基线模型、当前库配置/默认生产模型以及 `recommend_switch` / `needs_manual_review` 候选。
+
+## 模型雷达发现与评测历史账本（`jfox eval radar-discover` / `radar-ledger`，`#720`）
+
+为支持月度自动发现社区新开源嵌入模型、在下载权重前过滤不合规或硬件超限候选，并防止跨月重复评测与重复提醒人工否决（`wontfix`）模型，`jfox eval` 提供了 `radar-discover` 与 `radar-ledger` 子命令组。
+
+### 1. 候选发现与零权重准入过滤
+
+`jfox eval radar-discover` 支持三类可插拔候选源：HuggingFace Hub 机构白名单源（原生支持 `HF_ENDPOINT` 国内镜像）、公开榜单/社区源（远程 JSON URL 或本地快照文件）以及本地手工候选清单（`--manual` / `--manual-file` / 配置 `manual_models`）。任一外部源超时或报错时自动记录 `source_errors` 并降级继续，不中断本地手工清单处理。
+
+在进入 `eval bench` 下载数 GB 权重前，仅通过 KB 级元数据与 `config.json` 执行硬规则准入过滤：
+
+- **协议白名单**：复用 `#719` 商用开源白名单（默认放行 `mit` / `apache-2.0` / `bsd-*` / `isc` / `mpl-2.0` / `unlicense`），自动过滤 `cc-by-nc-*` 等受限协议与无协议声明仓库（可配置 `allow_unlisted_license: true` 将非标准许可转交 `#719` 人工复核）。
+- **门控与三档硬件上限**：自动剔除 `gated` 或返回 `401`/`403` 的仓库；按 `gpu`（≤ 1.5B / 6.0GB）、`cpu_8c`（≤ 0.6B / 2.5GB）、`cpu_4c`（≤ 0.4B / 1.6GB）过滤参数量与主权重体积，且优先仅累算 `.safetensors` 防止多格式并存重复计重。
+- **架构兼容性预检**：复用 `#717` `model_adapter.validate_config_compatibility`，提前拦截含 `auto_map` 且需 `trust_remote_code` 或当前 `transformers` 不支持的 `model_type`。
+
+```bash
+# 联网发现新候选、导出 --model-meta 供 eval bench 消费并输出 JSON
+uv run jfox eval radar-discover \
+  --hardware-profile gpu \
+  --golden tests/data/golden_set.yaml \
+  --export-model-meta /tmp/radar_model_meta.json \
+  --json
+
+# 严格离线模式：仅检查本地手工清单与本机已有缓存 config.json
+uv run jfox eval radar-discover \
+  --offline \
+  --manual BAAI/bge-m3 \
+  --golden tests/data/golden_set.yaml \
+  --json
+```
+
+### 2. 持久化评测历史账本与人工否决
+
+评测历史账本默认存于 `~/.jfox-eval/model_radar_ledger.json`（可通过 `JFOX_MODEL_RADAR_LEDGER` 或 `--ledger` 覆盖，绝不写入 `~/.zettelkasten`），采用 `FileLock` 与原子替换持久化。五维评测主键为 `(model_id, revision_sha, snapshot_hash, hardware_profile, eval_schema_version)`，同一主键终态已测时自动跳过；模型发布新 `revision_sha`、语料快照变化、切换硬件档位或评测协议升级时自动重新入队。
+
+```bash
+# 将一次 jfox eval bench --json 报告原子回写至历史账本
+uv run jfox eval radar-ledger record \
+  --bench-report ~/jfox-eval/bench_result.json \
+  --issue-number 755 \
+  --json
+
+# 标记某模型特定 revision 为人工否决（同 revision 不再重复入队，新 revision 自动重触发）
+uv run jfox eval radar-ledger decide \
+  --model Qwen/Qwen3-Embedding-0.6B \
+  --revision abc123456789 \
+  --decision wontfix \
+  --reason "实测延迟超预期，暂维持 BGE-M3" \
+  --json
+
+# 查看账本中的历史评测与人工处置记录
+uv run jfox eval radar-ledger list --json
+```

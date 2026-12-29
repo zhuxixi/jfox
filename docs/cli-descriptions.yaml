@@ -79,6 +79,16 @@ commands:
     description: "Evaluate retrieval quality and benchmark candidate embedding models in isolation."
   "jfox eval bench":
     description: "Benchmark one or more candidate embedding models against a frozen snapshot with BM25 blindspot attribution and a decision gate."
+  "jfox eval radar-discover":
+    description: "Discover candidate embedding models from pluggable sources, apply zero-weight admission checks, and deduplicate against the evaluation ledger."
+  "jfox eval radar-ledger":
+    description: "Inspect, record, and update human disposition decisions in the model radar evaluation ledger."
+  "jfox eval radar-ledger decide":
+    description: "Record or clear a human disposition decision (rejected_by_human, wontfix, approved, or clear) for a model revision."
+  "jfox eval radar-ledger list":
+    description: "List recorded model radar evaluations and human disposition decisions from the persistent ledger."
+  "jfox eval radar-ledger record":
+    description: "Atomically record results from a jfox eval bench JSON report into the model radar evaluation ledger."
   "jfox fragments":
     description: "Inspect historical session fragments (read-only after capture retirement)."
   "jfox fragments list":
