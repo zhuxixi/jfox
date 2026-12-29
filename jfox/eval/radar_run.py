@@ -180,6 +180,10 @@ class RadarRunReport:
     schema_version: int = 1
 
 
+# 隔离 worker 运行期失败状态（区别于正常评测完成的 ok 或纯策略拦截的 incompatible）
+_EXECUTION_FAILURE_STATUSES = frozenset({"error", "failed", "timeout", "skipped_resource"})
+
+
 def _find_candidate_in_bench(
     bench_payload: Mapping[str, Any], model_id: str
 ) -> Tuple[Optional[Mapping[str, Any]], Optional[Mapping[str, Any]]]:
@@ -384,6 +388,8 @@ def run_radar_monthly(
             cand_rev = cand.revision_sha
             cand_verdict: Optional[str] = bench_report.overall_verdict
             cand_status = "ok"
+            cand_error: Optional[str] = None
+            cand_error_code: Optional[str] = None
             if cand_dict is not None:
                 comp = cand_dict.get("compliance")
                 if isinstance(comp, Mapping) and isinstance(comp.get("revision_sha"), str):
@@ -392,6 +398,17 @@ def run_radar_monthly(
                 if isinstance(dec, Mapping) and isinstance(dec.get("verdict"), str):
                     cand_verdict = dec["verdict"]
                 cand_status = str(cand_dict.get("status") or "ok")
+                if isinstance(cand_dict.get("error"), str) and cand_dict["error"].strip():
+                    cand_error = cand_dict["error"].strip()
+                if isinstance(cand_dict.get("error_code"), str) and cand_dict["error_code"].strip():
+                    cand_error_code = cand_dict["error_code"].strip()
+
+            if cand_status in _EXECUTION_FAILURE_STATUSES:
+                code_part = f"/{cand_error_code}" if cand_error_code else ""
+                err_detail = cand_error or f"candidate status={cand_status}"
+                errors.append(
+                    f"候选 {cand.model_id} 隔离实测失败 ({cand_status}{code_part}): {err_detail}"
+                )
 
             recorded_in_ledger = False
             if should_write_ledger:
@@ -415,6 +432,7 @@ def run_radar_monthly(
                     status=cand_status,
                     verdict=cand_verdict,
                     bench_exit_code=bench_report.exit_code,
+                    error=cand_error,
                     bench_json_path=str(bench_json_path),
                     bench_md_path=str(bench_md_path),
                     ledger_recorded=recorded_in_ledger,
@@ -624,6 +642,8 @@ def run_radar_monthly(
                     body=body,
                     labels=tuple(labels),
                 )
+                if created.warnings:
+                    warnings.extend(created.warnings)
                 if should_write_ledger:
                     update_ledger(
                         resolved_ledger_path,
@@ -672,7 +692,7 @@ def run_radar_monthly(
 
     partial_failure = len(errors) > 0
     all_eval_failed = bool(evaluated_records) and all(
-        r.status == "error" for r in evaluated_records
+        r.status in _EXECUTION_FAILURE_STATUSES for r in evaluated_records
     )
     if all_eval_failed:
         status = "failed"
@@ -716,7 +736,7 @@ def run_radar_monthly(
 
 def radar_run_report_to_dict(report: RadarRunReport) -> Dict[str, Any]:
     """将 RadarRunReport 序列化为符合 #502 契约的 JSON 字典（纯函数）。"""
-    return {
+    payload: Dict[str, Any] = {
         "success": report.exit_code == 0,
         "schema_version": report.schema_version,
         "eval_schema_version": report.eval_schema_version,
@@ -737,6 +757,13 @@ def radar_run_report_to_dict(report: RadarRunReport) -> Dict[str, Any]:
         "errors": list(report.errors),
         "warnings": list(report.warnings),
     }
+    if report.exit_code != 0:
+        payload["error"] = (
+            "; ".join(report.errors)
+            if report.errors
+            else f"radar-run 失败 (status={report.status}, exit_code={report.exit_code})"
+        )
+    return payload
 
 
 def format_radar_run_markdown(report: RadarRunReport) -> str:

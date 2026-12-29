@@ -83,6 +83,7 @@ class CreatedIssueRef:
 
     number: Optional[int]
     url: str
+    warnings: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -129,6 +130,55 @@ class GhCliIssueClient:
 
     def __init__(self, *, timeout_seconds: float = 60.0) -> None:
         self.timeout_seconds = timeout_seconds
+        self._repo_labels_cache: Dict[str, Optional[set[str]]] = {}
+
+    def _list_repo_labels(self, repo: str) -> Optional[set[str]]:
+        if repo in self._repo_labels_cache:
+            return self._repo_labels_cache[repo]
+        cmd = [
+            "gh",
+            "label",
+            "list",
+            "--repo",
+            repo,
+            "--limit",
+            "200",
+            "--json",
+            "name",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=self.timeout_seconds,
+                check=False,
+            )
+        except Exception:  # noqa: BLE001
+            self._repo_labels_cache[repo] = None
+            return None
+        if proc.returncode != 0:
+            self._repo_labels_cache[repo] = None
+            return None
+        try:
+            raw = json.loads(proc.stdout or "[]")
+        except json.JSONDecodeError:
+            self._repo_labels_cache[repo] = None
+            return None
+        if not isinstance(raw, list):
+            self._repo_labels_cache[repo] = None
+            return None
+        names = {
+            item["name"].strip().lower()
+            for item in raw
+            if isinstance(item, Mapping)
+            and isinstance(item.get("name"), str)
+            and item["name"].strip()
+        }
+        self._repo_labels_cache[repo] = names
+        return names
 
     def list_radar_issues(self, repo: str) -> List[ExistingProposalIssue]:
         cmd = [
@@ -202,37 +252,63 @@ class GhCliIssueClient:
         body: str,
         labels: Sequence[str] = (),
     ) -> CreatedIssueRef:
-        cmd = [
-            "gh",
-            "issue",
-            "create",
-            "--repo",
-            repo,
-            "--title",
-            title,
-            "--body-file",
-            "-",
-        ]
-        for lb in labels:
-            if isinstance(lb, str) and lb.strip():
-                cmd.extend(["--label", lb.strip()])
-        proc = subprocess.run(
-            cmd,
-            input=body,
-            shell=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=self.timeout_seconds,
-            check=False,
-        )
+        requested_labels = [lb.strip() for lb in labels if isinstance(lb, str) and lb.strip()]
+        effective_labels = list(requested_labels)
+        warnings: List[str] = []
+
+        if requested_labels:
+            existing_labels = self._list_repo_labels(repo)
+            if existing_labels is not None:
+                missing = [lb for lb in requested_labels if lb.lower() not in existing_labels]
+                if missing:
+                    effective_labels = [
+                        lb for lb in requested_labels if lb.lower() in existing_labels
+                    ]
+                    warnings.append(
+                        f"仓库 {repo} 缺少标签 {', '.join(missing)}，已自动跳过缺失标签创建提案 Issue"
+                    )
+
+        def _invoke(use_labels: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            cmd = [
+                "gh",
+                "issue",
+                "create",
+                "--repo",
+                repo,
+                "--title",
+                title,
+                "--body-file",
+                "-",
+            ]
+            for lb in use_labels:
+                cmd.extend(["--label", lb])
+            return subprocess.run(
+                cmd,
+                input=body,
+                shell=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=self.timeout_seconds,
+                check=False,
+            )
+
+        proc = _invoke(effective_labels)
+        if proc.returncode != 0 and effective_labels:
+            err_low = (proc.stderr or proc.stdout or "").lower()
+            if "label" in err_low and "not found" in err_low:
+                warnings.append(
+                    f"仓库 {repo} 无法附加标签 {', '.join(effective_labels)}，已自动回退无标签创建提案 Issue"
+                )
+                proc = _invoke(())
+
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip()
             raise RuntimeError(f"gh issue create 失败 (rc={proc.returncode}): {err}")
         url = (proc.stdout or "").strip().splitlines()[-1].strip() if proc.stdout else ""
         num_match = re.search(r"/issues/(\d+)\b", url)
         number = int(num_match.group(1)) if num_match else None
-        return CreatedIssueRef(number=number, url=url)
+        return CreatedIssueRef(number=number, url=url, warnings=tuple(warnings))
 
 
 def render_radar_meta_comment(
@@ -304,27 +380,41 @@ def should_propose_candidate(
     reasons = decision.get("reasons") if isinstance(decision.get("reasons"), list) else []
     reason_blob = " ".join(str(r) for r in reasons).lower()
 
-    # 1. 高未标注率（防 pooling 偏置冤枉高潜新模型）
-    unjudged_chk = checks.get("unjudged_rate")
-    if isinstance(unjudged_chk, Mapping) and unjudged_chk.get("passed") is False:
+    # 1. 高未标注率（bench_gate.py Step 3: checks["unjudged_rate_at_10"] / "high_unjudged_rate"）
+    unjudged_chk = checks.get("unjudged_rate_at_10")
+    if (
+        isinstance(unjudged_chk, Mapping) and unjudged_chk.get("passed") is False
+    ) or "high_unjudged_rate" in reason_blob:
         return True, "high_potential_manual_review"
 
-    # 2. 排除单纯因基线缺失/外部基线漂移触发的环境类复核
-    drift_chk = checks.get("baseline_drift")
-    if isinstance(drift_chk, Mapping) and drift_chk.get("passed") is False:
+    # 2. 排除基线缺失（Step 4: baseline_reference）或外部基线快照漂移（Step 5: baseline_snapshot_drift）
+    base_ref_chk = checks.get("baseline_reference")
+    if isinstance(base_ref_chk, Mapping) and base_ref_chk.get("passed") is False:
         return False, None
-    if "baseline_unavailable" in reason_blob or "baseline_drift" in reason_blob:
+    if (
+        "baseline_unavailable_no_comparison" in reason_blob
+        or "baseline_snapshot_drift" in reason_blob
+    ):
         return False, None
 
-    # 3. 质量闸门已达标，仅因软复核项（延迟倍率 > 2.5x / Auto-Probe / 非标准许可）降级复核
-    quality_chk = checks.get("quality_gate")
+    # 3. 质量闸门已过线（Step 4: checks["quality_gain"]），仅因 Step 5 软复核项降级
+    quality_chk = checks.get("quality_gain")
     if isinstance(quality_chk, Mapping) and quality_chk.get("passed") is True:
         return True, "high_potential_manual_review"
 
-    for soft_key in ("latency_ratio", "auto_probe", "license"):
-        chk = checks.get(soft_key)
-        if isinstance(chk, Mapping) and chk.get("passed") is False:
-            return True, "high_potential_manual_review"
+    # 4. 兜底匹配 Step 5 明确软复核信号（延迟倍率 > 2.5x / Auto-Probe / 非标准许可）
+    lat_chk = checks.get("latency_cost_benefit")
+    if isinstance(lat_chk, Mapping) and lat_chk.get("passed") is False:
+        return True, "high_potential_manual_review"
+    if any(
+        marker in reason_blob
+        for marker in (
+            "latency_ratio_high",
+            "auto_probe_requires_review",
+            "license_requires_review",
+        )
+    ):
+        return True, "high_potential_manual_review"
 
     return False, None
 

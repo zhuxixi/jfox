@@ -34,6 +34,7 @@ from jfox.eval.radar_models import (
 from jfox.eval.radar_proposals import (
     CreatedIssueRef,
     ExistingProposalIssue,
+    GhCliIssueClient,
     check_github_proposal_dedup,
     parse_radar_meta_comment,
     render_proposal_issue_body,
@@ -41,7 +42,7 @@ from jfox.eval.radar_proposals import (
     render_radar_meta_comment,
     should_propose_candidate,
 )
-from jfox.eval.radar_run import run_radar_monthly
+from jfox.eval.radar_run import radar_run_report_to_dict, run_radar_monthly
 
 
 def _make_summary(ndcg: float, *, unjudged: float = 0.05, fp_rate: float = 0.0) -> EvalSummary:
@@ -132,8 +133,8 @@ def _make_bench_report(
         dict(checks)
         if checks is not None
         else {
-            "quality_gate": {"passed": verdict == "recommend_switch"},
-            "unjudged_rate": {"passed": unjudged <= 0.20, "actual": unjudged},
+            "quality_gain": {"passed": verdict == "recommend_switch"},
+            "unjudged_rate_at_10": {"passed": unjudged <= 0.20, "actual": unjudged},
         }
     )
     cand_exit = {"keep_current": 0, "recommend_switch": 10, "needs_manual_review": 20}.get(
@@ -272,12 +273,12 @@ class TestProposalMetaAndRendering:
         assert should_propose_candidate({"decision": {"verdict": "keep_current"}}) == (False, None)
         assert should_propose_candidate({"decision": {"verdict": "incompatible"}}) == (False, None)
 
-        # 高未标注率待补标 -> 高潜人工复核提案
+        # 高未标注率待补标 -> 高潜人工复核提案（消费 bench_gate.py 真实键名 unjudged_rate_at_10）
         high_unj = {
             "decision": {
                 "verdict": "needs_manual_review",
-                "checks": {"unjudged_rate": {"passed": False, "actual": 0.35}},
-                "reasons": ["unjudged_rate_exceeded"],
+                "checks": {"unjudged_rate_at_10": {"passed": False, "actual": 0.35}},
+                "reasons": ["high_unjudged_rate: 未标注率@10 达 35.0%"],
             }
         }
         assert should_propose_candidate(high_unj, propose_manual_review=True) == (
@@ -286,15 +287,157 @@ class TestProposalMetaAndRendering:
         )
         assert should_propose_candidate(high_unj, propose_manual_review=False) == (False, None)
 
-        # 单纯外部基线漂移 -> 不开噪音提案
+        # 单纯外部基线漂移 -> 不开噪音提案（消费 bench_gate.py 真实 reason: baseline_snapshot_drift）
         drift_only = {
             "decision": {
                 "verdict": "needs_manual_review",
-                "checks": {"baseline_drift": {"passed": False}},
-                "reasons": ["baseline_drift: corpus hash mismatch"],
+                "checks": {"license": {"passed": True}},
+                "reasons": [
+                    "license_requires_review: 模型协议 'gemma'",
+                    "baseline_snapshot_drift: 外部基线的语料或 Golden Set 哈希与当前运行不一致",
+                ],
             }
         }
         assert should_propose_candidate(drift_only, propose_manual_review=True) == (False, None)
+
+    def test_bench_gate_to_should_propose_real_contract(self) -> None:
+        """端到端契约测试：直接消费真实 bench_gate.evaluate_gate_decision 输出。"""
+        from jfox.eval.bench_gate import BaselineReference, evaluate_gate_decision
+
+        thresholds = DEFAULT_GATE_THRESHOLDS["gpu"]
+        base_ref = BaselineReference(
+            source="in_run_model",
+            model_id="BAAI/bge-m3",
+            corpus_sha256="c1",
+            golden_sha256="g1",
+            hybrid_overall_ndcg=0.80,
+            semantic_overall_ndcg=0.78,
+            hybrid_by_type_ndcg={
+                "rare_term": 0.80,
+                "common_query": 0.80,
+                "long_chinese": 0.80,
+                "mixed_lang": 0.80,
+            },
+            hybrid_per_query_ndcg={},
+            no_answer_fp_rate=0.0,
+            query_latency_p95_ms=10.0,
+        )
+        fast_perf = PerformanceMetrics(
+            query_latency_p95_ms=12.0,
+            peak_rss_mb=1200.0,
+            peak_vram_mb=2000.0,
+            est_rebuild_4000_seconds=100.0,
+        )
+        slow_perf = PerformanceMetrics(
+            query_latency_p95_ms=35.0,  # 3.5x > 2.5x 触发 latency_cost_benefit 复核
+            peak_rss_mb=1200.0,
+            peak_vram_mb=2000.0,
+            est_rebuild_4000_seconds=100.0,
+        )
+        good_quality = {"hybrid": _make_summary(0.90), "semantic": _make_summary(0.88)}
+        high_unj_quality = {
+            "hybrid": _make_summary(0.90, unjudged=0.35),
+            "semantic": _make_summary(0.88, unjudged=0.35),
+        }
+
+        # 1. 高未标注率 -> 高潜人工复核提案
+        d_unj = evaluate_gate_decision(
+            model_id="Org/high-unj",
+            is_baseline=False,
+            status="ok",
+            error=None,
+            error_code=None,
+            quality=high_unj_quality,
+            performance=fast_perf,
+            compliance=ComplianceMeta(license="mit", profile_source="builtin"),
+            bm25_blindspot=None,
+            baseline=base_ref,
+            thresholds=thresholds,
+        )
+        assert d_unj.verdict == "needs_manual_review"
+        assert should_propose_candidate({"decision": d_unj.to_dict()}) == (
+            True,
+            "high_potential_manual_review",
+        )
+
+        # 2. 质量过线但延迟倍率 > 2.5x -> 高潜人工复核提案
+        d_slow = evaluate_gate_decision(
+            model_id="Org/slow-good",
+            is_baseline=False,
+            status="ok",
+            error=None,
+            error_code=None,
+            quality=good_quality,
+            performance=slow_perf,
+            compliance=ComplianceMeta(license="mit", profile_source="builtin"),
+            bm25_blindspot=None,
+            baseline=base_ref,
+            thresholds=thresholds,
+        )
+        assert d_slow.verdict == "needs_manual_review"
+        assert should_propose_candidate({"decision": d_slow.to_dict()}) == (
+            True,
+            "high_potential_manual_review",
+        )
+
+        # 3. 质量过线但启用 Auto-Probe -> 高潜人工复核提案
+        d_probe = evaluate_gate_decision(
+            model_id="Org/auto-probe",
+            is_baseline=False,
+            status="ok",
+            error=None,
+            error_code=None,
+            quality=good_quality,
+            performance=fast_perf,
+            compliance=ComplianceMeta(
+                license="mit", profile_source="auto_probe", used_auto_probe=True
+            ),
+            bm25_blindspot=None,
+            baseline=base_ref,
+            thresholds=thresholds,
+        )
+        assert d_probe.verdict == "needs_manual_review"
+        assert should_propose_candidate({"decision": d_probe.to_dict()}) == (
+            True,
+            "high_potential_manual_review",
+        )
+
+        # 4. 外部基线漂移 -> 不开噪音提案（即使同时有 Auto-Probe）
+        d_drift = evaluate_gate_decision(
+            model_id="Org/drifted",
+            is_baseline=False,
+            status="ok",
+            error=None,
+            error_code=None,
+            quality=good_quality,
+            performance=fast_perf,
+            compliance=ComplianceMeta(
+                license="mit", profile_source="auto_probe", used_auto_probe=True
+            ),
+            bm25_blindspot=None,
+            baseline=base_ref,
+            thresholds=thresholds,
+            baseline_drifted=True,
+        )
+        assert d_drift.verdict == "needs_manual_review"
+        assert should_propose_candidate({"decision": d_drift.to_dict()}) == (False, None)
+
+        # 5. 基线缺失 -> 不开噪音提案
+        d_nobase = evaluate_gate_decision(
+            model_id="Org/no-base",
+            is_baseline=False,
+            status="ok",
+            error=None,
+            error_code=None,
+            quality=good_quality,
+            performance=fast_perf,
+            compliance=ComplianceMeta(license="mit", profile_source="builtin"),
+            bm25_blindspot=None,
+            baseline=None,
+            thresholds=thresholds,
+        )
+        assert d_nobase.verdict == "needs_manual_review"
+        assert should_propose_candidate({"decision": d_nobase.to_dict()}) == (False, None)
 
     def test_render_proposal_issue_body_contains_full_evidence_pack(self) -> None:
         from jfox.eval.bench import bench_report_to_dict
@@ -610,10 +753,13 @@ class TestRadarMonthlyOrchestrationAndTemplates:
             bench_fn=fake_bench,
             github_client=gh,
         )
-        # 单模型崩溃未阻断后两个候选，且因 fail_on_partial_error 返回 exit_code=1
+        # 单模型崩溃未阻断后两个候选，且因 fail_on_partial_error 返回 exit_code=1 与非空顶层 error
         assert res.status == "completed_with_errors"
         assert res.partial_failure is True
         assert res.exit_code == 1
+        res_dict = radar_run_report_to_dict(res)
+        assert res_dict["success"] is False
+        assert isinstance(res_dict.get("error"), str) and res_dict["error"].strip()
         assert [r.status for r in res.evaluated] == ["error", "ok", "ok"]
 
         by_prop = {p.model_id: p for p in res.proposals}
@@ -666,3 +812,120 @@ class TestRadarMonthlyOrchestrationAndTemplates:
             assert parsed.get("metadata", {}).get("code")
         assert (tmpl_dir / "monthly-cron.example").is_file()
         assert (tmpl_dir / "README.md").is_file()
+
+    def test_worker_failed_status_propagates_to_errors_and_top_level_error(
+        self, tmp_path: Path
+    ) -> None:
+        """隔离 worker OOM/崩溃正常返回 status='failed' 时必须透传 errors[]、非空 error 与 exit_code=1。"""
+        ledger_path = tmp_path / "ledger.json"
+        archive_dir = tmp_path / "archive"
+        gh = _StubGitHubClient()
+
+        def fake_discover(**kwargs: Any) -> RadarDiscoverReport:
+            return RadarDiscoverReport(
+                generated_at="2026-12-29T03:00:00+00:00",
+                hardware_profile="gpu",
+                limits=DEFAULT_HARDWARE_ADMISSION_LIMITS["gpu"],
+                snapshot_hash="snap_oom",
+                eval_schema_version=EVAL_BENCH_SCHEMA_VERSION,
+                ledger_path=str(ledger_path),
+                offline=True,
+                discovered_total=1,
+                candidates=(
+                    AdmissionResult(
+                        model_id="Org/oom-model",
+                        revision_sha="rev_oom_1",
+                        status="admitted",
+                        license="mit",
+                    ),
+                ),
+                skipped=(),
+                filtered=(),
+            )
+
+        def fake_bench_oom(**kwargs: Any) -> BenchReport:
+            failed_cand = CandidateBenchResult(
+                model_id="Org/oom-model",
+                is_baseline=False,
+                status="failed",
+                error="隔离评测子进程异常退出 (exit=-9, OOM)",
+                error_code="worker_crashed",
+                compliance=ComplianceMeta(license="mit", revision_sha="rev_oom_1"),
+                decision=GateDecision(verdict="incompatible", exit_code=30),
+            )
+            return BenchReport(
+                generated_at="2026-12-29T03:00:00+00:00",
+                hardware_profile="gpu",
+                device_requested="cuda",
+                cpu_threads=None,
+                top_k=10,
+                rrf_k=60,
+                distance_threshold=0.45,
+                corpus_id="synth-50",
+                corpus_sha256="c1",
+                corpus_note_count=50,
+                golden_sha256="g1",
+                golden_query_count=26,
+                baseline_source="none",
+                baseline_model=None,
+                shared_bm25_seconds=0.1,
+                shared_bm25_summary=None,
+                bm25_blindspot_query_ids=(),
+                thresholds=DEFAULT_GATE_THRESHOLDS["gpu"],
+                overall_verdict="incompatible",
+                exit_code=30,
+                recommended_model=None,
+                candidates=(failed_cand,),
+            )
+
+        res = run_radar_monthly(
+            golden_path=tmp_path / "golden.yaml",
+            ledger_path=ledger_path,
+            archive_dir=archive_dir,
+            fail_on_partial_error=True,
+            discover_fn=fake_discover,
+            bench_fn=fake_bench_oom,
+            github_client=gh,
+        )
+        assert res.status == "failed"
+        assert res.partial_failure is True
+        assert res.exit_code == 1
+        assert res.evaluated[0].status == "failed"
+        assert res.evaluated[0].error == "隔离评测子进程异常退出 (exit=-9, OOM)"
+        assert any("worker_crashed" in e for e in res.errors)
+
+        payload = radar_run_report_to_dict(res)
+        assert payload["success"] is False
+        assert isinstance(payload.get("error"), str) and "worker_crashed" in payload["error"]
+
+    def test_gh_cli_client_skips_missing_labels_without_failing(self, monkeypatch: Any) -> None:
+        """目标仓库未预建 model-radar 标签时，预检并跳过缺失标签完成创建且附带 warning。"""
+        import subprocess
+
+        calls: List[List[str]] = []
+
+        def fake_run(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            if cmd[:3] == ["gh", "label", "list"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps([{"name": "bug"}, {"name": "enhancement"}]), stderr=""
+                )
+            if cmd[:3] == ["gh", "issue", "create"]:
+                assert "--label" not in cmd
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="https://github.com/zhuxixi/jfox/issues/999\n", stderr=""
+                )
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        client = GhCliIssueClient()
+        ref = client.create_issue(
+            "zhuxixi/jfox",
+            title="Test Proposal",
+            body="body",
+            labels=("model-radar",),
+        )
+        assert ref.number == 999
+        assert ref.url == "https://github.com/zhuxixi/jfox/issues/999"
+        assert any("model-radar" in w for w in ref.warnings)
+        assert len(calls) == 2

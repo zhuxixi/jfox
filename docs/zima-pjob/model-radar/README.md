@@ -17,7 +17,7 @@
 
 1. **硬件与服务隔离**：强烈建议部署在独立测试服务器（或独立非生产 GPU 卡，通过 `CUDA_VISIBLE_DEVICES` 指定），避免与日常生产 `jfox daemon` 争抢显存与磁盘 I/O。
 2. **冻结快照与 Golden Set**：按 `docs/retrieval-eval.md` 在测试机本地准备只读冻结语料快照与通过 `validate` 的 `golden_set.yaml`（私有笔记严禁提交到公开仓库）。
-3. **GitHub CLI 鉴权**：确保运行账号已执行 `gh auth login`（或配置具备 `issues:write` 权限的 `GH_TOKEN`），以支持查询历史提案与创建新提案 Issue。
+3. **GitHub CLI 鉴权与标签准备**：确保运行账号已执行 `gh auth login`（或配置具备 `issues:write` 权限的 `GH_TOKEN`），以支持查询历史提案与创建新提案 Issue。建议预先在目标仓库创建 `model-radar` 标签（`gh label create model-radar --repo zhuxixi/jfox --color 0E8A16 --description "Automated monthly model radar proposal"`）；若仓库尚未建该标签，`GhCliIssueClient` 会预检并自动跳过缺失标签完成 Issue 创建，同时在 `warnings` 中提示。
 4. **目录准备**：创建专用运行目录（如 `/var/lib/jfox-eval/{reports,logs}`），切勿把账本或归档目录指向 `~/.zettelkasten`。
 
 ## 2. 导入 Zima PJob 并执行 `--dry-run` 预演
