@@ -83,16 +83,19 @@ def test_s4_allows_safe_append_and_preserves_existing_tags() -> None:
 
 
 def test_moc_skips_per_note_prompt_by_default_with_unique_high_score_mount() -> None:
-    """Default mode skips per-note MOC prompts and auto-mounts unique high-score MOC."""
+    """Default mode skips per-note MOC prompts and auto-mounts via jfox moc assign (#709/#751)."""
     text = _read_text(SKILL_PATH)
     step4 = _section(text, "### Step 4:")
     assert "默认跳过每条新笔记的逐条 MOC 归属弹窗" in step4
     assert "显式全手动模式" in step4
+    assert "jfox moc assign --note-id <NEW_NOTE_ID> --kb <target_kb> --json" in step4
 
     step5 = _section(text, "### Step 5:")
-    assert "唯一高分" in step5
-    assert "score >= 0.75" in step5
-    assert ">= 0.08" in step5
+    assert "jfox moc assign --note-id <NEW_NOTE_ID> --kb <target_kb> --json" in step5
+    assert 'decision == "auto_mount"' in step5
+    assert "score >= 0.60" in step5
+    assert "margin >= 0.25" in step5
+    assert "support_count >= 3" in step5
     assert "jfox moc add-member <MOC_ID> <NEW_NOTE_ID> --kb <target_kb> --json" in step5
     assert "jfox moc update --kb <target_kb>" in step5
 
@@ -164,7 +167,7 @@ def test_s2_policy_documents_dimension_calibration_and_config_override() -> None
 
 
 def test_edited_draft_moc_guard_applies_to_default_mode() -> None:
-    """MOC signal refresh/skip guard after editing a draft must cover default mode as well (#712)."""
+    """MOC signal refresh/skip guard after editing a draft must cover default mode as well (#712/#751)."""
     text = _read_text(SKILL_PATH)
     step4 = _section(text, "### Step 4:")
     moc_block = step4[
@@ -175,18 +178,17 @@ def test_edited_draft_moc_guard_applies_to_default_mode() -> None:
     assert "- **改稿后 MOC 信号刷新守卫" in before_manual
     assert "默认模式与全手动模式通用" in before_manual
     assert "不得复用修改前的 Step 2 信号" in before_manual
-    assert "suggest-links" in before_manual
+    assert "jfox moc assign" in before_manual
     assert "--kb <target_kb>" in before_manual
     assert "jfox moc update --kb <target_kb>" in before_manual
     assert "重新跑 `suggest-links" not in manual_only
 
     step5 = _section(text, "### Step 5:")
-    auto_mount_lines = [line for line in step5.splitlines() if "唯一高分语义 MOC 自动挂载" in line]
+    auto_mount_lines = [line for line in step5.splitlines() if "MOC 自动挂载" in line]
     assert len(auto_mount_lines) == 1
     auto_mount = auto_mount_lines[0]
-    assert "改某条" in auto_mount
-    assert "严禁复用修改前的旧信号" in auto_mount
-    assert "jfox suggest-links --kb <target_kb>" in auto_mount
+    assert "严禁复用改稿前的旧信号" in auto_mount
+    assert "jfox moc assign --note-id <NEW_NOTE_ID> --kb <target_kb> --json" in auto_mount
     assert "跳过自动挂载" in auto_mount
     assert "jfox moc update --kb <target_kb>" in auto_mount
 

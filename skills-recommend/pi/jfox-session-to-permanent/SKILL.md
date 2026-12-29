@@ -123,7 +123,7 @@ jfox suggest-links "<知识点一句话摘要>" --kb <target_kb> --json   # 阈�
 
 **记录本步基线快照（#528）**：在本步开始时顺手记录本地时间戳（`date +%Y-%m-%dT%H:%M:%S`，与 frontmatter 中 `created`/`updated` 的本地时间口径一致），并对本批涉及的每个 `<target_kb>` 分别快照一份最近创建的 permanent 列表 ID（`jfox list --type permanent --limit 10 --kb <target_kb> --json`，单库只跑 1 次），供 Step 5 落库前与同命令结果做 ID diff——Step 2 到 Step 5 之间隔着起草与等用户回复（分钟级窗口），并发运行的其他会话可能在此期间新建同类或主题相邻的 permanent 笔记。
 
-**MOC 候选信号（顺带采集）**：查看 `suggest-links --kb <target_kb>` 结果里的 `type` 字段——`type: structure` 的条目是**该目标库内**的 MOC（主题地图）候选信号。按 MOC ID 去重，保留标题和 score，记到对应候选名下；归档 structure 不会出现在默认结果里，无法确认状态的不当作信号；**绝不把其他库的 MOC 当作本条候选的挂载信号**。本步只采集信号，不自动挂载，也不改变上面的去重判定。
+**MOC 候选信号（仅显式全手动模式预采集；默认模式改由 Step 5 `jfox moc assign` 判定）**：`suggest-links --kb <target_kb>` 结果里的 `type: structure` 条目仅作全手动模式参考信号（或补查草稿阶段归属时直接运行 `jfox moc assign --title "<标题>" --content-file <草稿.md> --kb <target_kb> --json`）；默认模式的自动挂载统一在 Step 5 落库后调用 `jfox moc assign --note-id <NEW_NOTE_ID> --kb <target_kb> --json`（局部 mutual-kNN + `sem_degsqrt` 显式双链投票，自动排除 L0 总览地图），不再依赖 `suggest-links` 的 `0.75` 硬阈值。**绝不把其他库的 MOC 当作本条候选的挂载信号**。本步不自动挂载，也不改变上面的去重判定。
 
 > **别只信 `suggest-links`**：它既会按关键词误命中，也会漏掉语义相近的笔记（语义分支 #583 已修，关键词误命中仍需人工复核；参见 `jfox-promote` §6 的已知坑）。关键词搜（`jfox search`）和语义搜（`suggest-links`）要一起看，拿不准时手动按概念补查一次。
 >
@@ -303,8 +303,8 @@ question(
 
 **MOC 归属确认（仅「新笔记」候选，默认零弹窗）**
 
-- **默认模式（高/低确信度均适用，#709）**：**默认跳过每条新笔记的逐条 MOC 归属弹窗**，不在 Pi 单选或 Antigravity 多选交互中逐条打断用户。落库后由 Step 5 按「唯一高分语义 MOC 自动挂载」规则处理——命中唯一高分活跃 `type: structure` 信号时直接调用 `jfox moc add-member`，其余情况跳过并在末尾审计清单提示用 `jfox moc update --kb <target_kb>` 批量兜底。「补充已有笔记」的候选不做归属——存量笔记的 MOC 归属归 `moc update` 批量兜底或手动 `jfox moc add-member` 管理。
-- **改稿后 MOC 信号刷新守卫（默认模式与全手动模式通用，#712）**：用户经「改某条」改过新笔记草稿（正文或标题）或改过目标库的，**不得复用修改前的 Step 2 信号**——必须对最终草稿与最终目标库重新跑 `jfox suggest-links "<最终摘要>" --kb <target_kb> --json` 刷新 MOC 信号（或在默认模式下直接跳过自动挂载，交由 `jfox moc update --kb <target_kb>` 批量兜底）。
+- **默认模式（高/低确信度均适用，#709 / #751）**：**默认跳过每条新笔记的逐条 MOC 归属弹窗**，不在 Pi 单选或 Antigravity 多选交互中逐条打断用户。落库后由 Step 5 对每条新笔记执行 `jfox moc assign --note-id <NEW_NOTE_ID> --kb <target_kb> --json`——仅当返回 `decision == "auto_mount"` 且 `recommended_moc.moc_id` 非空时直接调用 `jfox moc add-member`，其余情况（`suggest` / `none` / `unavailable`）跳过并在末尾审计清单提示建议或用 `jfox moc update --kb <target_kb>` 批量兜底。「补充已有笔记」的候选不做归属——存量笔记的 MOC 归属归 `moc update` 批量兜底或手动 `jfox moc add-member` 管理。
+- **改稿后 MOC 信号刷新守卫（默认模式与全手动模式通用，#712 / #751）**：用户经「改某条」改过新笔记草稿（正文或标题）或改过目标库的，**不得复用修改前的 Step 2 信号**——默认模式因在 Step 5 落库后对最终 `<NEW_NOTE_ID>` 执行 `jfox moc assign --note-id <NEW_NOTE_ID> --kb <target_kb> --json` 天然基于终稿与终库判定；全手动模式必须在落库前以最终草稿与最终目标库重新跑 `jfox moc assign --title "<最终标题>" --content-file <最终草稿.md> --kb <target_kb> --json`（旧版 CLI 缺少 `moc assign` 时退回跳过挂载，交由 `jfox moc update --kb <target_kb>` 批量兜底）。
 - **显式全手动模式（或用户显式要求「逐条确认 MOC」）**：草稿处置确认后，对本批每条新笔记逐条确认 MOC 归属：
   - Step 2 采集的信号里没有活跃 structure → 不问，直接进 Step 5，不打扰用户。
   - 一条笔记可挂 0 个、1 个或多个 MOC（MOC 成员天然多对多），按宿主交互工具是否支持多选采取不同问法：
@@ -437,7 +437,7 @@ jfox edit <已有笔记_id> --kb <target_kb> --content-file /tmp/existing-auto.m
 - **不传 `--force`**：自动新增若返回 `skipped: duplicate`（#383 防重闸门命中），该条降级进人工档汇总队列，其余候选不受影响。自动新增的并发窗口由上方落库前重跑的 `jfox similarity check`（S2④）与 `#383` 服务端防重闸门共同覆盖，无需重复执行人工路径的二次轻复核。
 - **自动追加的并发与标签守卫**：`jfox show <id> --kb <target_kb> --json` 失败、无法解析 `tags`，或 `updated` 晚于 Step 2 基线（排除本会话自身写入）时，立即触发 S5 `fail-closed`，将该条降回 Step 4 人工档汇总队列，不得静默写入；回写时必须全量传入原有标签再去重追加 `--tag auto-distilled`，严禁只传 `--tag auto-distilled` 导致原标签丢失。
 - **自动档正文锚点**：自动新增与自动追加的正文末尾均须含依据锚点（采用轻量尾注 `---\n\n> 依据：...`，记录核心事实或决策出处，与 S1 对应）。
-- **唯一高分语义 MOC 自动挂载（免弹窗，#709）**：对每条自动落库（或默认模式人工确认落库）的新笔记，检查 Step 2 采集的同目标库 `<target_kb>` 活跃 `type: structure` 信号（若该新笔记在 Step 4 经「改某条」改过正文/标题或目标库，严禁复用修改前的旧信号——须先以最终草稿与最终目标库重跑 `jfox suggest-links --kb <target_kb>` 刷新信号，或直接跳过自动挂载交 `jfox moc update --kb <target_kb>` 兜底）——仅当存在**唯一高分语义命中**（`match_type == "semantic"`、`score >= 0.75`，且仅有 1 条候选或最高分领先次高分 `>= 0.08`）时，落库后直接执行 `jfox moc add-member <MOC_ID> <NEW_NOTE_ID> --kb <target_kb> --json` 并记入审计清单；挂载失败不回滚已写入的笔记，照实报告失败 note ID、MOC ID、目标库与重试命令。其余情况（0 个、仅 keyword 命中、低分或存在近分歧义）直接跳过挂载，在审计清单末尾提示用户可用 `jfox moc update --kb <target_kb>` 批量兜底。
+- **局部 mKNN + 显式双链 MOC 自动挂载（免弹窗，#709 / #751）**：对每条自动落库（或默认模式人工确认落库）的新笔记，在 `jfox add` 成功拿到 `<NEW_NOTE_ID>` 后，直接以最终落盘的笔记 ID 与最终目标库执行 `jfox moc assign --note-id <NEW_NOTE_ID> --kb <target_kb> --json`（严禁复用改稿前的旧信号；内置局部 mutual-kNN `k=15` + 活跃 `P↔P` 显式双链 `sem_degsqrt` 融合 `link_weight=0.5` 并默认排除 L0 总览地图）——仅当返回 `decision == "auto_mount"`（满足 `score >= 0.60`、`margin >= 0.25`、`support_count >= 3`）且 `recommended_moc.moc_id` 非空时，直接执行 `jfox moc add-member <MOC_ID> <NEW_NOTE_ID> --kb <target_kb> --json` 并记入审计清单（附 `score` 与支撑邻居数）；挂载失败不回滚已写入的笔记，照实报告失败 note ID、MOC ID、目标库与重试命令。其余情况（`decision` 为 `suggest` / `none` / `unavailable`，或旧版 CLI 不支持 `moc assign` 报错）按 `fail-closed` 直接跳过自动挂载：`suggest` 在审计清单标出候选 MOC 标题与得分供参考，末尾统一提示用户可用 `jfox moc update --kb <target_kb>` 批量兜底。
 - **统一事后审计清单**：全部批次结束且自动落库条目数 ≥ 1 时，必须输出一张汇总审计清单（含自动新增与自动追加），格式为：
 
 ```markdown
@@ -458,11 +458,15 @@ jfox edit <已有笔记_id> --kb <target_kb> --content-file /tmp/existing-auto.m
 
 > 支持 `codemode` 工具的宿主（如 Pi）可用 §codemode 加速 的模板二把自动新增的「重查 → 写入」压进同一脚本；自动末尾追加走上方 bash 流程；无 `codemode` 工具时直接跳过。
 
-**MOC 归属挂载（唯一高分自动命中或显式全手动模式确认的新笔记）**
+**MOC 归属判定与挂载（`moc assign` 自动命中或显式全手动模式确认的新笔记）**
 
-`jfox add` 成功拿到新笔记 ID 后，对每个选定的同库 MOC 执行挂载：
+`jfox add` 成功拿到新笔记 ID 后，默认模式先运行单条归属判定，命中 `auto_mount` 时（或显式全手动模式已确认目标 MOC 时）执行挂载：
 
 ```bash
+# 1. 默认模式：基于局部 mKNN + 显式双链投票计算归属（只读）
+jfox moc assign --note-id <NEW_NOTE_ID> --kb <target_kb> --json
+
+# 2. 仅 decision == "auto_mount"（或全手动确认）时执行挂载
 jfox moc add-member <MOC_ID> <NEW_NOTE_ID> --kb <target_kb> --json
 ```
 

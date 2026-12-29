@@ -94,16 +94,21 @@ jfox moc update --id <moc_id> --json  # 单条 MOC（可按需透传 --resolutio
 
 维护节奏建议：每批次新笔记落库后跑一次，或随 organize 定期整理一起做。注意：新笔记的 MOC 归属主路径是沉淀时确认（session-to-permanent + `jfox moc add-member`，见下节），本命令是批量兜底。
 
-## 单成员增删：add-member / remove-member
+## 单条归属推荐与成员增删：assign / add-member / remove-member
 
-对单个成员做精准增删（也承接 session-to-permanent 沉淀时的归属挂载）：
+对单条新笔记或草稿做只读归属判定（#751，承接 `session-to-permanent` 落库后自动挂载），以及对单个成员做精准增删：
 
 ```bash
+# 只读推荐单条永久笔记归属（局部 mutual-kNN k=15 + sem_degsqrt 显式双链投票，默认排除 L0 总览 MOC）
+jfox moc assign --note-id <note_id> --kb <kb_name> --json
+jfox moc assign --title "<草稿标题>" --content-file <草稿.md> --kb <kb_name> --json
+
 jfox moc add-member <moc_id> <note_id> --json                   # 挂入成员（默认按成员 tags 匹配既有分组）
 jfox moc add-member <moc_id> <note_id> --group "<组名>" --json  # 显式指定落位分组
 jfox moc remove-member <moc_id> <note_id> --json                # 摘除成员（正文行 + links + backlinks 对称清理）
 ```
 
+- **`moc assign` 三档判定与 fail-closed**：返回 `decision` 为 `auto_mount`（`score >= 0.60`、`margin >= 0.25`、`support_count >= 3`）、`suggest`（`score >= 0.25`、`support_count >= 2`）、`none`（无关主题自然弃权）或 `unavailable`（向量/daemon/模型指纹不可用，退出码 0，调用方按 fail-closed 跳过自动挂载）；默认排除指向 `>= 2` 个活跃 `structure` 的 L0 总览地图（需纳入时传 `--include-overview`）。
 - **参数只用笔记 ID**，不解析标题（规避同名标题歧义）；`--group` 不能用「近期活动」「待归类」两个保留区段。
 - **幂等且自修复**：重复 add 不产生重复行；frontmatter links、正文成员行、成员 backlinks 三处缺哪补哪，已一致时返回 no-op。
 - **正文成员行一律 `[[ID|标题]]`**——ID 是链接目标，标题只是显示别名，规避标题含 `#` 被截断、同名标题解析歧义两类死链。不要新写只有标题的 `[[标题]]` 成员链接。
@@ -149,7 +154,7 @@ diagnose → 逐簇 dry-run + 审成员时效性（Step 2 规则）→ 落盘并
 
 ## 关键原则
 
-- MOC 互为近邻图、显式链接融合与分辨率参数（`--resolution` / `--k` / `--min-sim-percentile` / `--link-weight`）只影响 `moc create`、`moc update`、`moc diagnose`；其他 jfox 命令不受影响。旧阈值参数（`--threshold` / `--thresholds` / `--suggest-threshold`）已在 #710 移除，传入时会报错并提示改用 `--resolution`。
+- MOC 互为近邻图、显式链接融合与分辨率参数（`--resolution` / `--k` / `--min-sim-percentile` / `--link-weight`）只影响 `moc create`、`moc update`、`moc diagnose` 以及 `moc assign`（其中 `assign` 仅使用 `--k` / `--link-weight`）；其他 jfox 命令不受影响。旧阈值参数（`--threshold` / `--thresholds` / `--suggest-threshold`）已在 #710 移除，传入时会报错并提示改用 `--resolution`。
 
 - MOC 稳定骨架只链接 permanent；session 不固化进骨架（近期活动动态引用，不入 links）
 - structure 类型默认可被 hybrid search 命中——检索到 MOC 即获主题鸟瞰图，顺 links 定位具体笔记
