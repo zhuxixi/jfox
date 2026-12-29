@@ -18,7 +18,7 @@ import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 from ..config import ZKConfig
 from ..global_config import DEFAULT_KB_PATH, KnowledgeBaseEntry
@@ -71,6 +71,7 @@ class MountSyncReport:
     unchanged: int = 0
     skipped_non_notes: int = 0
     semantic_skipped: bool = False
+    semantic_pending_count: int = 0
     warnings: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
     synced_at: str = ""
@@ -88,6 +89,7 @@ class MountSyncReport:
             "unchanged": self.unchanged,
             "skipped_non_notes": self.skipped_non_notes,
             "semantic_skipped": self.semantic_skipped,
+            "semantic_pending_count": self.semantic_pending_count,
             "warnings": list(self.warnings),
             "errors": list(self.errors),
             "synced_at": self.synced_at,
@@ -359,8 +361,37 @@ def _is_managed_clone(
         return False
 
 
-def _format_mount_embed_hint(kb_name: str) -> str:
-    """生成只读挂载库专用语义组件提示（避免指引不可用的 jfox index repair）。"""
+def classify_mount_semantic_skip_reason(
+    *,
+    local_embed_installed: bool,
+    dependency_missing: bool = False,
+) -> Literal["dependency_missing", "runtime_unavailable"]:
+    """区分挂载同步跳过语义索引的真实原因（纯函数，#755）。
+
+    - `dependency_missing`：本地未安装 `sentence-transformers` 或运行期抛出
+      `EmbedDependencyMissingError`；
+    - `runtime_unavailable`：本地已安装语义组件，但当前运行上下文/嵌入后端未就绪或
+      被调用方主动跳过（如 daemon 降级运行态）。
+    """
+    if dependency_missing or not local_embed_installed:
+        return "dependency_missing"
+    return "runtime_unavailable"
+
+
+def _format_mount_embed_hint(
+    kb_name: str,
+    *,
+    reason: Literal["dependency_missing", "runtime_unavailable"] = "dependency_missing",
+) -> str:
+    """生成只读挂载库专用语义提示（纯函数，#536 / #755）。"""
+    if reason == "runtime_unavailable":
+        return (
+            "[提示] 当前运行上下文跳过挂载库语义索引同步（本地已安装语义组件，但当前嵌入后端未就绪或被调用方跳过，"
+            "本次仅更新 BM25 索引，待补向量已记录到 semantic_pending）。\n"
+            f"可检查 `jfox daemon status` 或手动运行 `jfox mount sync {kb_name}` "
+            f"（或 `jfox mount sync --full {kb_name}`）补建该挂载库语义索引。"
+        )
+
     from ..embedding_backend import format_embed_hint
 
     base = format_embed_hint("挂载库语义索引同步")
@@ -485,7 +516,13 @@ def execute_mount_sync(
     embed_hint_added = False
     owns_vector_store = False
     if semantic_skipped:
-        warnings.append(_format_mount_embed_hint(entry.name))
+        from ..embedding_backend import is_local_embed_available
+
+        skip_reason = classify_mount_semantic_skip_reason(
+            local_embed_installed=bool(is_local_embed_available()),
+            dependency_missing=False,
+        )
+        warnings.append(_format_mount_embed_hint(entry.name, reason=skip_reason))
         embed_hint_added = True
     elif vector_store is None:
         from ..vector_store import VectorStore
@@ -536,6 +573,7 @@ def execute_mount_sync(
             pulled=pulled,
             commit=current_commit,
             semantic_skipped=semantic_skipped,
+            semantic_pending_count=len(prev_pending),
             warnings=warnings,
         )
 
@@ -655,7 +693,9 @@ def execute_mount_sync(
                     if isinstance(exc, EmbedDependencyMissingError):
                         report.semantic_skipped = True
                         if not embed_hint_added:
-                            report.warnings.append(_format_mount_embed_hint(entry.name))
+                            report.warnings.append(
+                                _format_mount_embed_hint(entry.name, reason="dependency_missing")
+                            )
                             embed_hint_added = True
                     else:
                         report.errors.append(f"vector upsert failed for {rel_path}: {exc}")
@@ -725,11 +765,13 @@ def execute_mount_sync(
             if (prev_state is not None and (scan_errors or bm25_failed))
             else current_commit
         )
+        final_pending = sorted(pending_set)
+        report.semantic_pending_count = len(final_pending)
         new_state = MountState(
             last_commit=state_commit,
             filter_signature=filter_sig,
             files=new_files,
-            semantic_pending=sorted(pending_set),
+            semantic_pending=final_pending,
             last_synced=now_iso,
         )
         if not save_mount_state(cfg.zk_dir, new_state):

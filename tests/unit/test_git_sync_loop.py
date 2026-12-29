@@ -197,3 +197,57 @@ def test_state_lock_prevents_lost_updates_under_concurrent_writers(tmp_path):
     assert len(final.repos) == 16
     for i in range(16):
         assert final.repos[f"kb_{i}"].last_commit == f"sha{i}"
+
+
+def test_tick_once_reports_degraded_mount_even_with_zero_file_delta(tmp_path, monkeypatch):
+    """持续降级且本轮无文件改动时，摘要仍报告 degraded 与 pending 计数而非静默跳过。"""
+    kb_root = tmp_path / "zk"
+    m1_repo = kb_root / ".mounts" / "m1" / "repo"
+    m1_repo.mkdir(parents=True)
+
+    gm = _make_gm(
+        tmp_path,
+        {
+            "default": "default",
+            "knowledge_bases": {
+                "default": {"path": str(kb_root / "default"), "created": "2026-01-01T00:00:00"},
+                "m1": {
+                    "path": str(m1_repo),
+                    "created": "2026-01-01T00:00:00",
+                    "readonly": True,
+                    "mount_type": "git",
+                },
+            },
+            "git_sync": {
+                "enabled": False,
+                "mount_sync": {"enabled": True, "interval_minutes": 15},
+            },
+        },
+    )
+    holder = MagicMock()
+    holder.get_daemon_search_for_kb.return_value = None
+
+    def fake_mount_sync(entry: KnowledgeBaseEntry, **_kw):
+        from jfox.git_sync.consumer import MountAutoSyncResult
+
+        return MountAutoSyncResult(
+            name=entry.name,
+            ok=True,
+            action="degraded",
+            added=0,
+            updated=0,
+            removed=0,
+            semantic_skipped=True,
+            semantic_pending_count=4,
+        )
+
+    monkeypatch.setattr(gs_loop, "run_mount_auto_sync", fake_mount_sync)
+
+    msg = gs_loop._tick_once(
+        gm=gm,
+        state_dir=tmp_path / "state",
+        kb_root=kb_root,
+        search_holder_mod=holder,
+        embedding_available=False,
+    )
+    assert "mount[m1]=degraded(+0/~0/-0, pending=4)" in msg

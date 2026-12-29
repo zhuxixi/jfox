@@ -31,6 +31,40 @@ from .state import (
 logger = logging.getLogger(__name__)
 
 
+def resolve_daemon_embedding_available(
+    *,
+    has_loaded_fn: Optional[Callable[[], bool]] = None,
+    server_mod: Any = None,
+) -> bool:
+    """判断当前 daemon 进程是否已有可用的已加载 embedding 后端（#755）。
+
+    优先查询规范单例模块 `jfox.embedding_backend.has_loaded_backend()`（不依赖
+    `jfox.daemon.server` 与 `__main__` 的模块身份），避免 `python -m jfox.daemon.server`
+    产生双模块实例时恒读到 None；若未命中再回退检查 `jfox.daemon.server._backend is not None`
+    以兼容直接注入 `server._backend` 的测试或调用方。两路探测各自异常隔离，全失败时
+    fail-closed 返回 False。
+    """
+    try:
+        if has_loaded_fn is not None:
+            if bool(has_loaded_fn()):
+                return True
+        else:
+            from ..embedding_backend import has_loaded_backend
+
+            if bool(has_loaded_backend()):
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        srv = server_mod
+        if srv is None:
+            from ..daemon import server as srv
+        return getattr(srv, "_backend", None) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def build_git_sync_status_payload(
     *,
     gm: Optional[GlobalConfigManager] = None,
@@ -99,6 +133,8 @@ def build_git_sync_status_payload(
             "added": mst.added,
             "updated": mst.updated,
             "removed": mst.removed,
+            "semantic_skipped": mst.semantic_skipped,
+            "semantic_pending_count": mst.semantic_pending_count,
             "warnings": list(mst.warnings),
             "consecutive_failures": mst.consecutive_failures,
         }
@@ -237,12 +273,7 @@ def _tick_once(
             from ..daemon import search_holder as search_holder_mod
 
         if embedding_available is None:
-            try:
-                from ..daemon import server as daemon_server
-
-                embedding_available = daemon_server._backend is not None
-            except Exception:  # noqa: BLE001
-                embedding_available = None
+            embedding_available = resolve_daemon_embedding_available()
 
         state = load_git_sync_state(resolved_state_dir)
         targets = select_auto_sync_mounts(
@@ -280,11 +311,18 @@ def _tick_once(
                     notify_daemon=False,
                     now_fn=now_fn,
                 )
-                if not mres.ok or (mres.added + mres.updated + mres.removed + mres.relocated) > 0:
-                    summaries.append(
-                        f"mount[{entry.name}]={mres.action}"
-                        + (f"(+{mres.added}/~{mres.updated}/-{mres.removed})" if mres.ok else "")
-                    )
+                if (
+                    not mres.ok
+                    or mres.action == "degraded"
+                    or (mres.added + mres.updated + mres.removed + mres.relocated) > 0
+                ):
+                    detail = ""
+                    if mres.ok:
+                        detail = f"(+{mres.added}/~{mres.updated}/-{mres.removed}"
+                        if mres.semantic_pending_count > 0:
+                            detail += f", pending={mres.semantic_pending_count}"
+                        detail += ")"
+                    summaries.append(f"mount[{entry.name}]={mres.action}{detail}")
             except Exception as exc:  # noqa: BLE001 — 单挂载故障绝不影响其他库或 daemon
                 logger.exception("git_sync mount 异常 (mount=%s): %s", entry.name, exc)
                 summaries.append(f"mount[{entry.name}]=exception")

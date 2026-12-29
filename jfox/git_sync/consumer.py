@@ -34,7 +34,7 @@ class MountAutoSyncResult:
 
     name: str
     ok: bool
-    action: str  # "synced" | "skipped_locked" | "error"
+    action: str  # "synced" | "degraded" | "skipped_locked" | "error"
     strategy: Optional[str] = None
     pulled: bool = False
     commit: Optional[str] = None
@@ -43,6 +43,8 @@ class MountAutoSyncResult:
     removed: int = 0
     relocated: int = 0
     unchanged: int = 0
+    semantic_skipped: bool = False
+    semantic_pending_count: int = 0
     warnings: List[str] = field(default_factory=list)
     error: Optional[str] = None
     synced_at: Optional[str] = None
@@ -61,11 +63,27 @@ class MountAutoSyncResult:
             "removed": self.removed,
             "relocated": self.relocated,
             "unchanged": self.unchanged,
+            "semantic_skipped": self.semantic_skipped,
+            "semantic_pending_count": self.semantic_pending_count,
             "warnings": list(self.warnings),
             "error": self.error,
             "synced_at": self.synced_at,
             "cache_refreshed": self.cache_refreshed,
         }
+
+
+def resolve_mount_sync_action(
+    *,
+    ok: bool,
+    semantic_skipped: bool,
+    semantic_pending_count: int,
+) -> str:
+    """根据同步错误、语义跳过标记与待补向量积压数计算动作状态（纯函数，#755）。"""
+    if not ok:
+        return "error"
+    if semantic_skipped and semantic_pending_count > 0:
+        return "degraded"
+    return "synced"
 
 
 def select_auto_sync_mounts(
@@ -151,6 +169,11 @@ def _record_mount_result(
         prev.added = result.added
         prev.updated = result.updated
         prev.removed = result.removed
+        if result.strategy is not None:
+            # 仅在 execute_mount_sync 实际返回报告时刷新语义降级态，
+            # 避免前置异常分支把既有 semantic_pending_count 静默清零（#755）。
+            prev.semantic_skipped = result.semantic_skipped
+            prev.semantic_pending_count = result.semantic_pending_count
         prev.warnings = list(result.warnings)
         if result.commit:
             prev.last_commit = result.commit
@@ -272,10 +295,16 @@ def run_mount_auto_sync(
             errors.extend(fetch_warnings)
 
         ok = len(errors) == 0
+        semantic_pending_count = getattr(rep, "semantic_pending_count", 0)
+        action = resolve_mount_sync_action(
+            ok=ok,
+            semantic_skipped=rep.semantic_skipped,
+            semantic_pending_count=semantic_pending_count,
+        )
         res = MountAutoSyncResult(
             name=entry.name,
             ok=ok,
-            action="synced" if ok else "error",
+            action=action,
             strategy=rep.strategy,
             pulled=rep.pulled,
             commit=rep.commit,
@@ -284,6 +313,8 @@ def run_mount_auto_sync(
             removed=rep.removed,
             relocated=rep.relocated,
             unchanged=rep.unchanged,
+            semantic_skipped=rep.semantic_skipped,
+            semantic_pending_count=semantic_pending_count,
             warnings=list(rep.warnings),
             error="; ".join(errors) if errors else None,
             synced_at=rep.synced_at,

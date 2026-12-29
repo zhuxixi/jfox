@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from jfox.daemon import process, search_holder, server
-from jfox.git_sync.state import RepoSyncState, update_git_sync_state
+from jfox.git_sync.state import MountAutoSyncState, RepoSyncState, update_git_sync_state
 from jfox.global_config import GlobalConfigManager
 
 pytestmark = [pytest.mark.unit, pytest.mark.fast]
@@ -30,6 +30,12 @@ def test_daemon_git_sync_status_and_invalidate_endpoints(tmp_path, monkeypatch):
                             "created": "2026-01-01T00:00:00",
                         },
                         "jfox": {"path": str(tmp_path / "jfox"), "created": "2026-01-01T00:00:00"},
+                        "peer-kb": {
+                            "path": str(tmp_path / "peer-kb"),
+                            "created": "2026-01-01T00:00:00",
+                            "readonly": True,
+                            "mount_type": "git",
+                        },
                     },
                     "git_sync": {
                         "enabled": True,
@@ -53,6 +59,15 @@ def test_daemon_git_sync_status_and_invalidate_endpoints(tmp_path, monkeypatch):
                 last_commit="abc12345",
                 last_action="pushed",
             )
+            st.mounts["peer-kb"] = MountAutoSyncState(
+                last_sync_at="2026-12-24T23:05:00",
+                last_attempt_at="2026-12-24T23:05:00",
+                last_ok=True,
+                last_commit="def67890",
+                last_action="degraded",
+                semantic_skipped=True,
+                semantic_pending_count=3,
+            )
 
         update_git_sync_state(_seed, state_dir=state_dir)
 
@@ -69,6 +84,9 @@ def test_daemon_git_sync_status_and_invalidate_endpoints(tmp_path, monkeypatch):
         assert body["enabled"] is True
         assert body["repos"]["jfox"]["last_ok"] is True
         assert body["repos"]["jfox"]["last_commit"] == "abc12345"
+        assert body["mounts"]["peer-kb"]["last_action"] == "degraded"
+        assert body["mounts"]["peer-kb"]["semantic_skipped"] is True
+        assert body["mounts"]["peer-kb"]["semantic_pending_count"] == 3
 
         # 失效非主库成功
         inv1 = client.post("/search/invalidate", json={"kb": "peer-kb"})

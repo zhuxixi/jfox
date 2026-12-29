@@ -340,3 +340,110 @@ def test_consumer_fetch_failure_recorded_as_unhealthy(tmp_path):
     st = load_git_sync_state(state_dir).mounts["peer-kb"]
     assert st.last_ok is False
     assert st.last_error is not None
+
+
+def test_consumer_degraded_recovery_locked_exception_and_legacy_state(tmp_path, monkeypatch):
+    """#755 A2：验证 degraded -> synced 收敛、locked/异常保留 pending 及旧版 state 兼容。"""
+    from jfox.git_sync import consumer as gs_consumer
+    from jfox.git_sync.state import MountAutoSyncState, acquire_sync_lock
+
+    # 旧版 state.json 缺少新字段时向后兼容回退默认值
+    legacy = MountAutoSyncState.from_dict({"last_ok": True, "last_action": "synced", "added": 2})
+    assert legacy.semantic_skipped is False
+    assert legacy.semantic_pending_count == 0
+    bad_types = MountAutoSyncState.from_dict(
+        {"semantic_skipped": "yes", "semantic_pending_count": "oops"}
+    )
+    assert bad_types.semantic_skipped is False
+    assert bad_types.semantic_pending_count == 0
+
+    kb_root, _bare, _pub, entry = _setup_managed_mount(tmp_path)
+    state_dir = tmp_path / "git_sync_state"
+    cfg = ZKConfig.for_entry(entry, kb_root=kb_root)
+    cfg.ensure_dirs()
+
+    # 1. 跳过索引且有待补项 -> ok=True, action="degraded", pending=1
+    res_deg = run_mount_auto_sync(
+        entry,
+        pull=None,
+        kb_root=kb_root,
+        state_dir=state_dir,
+        embedding_available=False,
+    )
+    assert res_deg.ok is True
+    assert res_deg.action == "degraded"
+    assert res_deg.semantic_skipped is True
+    assert res_deg.semantic_pending_count == 1
+    assert res_deg.to_dict()["semantic_skipped"] is True
+    assert res_deg.to_dict()["semantic_pending_count"] == 1
+
+    st_deg = load_git_sync_state(state_dir).mounts["peer-kb"]
+    assert st_deg.last_ok is True
+    assert st_deg.last_action == "degraded"
+    assert st_deg.semantic_skipped is True
+    assert st_deg.semantic_pending_count == 1
+
+    # 2. 锁冲突 skipped_locked 不覆盖已有降级状态
+    with acquire_sync_lock(state_dir, "mount", entry.name) as acquired:
+        assert acquired is True
+        res_locked = run_mount_auto_sync(
+            entry,
+            pull=None,
+            kb_root=kb_root,
+            state_dir=state_dir,
+            embedding_available=False,
+        )
+    assert res_locked.ok is True
+    assert res_locked.action == "skipped_locked"
+    st_after_lock = load_git_sync_state(state_dir).mounts["peer-kb"]
+    assert st_after_lock.last_action == "degraded"
+    assert st_after_lock.semantic_pending_count == 1
+
+    # 3. execute_mount_sync 抛前置异常 -> 记录 error，但保留既有 semantic_pending_count 不清零
+    def _boom(*_a, **_kw):
+        raise RuntimeError("transient io failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(gs_consumer, "execute_mount_sync", _boom)
+        res_err = run_mount_auto_sync(
+            entry,
+            pull=None,
+            kb_root=kb_root,
+            state_dir=state_dir,
+            embedding_available=False,
+        )
+    assert res_err.ok is False
+    assert res_err.action == "error"
+    st_after_err = load_git_sync_state(state_dir).mounts["peer-kb"]
+    assert st_after_err.last_ok is False
+    assert st_after_err.last_action == "error"
+    assert st_after_err.semantic_skipped is True
+    assert st_after_err.semantic_pending_count == 1
+
+    # 4. 后端恢复可用后再次同步 -> 自动补建待补项，收敛为 synced / pending=0
+    bm25 = BM25Index(index_dir=cfg.zk_dir)
+    fake_store = MagicMock()
+    fake_store.add_or_update_note.return_value = True
+    fake_engine = MagicMock()
+    fake_engine.bm25_index = bm25
+    fake_engine.vector_store = fake_store
+
+    res_ok = run_mount_auto_sync(
+        entry,
+        pull=None,
+        kb_root=kb_root,
+        state_dir=state_dir,
+        cached_engine=fake_engine,
+        embedding_available=True,
+    )
+    assert res_ok.ok is True
+    assert res_ok.action == "synced"
+    assert res_ok.semantic_skipped is False
+    assert res_ok.semantic_pending_count == 0
+    assert fake_store.add_or_update_note.call_count == 1
+
+    st_ok = load_git_sync_state(state_dir).mounts["peer-kb"]
+    assert st_ok.last_ok is True
+    assert st_ok.last_action == "synced"
+    assert st_ok.semantic_skipped is False
+    assert st_ok.semantic_pending_count == 0

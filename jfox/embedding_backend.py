@@ -926,6 +926,11 @@ def get_backend() -> EmbeddingBackend:
     return _backend
 
 
+def has_loaded_backend() -> bool:
+    """判断进程内全局 EmbeddingBackend 单例是否已完成本地模型加载（只读、零副作用，#755）。"""
+    return _backend is not None and getattr(_backend, "model", None) is not None
+
+
 def reset_backend():
     """重置全局 embedding 后端（用于测试或特殊场景）"""
     global _backend
