@@ -1140,6 +1140,25 @@ def _render_assign_table(payload: dict[str, Any]) -> None:
         _console.print(f"Warning: {warning}")
 
 
+def _snapshot_active_config() -> ZKConfig:
+    """捕获当前 use_kb() 上下文内的配置快照。
+
+    普通库保持 ZKConfig.for_kb(config.base_dir) 语义；只读挂载库保留分离的
+    notes_dir / zk_dir（.mounts/<name>/.zk）、readonly=True 及过滤规则，同时
+    避免把可变全局 config 引用泄漏给 NoteIndex 缓存（#757）。
+    """
+    if config.readonly:
+        return ZKConfig(
+            base_dir=config.base_dir,
+            notes_dir_override=config.notes_dir,
+            zk_dir_override=config.zk_dir,
+            readonly=True,
+            include_patterns=config.include_patterns,
+            exclude_patterns=config.exclude_patterns,
+        )
+    return ZKConfig.for_kb(config.base_dir)
+
+
 @moc_app.command(
     "assign",
     help="基于局部互为近邻与显式双链投票，为单条笔记推荐所属 MOC（只读）。",
@@ -1209,7 +1228,7 @@ def assign_cmd(
 
     try:
         with use_kb(kb):
-            active_config = ZKConfig.for_kb(config.base_dir)
+            active_config = _snapshot_active_config()
             resolved_kb = kb.strip() if kb and kb.strip() else current_kb_name()
             payload = assign_moc_for_note(
                 active_config,
