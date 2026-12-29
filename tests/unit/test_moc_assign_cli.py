@@ -249,3 +249,178 @@ def test_assign_unavailable_exits_0_while_service_error_exits_1() -> None:
     err = json.loads(res_err.output)
     assert err["success"] is False
     assert "corrupt index" in err["error"]
+
+
+def _register_readonly_mount_kb(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    name: str = "ext_ro",
+    include: list[str] | None = None,
+    exclude: list[str] | None = None,
+) -> tuple[Path, Path]:
+    """在隔离配置中注册一个扁平目录布局的只读挂载知识库，返回 (source_dir, kb_root)。"""
+    from jfox.global_config import GlobalConfigManager, KnowledgeBaseEntry
+    from jfox.kb_manager import KnowledgeBaseManager
+
+    cfg_file = tmp_path / "zk_config.json"
+    kb_root = tmp_path / "kbs"
+    source_dir = tmp_path / "ext_source"
+    source_dir.mkdir(parents=True)
+
+    mgr = GlobalConfigManager(config_path=cfg_file)
+    mgr.add_mounted_kb(
+        KnowledgeBaseEntry(
+            name=name,
+            path=str(source_dir),
+            created="2026-12-29",
+            readonly=True,
+            mount_type="dir",
+            mount_include=include or [],
+            mount_exclude=exclude or [],
+        )
+    )
+    kb_mgr = KnowledgeBaseManager()
+    kb_mgr.config_manager = mgr
+
+    monkeypatch.setattr("jfox.global_config.DEFAULT_KB_PATH", kb_root)
+    monkeypatch.setattr("jfox.global_config.get_global_config_manager", lambda: mgr)
+    monkeypatch.setattr("jfox.kb_manager.get_kb_manager", lambda: kb_mgr)
+    return source_dir, kb_root
+
+
+def test_assign_readonly_mount_preserves_cache_config_and_filter_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """只读挂载库调用 moc assign 时须保留 .mounts 缓存路径、过滤规则与独立只读快照（#757）。"""
+    import jfox.config as jfox_config
+
+    source_dir, kb_root = _register_readonly_mount_kb(
+        tmp_path,
+        monkeypatch,
+        name="ext_ro",
+        include=["docs/**"],
+        exclude=["private/**"],
+    )
+    captured_cfg = {}
+
+    def _fake_assign(cfg, **kwargs):
+        captured_cfg["cfg"] = cfg
+        captured_cfg["kb_name"] = kwargs["kb_name"]
+        return _sample_payload("auto_mount")
+
+    with patch("jfox.moc.cli.assign_moc_for_note", side_effect=_fake_assign):
+        res = runner.invoke(moc_app, ["assign", "--note-id", "p0", "--kb", "ext_ro", "--json"])
+
+    assert res.exit_code == 0, res.output
+    cfg = captured_cfg["cfg"]
+    expected_zk = kb_root / ".mounts" / "ext_ro" / ".zk"
+    assert captured_cfg["kb_name"] == "ext_ro"
+    assert cfg is not jfox_config.config
+    assert cfg.readonly is True
+    assert cfg.base_dir == source_dir
+    assert cfg.notes_dir == source_dir
+    assert cfg.zk_dir == expected_zk
+    assert cfg.chroma_dir == expected_zk / "chroma_db"
+    assert cfg.include_patterns == ("docs/**",)
+    assert cfg.exclude_patterns == ("private/**",)
+    # 退出 use_kb 后全局 config 已恢复可写，但快照本身不受污染
+    assert jfox_config.config.readonly is False
+    assert cfg.readonly is True
+
+
+def test_assign_readonly_mount_reaches_fingerprint_mismatch_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """只读挂载库经 CLI 调 assign_moc_for_note 命中模型指纹失配时输出 mount sync 指引（#757）。"""
+    import numpy as np
+
+    from jfox.config import ZKConfig
+    from jfox.index_state import RuntimeModelIdentity, save_index_state
+
+    source_dir, kb_root = _register_readonly_mount_kb(tmp_path, monkeypatch, name="ext_ro")
+
+    # 源仓写入 1 篇 permanent + 1 篇 L1 structure（无 notes/ 子目录，测试扁平布局）
+    (source_dir / "p1.md").write_text(
+        "---\nid: p1\ntitle: Alpha 1\ntype: permanent\ncreated: '2026-12-29T00:00:00'\n"
+        "updated: '2026-12-29T00:00:00'\n---\n\n# Alpha 1\n\nbody\n",
+        encoding="utf-8",
+    )
+    (source_dir / "m_a.md").write_text(
+        "---\nid: m_a\ntitle: MOC Alpha\ntype: structure\nlinks: [p1]\n"
+        "created: '2026-12-29T00:00:00'\nupdated: '2026-12-29T00:00:00'\n---\n\n"
+        "# MOC Alpha\n\n- [[p1|Alpha 1]]\n",
+        encoding="utf-8",
+    )
+
+    # 在 .mounts/ext_ro/.zk/ 写入与运行时不同的模型指纹，源仓不建 .zk
+    cache_zk = kb_root / ".mounts" / "ext_ro" / ".zk"
+    cache_zk.mkdir(parents=True)
+    mount_cfg = ZKConfig(
+        base_dir=source_dir,
+        notes_dir_override=source_dir,
+        zk_dir_override=cache_zk,
+        readonly=True,
+    )
+    assert save_index_state(
+        {
+            "embedding_model": "BAAI/bge-small-zh-v1.5",
+            "embedding_dimension": 4,
+            "adapter_fingerprint": "bge_zh:v1",
+        },
+        cfg=mount_cfg,
+    )
+
+    observed_persist_dirs: list[Path] = []
+
+    class _StubStore:
+        def __init__(self, persist_directory: Path) -> None:
+            observed_persist_dirs.append(Path(persist_directory))
+
+        def get_all_embeddings(self, _note_type: str):
+            return (
+                ["p1"],
+                [{"title": "Alpha 1"}],
+                np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+            )
+
+    runtime_id = RuntimeModelIdentity(
+        model="BAAI/bge-m3",
+        dimension=4,
+        adapter_fingerprint="bge_m3:v1",
+        source="daemon",
+    )
+
+    with (
+        patch("jfox.moc.assign.VectorStore", _StubStore),
+        patch("jfox.embedding_backend.get_backend", return_value=object()),
+        patch(
+            "jfox.embedding_backend.encode_document_with_backend",
+            return_value=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        ),
+        patch(
+            "jfox.embedding_backend.resolve_runtime_identity_from_backend",
+            return_value=runtime_id,
+        ),
+    ):
+        res = runner.invoke(
+            moc_app,
+            [
+                "assign",
+                "--title",
+                "Draft",
+                "--content",
+                "hello",
+                "--kb",
+                "ext_ro",
+                "--json",
+            ],
+        )
+
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert data["success"] is True
+    assert data["decision"] == "unavailable"
+    assert "jfox mount sync --full ext_ro" in data["unavailable_reason"]
+    assert observed_persist_dirs == [cache_zk / "chroma_db"]
+    assert not (source_dir / ".zk").exists()
