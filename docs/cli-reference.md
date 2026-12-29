@@ -1028,6 +1028,32 @@ jfox moc add-member [OPTIONS] MOC_ID NOTE_ID
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 
+## `jfox moc assign`
+
+Recommend target MOC membership for a single permanent note or draft using local mutual-kNN and explicit link voting.
+
+**Usage**:
+
+```text
+jfox moc assign [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `note_id` | `--note-id` | TEXT | no | — | — | no | no |
+| `content_file` | `--content-file` | PATH | no | — | — | no | no |
+| `content` | `--content` | TEXT | no | — | — | no | no |
+| `title` | `--title` | TEXT | no | — | — | no | no |
+| `link_id` | `--link-id` | TEXT | no | — | — | yes | no |
+| `exclude_id` | `--exclude-id` | TEXT | no | — | — | no | no |
+| `k` | `--k` | INTEGER | no | `15` | — | no | no |
+| `link_weight` | `--link-weight` | FLOAT | no | `0.5` | — | no | no |
+| `top` | `--top` | INTEGER | no | `5` | — | no | no |
+| `include_overview` | `--include-overview` | BOOL | no | `false` | — | no | yes |
+| `kb` | `--kb, -k` | TEXT | no | — | — | no | no |
+| `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+
 ## `jfox moc create`
 
 Create a structure note draft from a diagnosed topic cluster.

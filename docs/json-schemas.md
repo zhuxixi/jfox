@@ -160,7 +160,7 @@ else:
 
 ### moc
 
-`moc` 全部命令（`diagnose / create / update / add-member / remove-member`）均带顶层 `success`：成功均为 `success` + 各自业务字段（`diagnose` 含 `coverage{...}, resolution_sweep[](resolution, cluster_count, max_cluster_size, orphan_count, stability_ari), suggest{resolution, k, min_sim_percentile, link_weight, clusters[]}, orphans{...}`；`create` 含 `resolution, k, min_sim_percentile, link_weight, cluster{...}, draft{...}, created`；`update` 含 `updates[], applied`；`add-member/remove-member` 平铺操作结果），失败（含传入已移除的 `--threshold` / `--thresholds` / `--suggest-threshold` 迁移报错）为 `{success: false, error}` + 退出码 1。
+`moc` 全部命令（`diagnose / create / update / assign / add-member / remove-member`）均带顶层 `success`：成功均为 `success` + 各自业务字段（`diagnose` 含 `coverage{...}, resolution_sweep[](resolution, cluster_count, max_cluster_size, orphan_count, stability_ari), suggest{resolution, k, min_sim_percentile, link_weight, clusters[]}, orphans{...}`；`create` 含 `resolution, k, min_sim_percentile, link_weight, cluster{...}, draft{...}, created`；`update` 含 `updates[], applied`；`assign` 含 `kb, mode, target{...}, decision, unavailable_reason, recommended_moc{...}|null, margin, candidates[], params{...}, stats{...}, warnings[]`；`add-member/remove-member` 平铺操作结果），失败（含传入已移除的 `--threshold` / `--thresholds` / `--suggest-threshold` 迁移报错）为 `{success: false, error}` + 退出码 1。其中 `moc assign` 的 `decision` 取值 `auto_mount` / `suggest` / `none` / `unavailable`；信号缺失（向量库为空、daemon 不可用、维度或模型指纹失配）时返回 `success:true, decision:"unavailable"` 与非空 `unavailable_reason` 且退出码 0（与 `similarity check` 一致，调用方按 fail-closed 跳过自动挂载）；仅参数非法、文件不可读、目标笔记不存在/已归档/非 permanent 或向量损坏时输出 `{success:false, error}` 并退出码 1。
 
 ### similarity
 

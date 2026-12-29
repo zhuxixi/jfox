@@ -12,10 +12,11 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from ..config import ZKConfig, config, use_kb
+from ..config import ZKConfig, config, current_kb_name, use_kb
 from ..models import Note, NoteType
 from ..note_index import NoteIndex, get_note_index
 from . import (
+    DEFAULT_ASSIGN_TOP,
     DEFAULT_K,
     DEFAULT_LINK_WEIGHT,
     DEFAULT_MAX_SIZE,
@@ -36,6 +37,13 @@ def diagnose_moc_density(*args: Any, **kwargs: Any) -> Any:
     from .cluster import diagnose_moc_density as diagnose
 
     return diagnose(*args, **kwargs)
+
+
+def assign_moc_for_note(*args: Any, **kwargs: Any) -> Any:
+    """按需加载单条 MOC 归属推荐服务，避免根命令启动时引入重依赖。"""
+    from .assign import assign_moc_for_note as _assign
+
+    return _assign(*args, **kwargs)
 
 
 def write_moc(*args: Any, **kwargs: Any) -> Any:
@@ -1085,3 +1093,141 @@ def diagnose_cmd(
         _json_console.print(json.dumps(payload, ensure_ascii=False, indent=2), soft_wrap=True)
     else:
         _render_table(report, top)
+
+
+def _render_assign_table(payload: dict[str, Any]) -> None:
+    """以简洁可读的表格展示单条笔记 MOC 归属推荐结果。"""
+    target = payload["target"]
+    target_label = target.get("title") or target.get("note_id") or "(untitled)"
+    _console.print(f"KB: {payload['kb']}  mode: {payload['mode']}  target: {target_label}")
+    _console.print(f"Decision: {payload['decision']}  margin: {payload['margin']:.4f}")
+    if payload.get("unavailable_reason"):
+        _console.print(f"Reason: {payload['unavailable_reason']}")
+    recommended = payload.get("recommended_moc")
+    if recommended is not None:
+        _console.print(
+            f"Recommended: {recommended['title']} ({recommended['moc_id']}) "
+            f"score={recommended['score']:.3f} support={recommended['support_count']}"
+        )
+
+    candidates = payload.get("candidates", [])
+    if candidates:
+        table = Table(show_header=True, box=None)
+        for col in ("moc_id", "title", "score", "covered", "sem", "link", "support", "members"):
+            table.add_column(col)
+        for item in candidates:
+            table.add_row(
+                str(item["moc_id"]),
+                str(item["title"]),
+                f"{item['score']:.3f}",
+                f"{item['covered_share']:.3f}",
+                f"{item['semantic_vote']:.3f}",
+                f"{item['link_vote']:.3f}",
+                str(item["support_count"]),
+                str(item["member_count"]),
+            )
+        _console.print(table)
+    else:
+        _console.print("Candidates: (none)")
+
+    stats = payload.get("stats", {})
+    if stats.get("already_in_mocs"):
+        _console.print(f"Already in MOC(s): {', '.join(stats['already_in_mocs'])}")
+    if stats.get("excluded_overview_mocs"):
+        names = ", ".join(item["title"] for item in stats["excluded_overview_mocs"])
+        _console.print(f"Excluded L0 overview MOC(s): {names}")
+    for warning in payload.get("warnings", []):
+        _console.print(f"Warning: {warning}")
+
+
+@moc_app.command(
+    "assign",
+    help="基于局部互为近邻与显式双链投票，为单条笔记推荐所属 MOC（只读）。",
+)
+def assign_cmd(
+    note_id: Optional[str] = typer.Option(
+        None, "--note-id", help="已有活跃永久笔记 ID（复用已存向量与显式 links）"
+    ),
+    content_file: Optional[Path] = typer.Option(
+        None, "--content-file", help="草稿正文文件路径（与 --note-id / --content 互斥）"
+    ),
+    content: Optional[str] = typer.Option(
+        None, "--content", help="草稿正文文本（与 --note-id / --content-file 互斥）"
+    ),
+    title: Optional[str] = typer.Option(None, "--title", help="草稿标题（草稿模式建议提供）"),
+    link_id: Optional[list[str]] = typer.Option(
+        None, "--link-id", help="草稿模式追加显式永久笔记 ID（可重复）"
+    ),
+    exclude_id: Optional[str] = typer.Option(
+        None, "--exclude-id", help="草稿模式需从语料与 MOC 中排除的笔记 ID"
+    ),
+    k: int = typer.Option(DEFAULT_K, "--k", help="局部互为近邻数"),
+    link_weight: float = typer.Option(
+        DEFAULT_LINK_WEIGHT,
+        "--link-weight",
+        help="活跃 permanent 显式链接融合权重（0 表示仅用纯语义 mKNN）",
+    ),
+    top: int = typer.Option(DEFAULT_ASSIGN_TOP, "--top", help="最多返回候选 MOC 条数"),
+    include_overview: bool = typer.Option(
+        False, "--include-overview", help="是否将 L0 总览 MOC 纳入候选（默认排除）"
+    ),
+    kb: Optional[str] = typer.Option(None, "--kb", "-k", help="目标知识库名称"),
+    output_format: str = typer.Option("table", "--format", "-f", help="输出格式: table, json"),
+    json_output: bool = typer.Option(
+        False, "--json", help="JSON 输出（快捷方式，等同于 --format json）"
+    ),
+) -> None:
+    """为单条永久笔记（已有 ID 或草稿正文）推荐所属 MOC。"""
+    if json_output:
+        output_format = "json"
+    if output_format not in {"table", "json"}:
+        _fail("format must be table or json", output_format)
+
+    provided_inputs = sum(value is not None for value in (note_id, content_file, content))
+    if provided_inputs != 1:
+        _fail("exactly one of --note-id / --content-file / --content is required", output_format)
+    if note_id is not None and (title is not None or link_id or exclude_id is not None):
+        _fail(
+            "--title, --link-id, and --exclude-id cannot be combined with --note-id",
+            output_format,
+        )
+    if k < 1:
+        _fail("k must be at least 1", output_format)
+    if not math.isfinite(link_weight) or link_weight < 0:
+        _fail("link_weight must be non-negative", output_format)
+    if top < 1:
+        _fail("top must be at least 1", output_format)
+
+    draft_text = ""
+    if content_file is not None:
+        try:
+            draft_text = content_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            _fail(f"cannot read content file: {exc}", output_format)
+    elif content is not None:
+        draft_text = content
+
+    try:
+        with use_kb(kb):
+            active_config = ZKConfig.for_kb(config.base_dir)
+            resolved_kb = kb.strip() if kb and kb.strip() else current_kb_name()
+            payload = assign_moc_for_note(
+                active_config,
+                note_id=note_id,
+                title=title or "",
+                content=draft_text,
+                link_ids=link_id or (),
+                exclude_id=exclude_id,
+                k=k,
+                link_weight=link_weight,
+                top=top,
+                include_overview=include_overview,
+                kb_name=resolved_kb,
+            )
+    except (MocDiagnoseError, ValueError, OSError) as exc:
+        _fail(str(exc), output_format)
+
+    if output_format == "json":
+        _json_console.print(json.dumps(payload, ensure_ascii=False, indent=2), soft_wrap=True)
+    else:
+        _render_assign_table(payload)

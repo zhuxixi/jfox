@@ -13,6 +13,7 @@ def test_session_skill_docs_describe_moc_ownership():
     for path in SESSION_SKILLS:
         text = path.read_text(encoding="utf-8")
         assert "type: structure" in text
+        assert "jfox moc assign" in text
         assert "jfox moc add-member" in text
         assert "每条新笔记" in text or "each new note" in text
         assert "失败" in text or "retry" in text.lower()
@@ -20,6 +21,7 @@ def test_session_skill_docs_describe_moc_ownership():
 
 def test_moc_skill_doc_describes_member_commands():
     text = MOC_SKILL.read_text(encoding="utf-8")
+    assert "jfox moc assign" in text
     assert "jfox moc add-member" in text
     assert "jfox moc remove-member" in text
     assert "moc update" in text

@@ -119,6 +119,8 @@ commands:
     description: "Diagnose and maintain Map of Content structure notes."
   "jfox moc add-member":
     description: "Add a single member note to an existing MOC, updating its body, links, and backlinks."
+  "jfox moc assign":
+    description: "Recommend target MOC membership for a single permanent note or draft using local mutual-kNN and explicit link voting."
   "jfox moc create":
     description: "Create a structure note draft from a diagnosed topic cluster."
   "jfox moc diagnose":
