@@ -2,6 +2,24 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
+## [1.27.0] - 2026-12-29
+
+### Features
+
+- **eval**: add model radar discovery, lightweight admission filter, and evaluation ledger (#720) (#756)
+- **moc**: add jfox moc assign for local mKNN and explicit-link MOC routing (#751) (#752)
+- **eval**: add jfox eval bench with isolated workers, BM25 blindspot attribution, and decision gate (#719) (#750)
+
+### Fixes
+
+- **moc**: preserve readonly mount config in moc assign and sync CLAUDE.md (#757) (#758)
+
+### Changes
+
+- **skill**: integrate mKNN + link-weight MOC algorithm tiers in jfox-split (#748) (#749)
+
+[1.27.0]: https://github.com/zhuxixi/jfox/compare/v1.26.1...v1.27.0
+
 ## [1.26.1] - 2026-12-27
 
 ### Features
