@@ -243,3 +243,505 @@ def bench_cmd(
 
     if report.exit_code != 0:
         raise typer.Exit(report.exit_code)
+
+
+@eval_app.command(
+    "radar-discover",
+    help="从多源发现候选 embedding 模型，执行零权重准入过滤并与历史账本去重。",
+)
+def radar_discover_cmd(
+    config: Optional[Path] = typer.Option(
+        None,
+        "--config",
+        "-c",
+        help="模型雷达 YAML/JSON 配置文件路径（未传则使用内置默认配置）",
+    ),
+    manual: Optional[List[str]] = typer.Option(
+        None,
+        "--manual",
+        "-m",
+        help="手工追加候选模型 ID（支持逗号分隔或重复传入）",
+    ),
+    manual_file: Optional[Path] = typer.Option(
+        None,
+        "--manual-file",
+        help="本地手工候选清单文件路径（支持 .txt / .yaml / .json）",
+    ),
+    hardware_profile: str = typer.Option(
+        "gpu",
+        "--hardware-profile",
+        help="目标硬件档位准入上限：gpu / cpu_8c / cpu_4c",
+    ),
+    golden: Optional[Path] = typer.Option(
+        None,
+        "--golden",
+        "-g",
+        help="冻结黄金标注集 YAML 路径（用于自动计算 snapshot_hash）",
+    ),
+    corpus: Optional[Path] = typer.Option(
+        None,
+        "--corpus",
+        help="冻结语料目录（覆盖 golden_set.yaml 的 corpus.path）",
+    ),
+    snapshot_hash: Optional[str] = typer.Option(
+        None,
+        "--snapshot-hash",
+        help="显式指定快照哈希（优先于 --golden 自动计算）",
+    ),
+    ledger: Optional[Path] = typer.Option(
+        None,
+        "--ledger",
+        help="评测历史账本路径（默认 ~/.jfox-eval/model_radar_ledger.json）",
+    ),
+    offline: bool = typer.Option(
+        False,
+        "--offline",
+        help="严格离线模式：跳过外部网络源，仅处理本地源与手工清单",
+    ),
+    allow_remote_code: Optional[bool] = typer.Option(
+        None,
+        "--allow-remote-code/--no-allow-remote-code",
+        help="覆盖配置中的远程代码安全开关（默认禁止 trust_remote_code）",
+    ),
+    allow_unlisted_license: Optional[bool] = typer.Option(
+        None,
+        "--allow-unlisted-license/--no-allow-unlisted-license",
+        help="覆盖配置中的非白名单协议放行开关（默认过滤无协议与非标准许可）",
+    ),
+    timeout_seconds: Optional[float] = typer.Option(
+        None,
+        "--timeout-seconds",
+        help="覆盖外部元数据单次 HTTP 请求超时秒数",
+    ),
+    export_model_meta: Optional[Path] = typer.Option(
+        None,
+        "--export-model-meta",
+        help="将待测候选元数据导出为兼容 `eval bench --model-meta` 的 JSON 文件",
+    ),
+    save_ledger: bool = typer.Option(
+        False,
+        "--save-ledger",
+        help="将本轮发现与准入过滤记录原子写入历史账本（默认只读账本）",
+    ),
+    output_format: str = typer.Option(
+        "markdown",
+        "--format",
+        "-f",
+        help="输出格式：markdown / json",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="JSON 输出快捷方式（等价于 --format json）",
+    ),
+    output: Optional[Path] = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="将发现报告原子写入指定文件路径",
+    ),
+) -> None:
+    """运行模型雷达发现、轻量元数据准入过滤与历史账本防重测。"""
+    fmt = "json" if json_output else output_format.strip().lower()
+    if fmt not in ("markdown", "json"):
+        _fail(f"不支持的输出格式 {output_format!r}，仅允许: markdown, json", fmt)
+
+    try:
+        from .radar import (
+            build_bench_model_meta,
+            format_radar_markdown,
+            radar_report_to_dict,
+            run_radar_discover,
+        )
+
+        report = run_radar_discover(
+            config_path=config,
+            manual_models=tuple(manual or ()),
+            manual_file=manual_file,
+            hardware_profile=hardware_profile,
+            golden_path=golden,
+            corpus_dir=corpus,
+            snapshot_hash=snapshot_hash,
+            ledger_path=ledger,
+            offline=offline,
+            allow_remote_code=allow_remote_code,
+            allow_unlisted_license=allow_unlisted_license,
+            timeout_seconds=timeout_seconds,
+            save_ledger=save_ledger,
+        )
+
+        if export_model_meta is not None:
+            meta_json = json.dumps(
+                build_bench_model_meta(report.candidates),
+                ensure_ascii=False,
+                indent=2,
+                allow_nan=False,
+            )
+            _atomic_write_text(export_model_meta, meta_json + "\n")
+
+        if fmt == "json":
+            rendered = json.dumps(
+                radar_report_to_dict(report),
+                ensure_ascii=False,
+                indent=2,
+                allow_nan=False,
+            )
+        else:
+            rendered = format_radar_markdown(report)
+
+        if output is not None:
+            _atomic_write_text(output, rendered.rstrip("\n") + "\n")
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _fail(str(exc), fmt)
+
+    if fmt == "json":
+        _json_console.print(rendered, soft_wrap=True)
+    else:
+        print(rendered, end="")
+
+
+radar_ledger_app = typer.Typer(
+    name="radar-ledger",
+    help="查看、回写与维护模型雷达评测历史账本",
+    no_args_is_help=True,
+)
+
+
+@radar_ledger_app.callback()
+def _radar_ledger_callback() -> None:
+    """模型雷达评测历史账本管理子命令组。"""
+
+
+@radar_ledger_app.command("list", help="列出评测历史账本中的评测记录与人工处置状态。")
+def radar_ledger_list_cmd(
+    ledger: Optional[Path] = typer.Option(
+        None,
+        "--ledger",
+        help="评测历史账本路径（默认 ~/.jfox-eval/model_radar_ledger.json）",
+    ),
+    hardware_profile: Optional[str] = typer.Option(
+        None,
+        "--hardware-profile",
+        help="按硬件档位过滤：gpu / cpu_8c / cpu_4c",
+    ),
+    verdict: Optional[str] = typer.Option(
+        None,
+        "--verdict",
+        help="按评测 verdict 过滤（如 recommend_switch / keep_current）",
+    ),
+    model: Optional[str] = typer.Option(
+        None,
+        "--model",
+        help="按精确 model_id 过滤",
+    ),
+    include_decisions: bool = typer.Option(
+        True,
+        "--include-decisions/--no-include-decisions",
+        help="是否在输出中包含人工处置记录",
+    ),
+    output_format: str = typer.Option(
+        "markdown",
+        "--format",
+        "-f",
+        help="输出格式：markdown / json",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="JSON 输出快捷方式（等价于 --format json）",
+    ),
+) -> None:
+    """只读查看评测历史账本。"""
+    fmt = "json" if json_output else output_format.strip().lower()
+    if fmt not in ("markdown", "json"):
+        _fail(f"不支持的输出格式 {output_format!r}，仅允许: markdown, json", fmt)
+
+    try:
+        from .bench_models import normalize_hardware_profile
+        from .radar_ledger import default_ledger_path, load_ledger
+
+        hw_filter = (
+            normalize_hardware_profile(hardware_profile) if hardware_profile is not None else None
+        )
+        verdict_filter = (
+            verdict.strip().lower() if isinstance(verdict, str) and verdict.strip() else None
+        )
+        model_filter = model.strip() if isinstance(model, str) and model.strip() else None
+
+        target = Path(ledger).expanduser() if ledger is not None else default_ledger_path()
+        data = load_ledger(target)
+
+        entries = [
+            e
+            for e in data.entries.values()
+            if (hw_filter is None or e.hardware_profile == hw_filter)
+            and (verdict_filter is None or (e.verdict or "").lower() == verdict_filter)
+            and (model_filter is None or e.model_id == model_filter)
+        ]
+        entries.sort(key=lambda e: (e.updated_at or "", e.model_id), reverse=True)
+
+        decisions = []
+        if include_decisions:
+            decisions = [
+                d
+                for d in data.human_decisions.values()
+                if (hw_filter is None or d.hardware_profile in ("*", hw_filter))
+                and (model_filter is None or d.model_id == model_filter)
+            ]
+            decisions.sort(key=lambda d: (d.decided_at or "", d.model_id), reverse=True)
+
+        if fmt == "json":
+            payload = {
+                "success": True,
+                "schema_version": data.schema_version,
+                "ledger_path": str(target),
+                "updated_at": data.updated_at,
+                "entries_count": len(entries),
+                "human_decisions_count": len(decisions),
+                "entries": [e.to_dict() for e in entries],
+                "human_decisions": [d.to_dict() for d in decisions],
+            }
+            _json_console.print(
+                json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False),
+                soft_wrap=True,
+            )
+            return
+
+        lines = [
+            "# JFox 模型雷达评测历史账本",
+            "",
+            f"- **账本路径**：`{target}`",
+            f"- **记录数**：评测记录 `{len(entries)}` 条，人工处置 `{len(decisions)}` 条",
+            "",
+        ]
+        if entries:
+            lines.extend(
+                [
+                    "## 评测与发现记录",
+                    "",
+                    "| 模型 | Revision | 硬件 | 快照 | 准入 | Verdict | Issue |",
+                    "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+                ]
+            )
+            for e in entries:
+                issue_str = f"#{e.issue_number}" if e.issue_number else "-"
+                lines.append(
+                    f"| `{e.model_id}` | `{e.revision_sha[:12]}` | `{e.hardware_profile}` "
+                    f"| `{e.snapshot_hash[:12]}` | `{e.admission_status or '-'}` "
+                    f"| `{e.verdict or '-'}` | {issue_str} |"
+                )
+            lines.append("")
+        if decisions:
+            lines.extend(
+                [
+                    "## 人工处置记录",
+                    "",
+                    "| 模型 | Revision | 硬件范围 | 处置 | 原因 | Issue |",
+                    "| :--- | :--- | :--- | :--- | :--- | :--- |",
+                ]
+            )
+            for d in decisions:
+                issue_str = f"#{d.issue_number}" if d.issue_number else "-"
+                lines.append(
+                    f"| `{d.model_id}` | `{d.revision_sha[:12]}` | `{d.hardware_profile}` "
+                    f"| `{d.decision}` | {d.reason or '-'} | {issue_str} |"
+                )
+            lines.append("")
+        print("\n".join(lines).rstrip() + "\n", end="")
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _fail(str(exc), fmt)
+
+
+@radar_ledger_app.command(
+    "record",
+    help="将 `jfox eval bench --json` 报告原子回写到评测历史账本。",
+)
+def radar_ledger_record_cmd(
+    bench_report: Path = typer.Option(
+        ...,
+        "--bench-report",
+        "-b",
+        help="`jfox eval bench --json` 产出的报告 JSON 文件路径",
+    ),
+    ledger: Optional[Path] = typer.Option(
+        None,
+        "--ledger",
+        help="评测历史账本路径（默认 ~/.jfox-eval/model_radar_ledger.json）",
+    ),
+    issue_number: Optional[int] = typer.Option(
+        None,
+        "--issue-number",
+        help="关联的 GitHub 提案 Issue 编号（可选）",
+    ),
+    issue_url: Optional[str] = typer.Option(
+        None,
+        "--issue-url",
+        help="关联的 GitHub 提案 Issue 链接（可选）",
+    ),
+    report_path: Optional[str] = typer.Option(
+        None,
+        "--report-path",
+        help="归档完整评测报告路径（可选，默认取 --bench-report 路径）",
+    ),
+    include_baseline: bool = typer.Option(
+        False,
+        "--include-baseline",
+        help="多模型报告中同时回写基线模型记录（默认仅回写非基线候选）",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="以 JSON 格式输出回写结果",
+    ),
+) -> None:
+    """将一次 `eval bench` 结果原子写入历史账本。"""
+    fmt = "json" if json_output else "text"
+    try:
+        from .radar_ledger import (
+            default_ledger_path,
+            record_bench_report_into_ledger,
+            update_ledger,
+        )
+
+        if not bench_report.is_file():
+            raise ValueError(f"bench 报告文件不存在: {bench_report}")
+        try:
+            payload = json.loads(bench_report.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"无法读取或解析 bench 报告 {bench_report}: {exc}") from exc
+
+        target = Path(ledger).expanduser() if ledger is not None else default_ledger_path()
+        eff_report_path = report_path if report_path is not None else str(bench_report)
+        _, recorded = update_ledger(
+            target,
+            lambda cur: record_bench_report_into_ledger(
+                cur,
+                payload,
+                issue_number=issue_number,
+                issue_url=issue_url,
+                report_path=eff_report_path,
+                include_baseline=include_baseline,
+            ),
+        )
+        if fmt == "json":
+            _json_console.print(
+                json.dumps(
+                    {
+                        "success": True,
+                        "ledger_path": str(target),
+                        "recorded_count": len(recorded),
+                        "recorded": [e.to_dict() for e in recorded],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                    allow_nan=False,
+                ),
+                soft_wrap=True,
+            )
+        else:
+            _console.print(f"已向账本 {target} 原子写入 {len(recorded)} 条评测记录。")
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _fail(str(exc), "json" if json_output else "text")
+
+
+@radar_ledger_app.command(
+    "decide",
+    help="记录或清除模型的人工处置状态（rejected_by_human / wontfix / approved / clear）。",
+)
+def radar_ledger_decide_cmd(
+    model: str = typer.Option(..., "--model", "-m", help="目标模型 ID"),
+    revision: str = typer.Option(..., "--revision", "-r", help="目标模型 revision SHA"),
+    decision: str = typer.Option(
+        ...,
+        "--decision",
+        "-d",
+        help="处置状态：rejected_by_human / wontfix / approved / clear",
+    ),
+    hardware_profile: str = typer.Option(
+        "*",
+        "--hardware-profile",
+        help="生效硬件档位范围：*（全部）/ gpu / cpu_8c / cpu_4c",
+    ),
+    reason: Optional[str] = typer.Option(
+        None,
+        "--reason",
+        help="人工处置理由说明（可选）",
+    ),
+    issue_number: Optional[int] = typer.Option(
+        None,
+        "--issue-number",
+        help="关联 GitHub Issue 编号（可选）",
+    ),
+    decided_by: Optional[str] = typer.Option(
+        None,
+        "--decided-by",
+        help="决策人标识（可选）",
+    ),
+    ledger: Optional[Path] = typer.Option(
+        None,
+        "--ledger",
+        help="评测历史账本路径（默认 ~/.jfox-eval/model_radar_ledger.json）",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="以 JSON 格式输出结果",
+    ),
+) -> None:
+    """持久化或清除某模型在特定 revision 下的人工处置状态。"""
+    fmt = "json" if json_output else "text"
+    try:
+        from .radar_ledger import default_ledger_path, record_human_decision, update_ledger
+
+        target = Path(ledger).expanduser() if ledger is not None else default_ledger_path()
+        _, saved = update_ledger(
+            target,
+            lambda cur: record_human_decision(
+                cur,
+                model_id=model,
+                revision_sha=revision,
+                decision=decision,
+                hardware_profile=hardware_profile,
+                reason=reason,
+                issue_number=issue_number,
+                decided_by=decided_by,
+            ),
+        )
+        if fmt == "json":
+            _json_console.print(
+                json.dumps(
+                    {
+                        "success": True,
+                        "ledger_path": str(target),
+                        "action": "cleared" if saved is None else "recorded",
+                        "decision": saved.to_dict() if saved is not None else None,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                    allow_nan=False,
+                ),
+                soft_wrap=True,
+            )
+        else:
+            if saved is None:
+                _console.print(
+                    f"已清除 {model} (rev={revision}, hw={hardware_profile}) 的人工处置记录。"
+                )
+            else:
+                _console.print(
+                    f"已记录 {saved.model_id} (rev={saved.revision_sha}, hw={saved.hardware_profile}) "
+                    f"人工处置为 {saved.decision}。"
+                )
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _fail(str(exc), "json" if json_output else "text")
+
+
+eval_app.add_typer(radar_ledger_app, name="radar-ledger")

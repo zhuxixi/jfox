@@ -222,14 +222,14 @@ def _read_json_dict(path: Path, *, model_name: str, required: bool) -> Optional[
     return data
 
 
-def _validate_config_compatibility(
+def validate_config_compatibility(
     model_name: str,
     config_data: Mapping[str, Any],
     *,
     installed_model_types: Optional[Set[str]],
     allow_remote_code: bool,
 ) -> None:
-    """基于 config.json 校验模型架构兼容性与远程代码安全边界。"""
+    """基于 config.json 校验模型架构兼容性与远程代码安全边界（#717 / #720 复用）。"""
     model_type = config_data.get("model_type")
     auto_map = config_data.get("auto_map")
     has_auto_map = isinstance(auto_map, dict) and len(auto_map) > 0
@@ -261,6 +261,10 @@ def _validate_config_compatibility(
             "（确认可信后可执行 `jfox config set embedding_allow_remote_code true` 或设置 "
             "JFOX_EMBED_TRUST_REMOTE_CODE=1 启用）",
         )
+
+
+# 向后兼容私有别名
+_validate_config_compatibility = validate_config_compatibility
 
 
 def _has_non_empty_prompt(prompts: Mapping[str, Any], key: str) -> bool:
