@@ -329,7 +329,13 @@ def evaluate_candidate_admission(
     if model_id in exclude_models:
         return _filtered("excluded_by_config", f"模型 {model_id!r} 位于配置 exclude_models 清单中")
 
-    # 2. 门控检查
+    # 2. 门控与鉴权失败检查（优先于协议校验，避免无效 HF_TOKEN 导致的 401 误报 missing_license）
+    if candidate.config_error == "auth_failed":
+        detail = candidate.config_error_detail or (
+            f"访问 {model_id!r} 返回 HTTP 401，请检查 HF_TOKEN 是否失效或过期"
+        )
+        return _filtered("auth_failed", detail, retryable=True)
+
     if gated_flag:
         detail = (
             candidate.config_error_detail
@@ -395,6 +401,8 @@ def evaluate_candidate_admission(
     if candidate.config_error:
         err = candidate.config_error
         detail = candidate.config_error_detail or f"config.json 预检失败 ({err})"
+        if err == "auth_failed":
+            return _filtered("auth_failed", detail, retryable=True)
         if err == "config_fetch_failed":
             return _filtered("config_fetch_failed", detail, retryable=True)
         if err == "metadata_unavailable_offline":

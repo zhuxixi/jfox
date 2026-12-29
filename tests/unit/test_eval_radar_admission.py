@@ -613,3 +613,81 @@ class TestSourcesAndDegradation:
         )
         assert report2.filtered[0].filter_reason == "metadata_unavailable_offline"
         assert report2.filtered[0].retryable is True
+
+    def test_token_401_classified_as_retryable_auth_failed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HF_TOKEN", "hf_expired_token_123")
+
+        def fake_http(
+            url: str, headers: Mapping[str, str], timeout: float, max_bytes: int
+        ) -> Tuple[int, bytes]:
+            if "/api/models/Org/expired-token-target" in url:
+                return 401, b"Invalid credentials"
+            if "/api/models/Org/real-forbidden-target" in url:
+                return 403, b"Forbidden gated repo"
+            return 404, b"not found"
+
+        cfg = RadarConfig(
+            hf_hub=HFHubSourceConfig(enabled=False),
+            manual_models=(
+                ManualCandidateSpec(model_id="Org/expired-token-target"),
+                ManualCandidateSpec(model_id="Org/real-forbidden-target"),
+            ),
+        )
+        report = run_radar_discover(
+            config=cfg,
+            hardware_profile="gpu",
+            snapshot_hash="snap_auth",
+            ledger_path=tmp_path / "ledger.json",
+            offline=False,
+            http_get=fake_http,
+            installed_model_types={"bert"},
+            use_detected_model_types=False,
+        )
+        by_id = {f.model_id: f for f in report.filtered}
+        assert by_id["Org/expired-token-target"].filter_reason == "auth_failed"
+        assert by_id["Org/expired-token-target"].retryable is True
+        assert by_id["Org/expired-token-target"].gated is False
+        assert by_id["Org/real-forbidden-target"].filter_reason == "gated_model"
+        assert by_id["Org/real-forbidden-target"].retryable is False
+        assert any("auth_failed" in w for w in report.warnings)
+
+    def test_cross_origin_redirect_strips_authorization_and_rejects_bad_scheme(self) -> None:
+        from urllib.error import URLError
+        from urllib.request import Request
+
+        from jfox.eval.radar_sources import _CrossOriginSafeRedirectHandler
+
+        handler = _CrossOriginSafeRedirectHandler()
+        orig = Request(
+            "https://huggingface.co/Org/m/resolve/main/config.json",
+            headers={"Authorization": "Bearer secret-tok", "Accept": "application/json"},
+        )
+
+        # 同源重定向保留 Authorization
+        same_origin = handler.redirect_request(
+            orig, None, 302, "Found", {}, "https://huggingface.co/other/path/config.json"
+        )
+        assert same_origin is not None
+        assert same_origin.get_header("Authorization") == "Bearer secret-tok"
+
+        # 跨主机重定向自动剥离 Authorization，但保留普通 Accept 头
+        cross_origin = handler.redirect_request(
+            orig, None, 302, "Found", {}, "https://cdn-lfs.other-host.example/config.json"
+        )
+        assert cross_origin is not None
+        assert cross_origin.get_header("Authorization") is None
+        assert cross_origin.get_header("Accept") == "application/json"
+
+        # 非 http/https 协议重定向直接拒绝
+        with pytest.raises(URLError, match="非法协议"):
+            handler.redirect_request(orig, None, 302, "Found", {}, "file:///etc/passwd")
+
+    def test_conftest_isolates_model_radar_ledger_env(self) -> None:
+        import os
+
+        env_ledger = os.environ.get("JFOX_MODEL_RADAR_LEDGER", "")
+        assert env_ledger
+        assert ".jfox-eval" not in env_ledger
+        assert "model_radar_ledger_test.json" in env_ledger

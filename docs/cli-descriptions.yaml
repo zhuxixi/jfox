@@ -89,6 +89,8 @@ commands:
     description: "List recorded model radar evaluations and human disposition decisions from the persistent ledger."
   "jfox eval radar-ledger record":
     description: "Atomically record results from a jfox eval bench JSON report into the model radar evaluation ledger."
+  "jfox eval radar-run":
+    description: "Run the headless monthly model radar pipeline: discover, benchmark in isolation, archive reports, update the ledger, and submit idempotent GitHub upgrade proposals."
   "jfox fragments":
     description: "Inspect historical session fragments (read-only after capture retirement)."
   "jfox fragments list":

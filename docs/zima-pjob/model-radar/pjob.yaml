@@ -1,0 +1,32 @@
+apiVersion: zima.io/v1
+kind: PJob
+metadata:
+  code: jfox-model-radar-monthly
+  name: "JFox Monthly Embedding Model Radar"
+  description: "Monthly headless embedding model discovery, isolated benchmarking, ledger recording, and idempotent GitHub proposal submission."
+spec:
+  agent: jfox-model-radar-agent
+  workflow: jfox-model-radar-workflow
+  execution:
+    # Single-run hard upper bound (seconds); adjust if benchmarking > 5 candidates
+    timeout: 7200
+    workDir: "/path/to/jfox"
+    retries: 0
+  overrides:
+    envVars:
+      # Pin the dedicated test GPU (avoid touching production inference GPU)
+      CUDA_VISIBLE_DEVICES: "0"
+      # Optional HuggingFace mirror for mainland China networks
+      HF_ENDPOINT: "https://hf-mirror.com"
+      # Isolate monthly radar state from ~/.zettelkasten
+      JFOX_MODEL_RADAR_LEDGER: "/var/lib/jfox-eval/model_radar_ledger.json"
+    variableValues:
+      hardware_profile: "gpu"
+      golden_path: "/var/lib/jfox-eval/golden_set.yaml"
+      archive_root: "/var/lib/jfox-eval/reports"
+      target_repo: "zhuxixi/jfox"
+      max_candidates: "5"
+      dry_run: "false"
+  output:
+    saveTo: "/var/lib/jfox-eval/logs/pjob-{{timestamp}}.log"
+    format: raw

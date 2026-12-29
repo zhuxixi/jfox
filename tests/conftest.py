@@ -54,6 +54,8 @@ os.environ["JFOX_CLAUDE_PROJECTS_DIR"] = str(_TEST_ROOT / "claude_projects_test"
 os.environ["JFOX_PROMPT_SPOOL_DIR"] = str(_TEST_ROOT / "prompt_spool_test")
 # 隔离真实 git-sync 状态与锁目录（#702）：防测试读写开发机真实 ~/.jfox-git-sync/。
 os.environ["JFOX_GIT_SYNC_DIR"] = str(_TEST_ROOT / "git_sync_test")
+# 隔离真实模型雷达评测历史账本（#720 / #721）：防测试读写开发机真实 ~/.jfox-eval/model_radar_ledger.json。
+os.environ["JFOX_MODEL_RADAR_LEDGER"] = str(_TEST_ROOT / "model_radar_ledger_test.json")
 
 import pytest
 

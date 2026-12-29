@@ -1,0 +1,13 @@
+apiVersion: zima.io/v1
+kind: Agent
+metadata:
+  code: jfox-model-radar-agent
+  name: "JFox Model Radar Runner Agent"
+  description: "Minimal agent definition used by jfox-model-radar-monthly PJob."
+spec:
+  # Supported Zima agent types: kimi / claude / pi / agy
+  type: pi
+  parameters:
+    tools:
+      - bash
+      - read
