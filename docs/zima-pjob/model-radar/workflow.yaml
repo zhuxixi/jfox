@@ -1,0 +1,59 @@
+apiVersion: zima.io/v1
+kind: Workflow
+metadata:
+  code: jfox-model-radar-workflow
+  name: "JFox Monthly Model Radar Workflow"
+  description: "Execute headless jfox eval radar-run without modifying repository code or production indexes."
+spec:
+  format: jinja2
+  template: |
+    ## Task
+
+    Run the monthly JFox embedding model radar pipeline in headless mode and report the structured summary.
+
+    ## Command
+
+    Execute the following command in the configured workDir:
+
+    ```bash
+    uv run jfox eval radar-run \
+      --golden "{{ golden_path }}" \
+      --hardware-profile "{{ hardware_profile }}" \
+      --archive-dir "{{ archive_root }}/$(date -u +%Y-%m-%d)" \
+      --repo "{{ target_repo }}" \
+      --max-candidates "{{ max_candidates }}" \
+      --cleanup-unselected-cache \
+      --fail-on-partial-error \
+      {% if dry_run == "true" %}--dry-run {% endif %}--json
+    ```
+
+    ## Strict Operational Guardrails
+
+    1. **No new candidates**: Exit cleanly with code 0 when `status == "no_new_candidates"`; do not create any GitHub Issue.
+    2. **Single-model fault isolation**: Do not abort remaining candidates if one model times out or fails; inspect `errors[]` in the final JSON report.
+    3. **Human-in-the-loop boundary**: NEVER edit default model code (`jfox/embedding_backend.py`), NEVER open a PR, and NEVER write to `~/.zettelkasten` or restart the production `jfox daemon`.
+    4. **Report**: Output the command's final JSON summary (or error cause if exit code != 0) for Zima PJob observability and alerting.
+  variables:
+    - name: hardware_profile
+      type: string
+      required: false
+      default: "gpu"
+    - name: golden_path
+      type: string
+      required: true
+    - name: archive_root
+      type: string
+      required: false
+      default: "/var/lib/jfox-eval/reports"
+    - name: target_repo
+      type: string
+      required: false
+      default: "zhuxixi/jfox"
+    - name: max_candidates
+      type: string
+      required: false
+      default: "5"
+    - name: dry_run
+      type: string
+      required: false
+      default: "false"

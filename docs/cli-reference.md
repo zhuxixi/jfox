@@ -791,6 +791,50 @@ jfox eval radar-ledger record [OPTIONS]
 | `include_baseline` | `--include-baseline` | BOOL | no | `false` | — | no | yes |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 
+## `jfox eval radar-run`
+
+Run the headless monthly model radar pipeline: discover, benchmark in isolation, archive reports, update the ledger, and submit idempotent GitHub upgrade proposals.
+
+**Usage**:
+
+```text
+jfox eval radar-run [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `golden` | `--golden, -g` | PATH | yes | — | — | no | no |
+| `corpus` | `--corpus` | PATH | no | — | — | no | no |
+| `baseline` | `--baseline` | PATH | no | — | — | no | no |
+| `baseline_model` | `--baseline-model` | TEXT | no | — | — | no | no |
+| `config` | `--config, -c` | PATH | no | — | — | no | no |
+| `manual` | `--manual, -m` | TEXT | no | — | — | yes | no |
+| `manual_file` | `--manual-file` | PATH | no | — | — | no | no |
+| `hardware_profile` | `--hardware-profile` | TEXT | no | `gpu` | — | no | no |
+| `device` | `--device` | TEXT | no | `auto` | — | no | no |
+| `cpu_threads` | `--cpu-threads` | INTEGER | no | — | — | no | no |
+| `cuda_visible_devices` | `--cuda-visible-devices` | TEXT | no | — | — | no | no |
+| `gate_config` | `--gate-config` | PATH | no | — | — | no | no |
+| `ledger` | `--ledger` | PATH | no | — | — | no | no |
+| `archive_dir` | `--archive-dir` | PATH | no | — | — | no | no |
+| `repo` | `--repo` | TEXT | no | `zhuxixi/jfox` | — | no | no |
+| `label` | `--label` | TEXT | no | — | — | yes | no |
+| `max_candidates` | `--max-candidates` | INTEGER | no | — | — | no | no |
+| `timeout_seconds` | `--timeout-seconds` | INTEGER | no | `600` | — | no | no |
+| `radar_timeout_seconds` | `--radar-timeout-seconds` | FLOAT | no | — | — | no | no |
+| `offline` | `--offline` | BOOL | no | `false` | — | no | yes |
+| `allow_remote_code` | `--allow-remote-code` | BOOL | no | `false` | — | no | yes |
+| `allow_unlisted_license` | `--allow-unlisted-license / --no-allow-unlisted-license` | BOOL | no | — | — | no | yes |
+| `cleanup_unselected_cache` | `--cleanup-unselected-cache / --no-cleanup-unselected-cache` | BOOL | no | `true` | — | no | yes |
+| `propose_manual_review` | `--propose-manual-review / --no-propose-manual-review` | BOOL | no | `true` | — | no | yes |
+| `dry_run` | `--dry-run` | BOOL | no | `false` | — | no | yes |
+| `record_in_dry_run` | `--record-in-dry-run` | BOOL | no | `false` | — | no | yes |
+| `check_github_in_dry_run` | `--check-github-in-dry-run` | BOOL | no | `false` | — | no | yes |
+| `fail_on_partial_error` | `--fail-on-partial-error` | BOOL | no | `false` | — | no | yes |
+| `output_format` | `--format, -f` | TEXT | no | `markdown` | — | no | no |
+| `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
+| `output` | `--output, -o` | PATH | no | — | — | no | no |
+
 ## `jfox fragments`
 
 Inspect historical session fragments (read-only after capture retirement).

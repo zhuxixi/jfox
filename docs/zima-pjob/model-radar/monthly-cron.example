@@ -1,0 +1,36 @@
+# =============================================================================
+# Monthly Scheduling Examples for JFox Model Radar (#721)
+# =============================================================================
+# Option A (Recommended): Trigger Zima PJob via OS crontab with flock anti-overlap
+# Run at 03:00 on the 1st day of every month.
+0 3 1 * * /usr/bin/flock -n /tmp/jfox-model-radar.lock /usr/local/bin/zima pjob run jfox-model-radar-monthly >> /var/lib/jfox-eval/logs/cron.log 2>&1
+
+# Option B (Direct Headless CLI, no LLM agent wrapper):
+# Run GPU profile on the 1st of every month at 03:00, CPU 8c profile at 05:30.
+# 0 3 1 * * /usr/bin/flock -n /tmp/jfox-model-radar-gpu.lock bash -lc 'cd /path/to/jfox && CUDA_VISIBLE_DEVICES=0 HF_ENDPOINT=https://hf-mirror.com JFOX_MODEL_RADAR_LEDGER=/var/lib/jfox-eval/model_radar_ledger.json uv run jfox eval radar-run --golden /var/lib/jfox-eval/golden_set.yaml --hardware-profile gpu --archive-dir /var/lib/jfox-eval/reports/$(date -u +\%Y-\%m-\%d)-gpu --repo zhuxixi/jfox --max-candidates 5 --cleanup-unselected-cache --fail-on-partial-error --json' >> /var/lib/jfox-eval/logs/radar-gpu.log 2>&1
+# 30 5 1 * * /usr/bin/flock -n /tmp/jfox-model-radar-cpu.lock bash -lc 'cd /path/to/jfox && HF_ENDPOINT=https://hf-mirror.com JFOX_MODEL_RADAR_LEDGER=/var/lib/jfox-eval/model_radar_ledger.json uv run jfox eval radar-run --golden /var/lib/jfox-eval/golden_set.yaml --hardware-profile cpu_8c --device cpu --archive-dir /var/lib/jfox-eval/reports/$(date -u +\%Y-\%m-\%d)-cpu8c --repo zhuxixi/jfox --max-candidates 5 --cleanup-unselected-cache --fail-on-partial-error --json' >> /var/lib/jfox-eval/logs/radar-cpu.log 2>&1
+
+# =============================================================================
+# Option C: systemd timer unit example (save to ~/.config/systemd/user/)
+# =============================================================================
+# --- jfox-model-radar.service ---
+# [Unit]
+# Description=JFox Monthly Embedding Model Radar (Zima PJob)
+#
+# [Service]
+# Type=oneshot
+# WorkingDirectory=/path/to/jfox
+# ExecStart=/usr/bin/flock -n /tmp/jfox-model-radar.lock /usr/local/bin/zima pjob run jfox-model-radar-monthly
+# StandardOutput=append:/var/lib/jfox-eval/logs/systemd.log
+# StandardError=append:/var/lib/jfox-eval/logs/systemd.log
+#
+# --- jfox-model-radar.timer ---
+# [Unit]
+# Description=Run JFox Monthly Model Radar on the 1st of each month
+#
+# [Timer]
+# OnCalendar=*-*-01 03:00:00
+# Persistent=true
+#
+# [Install]
+# WantedBy=timers.target

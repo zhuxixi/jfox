@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import yaml
 
@@ -79,20 +79,57 @@ def _public_headers() -> Dict[str, str]:
     }
 
 
+def _origin_key(url: str) -> Tuple[str, str, Optional[int]]:
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    return scheme, host, port
+
+
+class _CrossOriginSafeRedirectHandler(HTTPRedirectHandler):
+    """3xx 重定向安全守卫：拒绝非 http/https 跳转，跨主机跳转自动剥离 Authorization 头。"""
+
+    def redirect_request(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[Request]:
+        parsed_new = urlparse(newurl)
+        if parsed_new.scheme.lower() not in ("http", "https") or not parsed_new.netloc:
+            raise URLError(f"拒绝重定向至非法协议目标: {newurl!r}")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if _origin_key(req.full_url) != _origin_key(new_req.full_url):
+            for header_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(header_dict.keys()):
+                    if key.lower() == "authorization":
+                        header_dict.pop(key, None)
+        return new_req
+
+
 def default_http_get(
     url: str,
     headers: Mapping[str, str],
     timeout_seconds: float,
     max_bytes: int,
 ) -> Tuple[int, bytes]:
-    """标准库 HTTP GET 实现（强制协议校验、超时与最大响应字节上限）。"""
+    """标准库 HTTP GET 实现（强制协议校验、跨主机剥离鉴权头、超时与最大响应字节上限）。"""
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"非法 HTTP URL: {url!r}")
 
     req = Request(url, headers=dict(headers), method="GET")
+    opener = build_opener(_CrossOriginSafeRedirectHandler())
     try:
-        with urlopen(req, timeout=timeout_seconds) as resp:  # noqa: S310
+        with opener.open(req, timeout=timeout_seconds) as resp:  # noqa: S310
             status = int(getattr(resp, "status", 200))
             data = resp.read(max_bytes + 1)
             if len(data) > max_bytes:
@@ -533,11 +570,15 @@ def fetch_hf_model_detail(
     """拉取单模型轻量 HF API 详情（含 blobs 大小）；返回 (meta_dict, error_code, detail)。"""
     encoded_id = quote(model_id, safe="/")
     url = f"{endpoint}/api/models/{encoded_id}?blobs=true"
+    req_headers = _hf_auth_headers()
+    has_token = "Authorization" in req_headers
     try:
-        status, body = http_get(url, _hf_auth_headers(), timeout_seconds, MAX_HF_DETAIL_BYTES)
+        status, body = http_get(url, req_headers, timeout_seconds, MAX_HF_DETAIL_BYTES)
     except Exception as exc:  # noqa: BLE001
         return None, "detail_fetch_failed", str(exc)
 
+    if status == 401 and has_token:
+        return None, "auth_failed", "HF 模型详情接口返回 HTTP 401（请检查 HF_TOKEN 是否失效或过期）"
     if status in (401, 403):
         return None, "gated_model", f"HF 模型详情接口返回 HTTP {status}（需要授权访问）"
     if status == 404:
@@ -568,11 +609,19 @@ def fetch_hf_config_json(
     rev = revision_sha if revision_sha and revision_sha != "unknown" else "main"
     encoded_rev = quote(rev, safe="")
     url = f"{endpoint}/{encoded_id}/resolve/{encoded_rev}/config.json"
+    req_headers = _hf_auth_headers()
+    has_token = "Authorization" in req_headers
     try:
-        status, body = http_get(url, _hf_auth_headers(), timeout_seconds, MAX_CONFIG_JSON_BYTES)
+        status, body = http_get(url, req_headers, timeout_seconds, MAX_CONFIG_JSON_BYTES)
     except Exception as exc:  # noqa: BLE001
         return None, "config_fetch_failed", f"拉取 config.json 超时或网络失败: {exc}"
 
+    if status == 401 and has_token:
+        return (
+            None,
+            "auth_failed",
+            "访问 config.json 返回 HTTP 401（请检查 HF_TOKEN 是否失效或过期）",
+        )
     if status in (401, 403):
         return None, "gated_model", f"访问 config.json 返回 HTTP {status}（门控或需授权）"
     if status == 404:

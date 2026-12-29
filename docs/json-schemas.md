@@ -171,7 +171,7 @@ else:
 
 `similarity stats` 的 `baseline` 在空库（permanent < 30 或无向量库）时为 `null`，`unavailable_reason` 给出原因；命令本身仍 `success:true`。`similarity check` 的 `verdict` 取值 `new` / `gray` / `covered` / `unavailable`；`unavailable` 表示信号缺失（空库、daemon 不可用、维度或模型指纹不匹配等），命令本身仍 `success:true` 且退出码 0，调用方按 fail-closed 降人工。`baseline` 字段含 `p50,p75,p90,p95,p99,note_count,sampled`；`top1`/`matches` 项含 `id,title,score,percentile`。`policy` 默认按向量维度解析（512 维及未校准维度 `20/90`、1024 维 `bge-m3` `45/90`），并支持 `~/.zk_config.json` `similarity` 全局/按模型（`model_overrides`）/按库（`overrides`）覆写与 CLI `--pass-below`/`--gray-below` 临时覆写；`policy_source` 标记生效来源（`default` / `dimension_default` / `global_config` / `model_config` / `kb_config` / `cli`）。
 
-### eval（#719 / #720）
+### eval（#719 / #720 / #721）
 
 | 命令 | 成功顶层字段 | 实体位置 | 失败形状 |
 |------|--------------|----------|----------|
@@ -180,10 +180,13 @@ else:
 | `eval radar-ledger list --json` | `success, schema_version, ledger_path, updated_at, entries_count, human_decisions_count, entries[], human_decisions[]` | 列表 `entries` / `human_decisions` | `{success, error}` + 退出码 1 |
 | `eval radar-ledger record --json` | `success, ledger_path, recorded_count, recorded[]` | 列表 `recorded` | `{success, error}` + 退出码 1 |
 | `eval radar-ledger decide --json` | `success, ledger_path, action, decision\|null` | 对象 `decision` | `{success, error}` + 退出码 1 |
+| `eval radar-run --json` | `success, schema_version, eval_schema_version, generated_at, status, exit_code, partial_failure, hardware_profile, baseline_model, snapshot_hash, repo, dry_run, ledger_path, archive_dir, discover_summary{...}, evaluated[], proposals[], errors[], warnings[]` | 列表 `evaluated` / `proposals` | `{success, error}` + 退出码 1 |
 
 `eval bench` 的 `overall_verdict` 取值 `keep_current`（退出码 `0`）/ `recommend_switch`（退出码 `10`）/ `needs_manual_review`（退出码 `20`）/ `incompatible`（退出码 `30`），上述四种业务判定下命令均产出完整报告且顶层 `success:true`；仅参数错误、缺失文件或致命异常时输出 `{success:false, error}` 并退出码 `1`（详见特殊语义说明第 11 条）。每条候选记录含 `quality{semantic,hybrid}`、`performance{cold_start_seconds,query_latency_p50_ms,query_latency_p95_ms,index_build_seconds,index_notes_per_second,est_rebuild_current_seconds,est_rebuild_4000_seconds,peak_rss_mb,peak_vram_mb}`、`similarity{p50,p75,p90,p95,p99,note_count,sampled,note_type_scope,dimension,default_pass_below,calibration_note}`、`compliance{license,license_source,gated,requires_trust_remote_code,dtype,max_seq_length,profile_source,used_auto_probe,adapter_fingerprint,dimension,device,revision_sha}`、`bm25_attribution{...}`、`bm25_blindspot{...}` 与 `decision{verdict,exit_code,reasons[],checks{},deltas{}}`。
 
 `eval radar-discover` 输出新增待测候选 `candidates[]`、账本去重/人工否决跳过项 `skipped[]`、准入预检拦截项 `filtered[]`、可直接喂给 `jfox eval bench --model-meta` 的 `model_meta{models}` 以及单源降级错误 `source_errors[]`。外部网络源超时或异常时自动降级继续处理其余源与本地手工清单，顶层保持 `success:true`；仅配置/参数非法或账本文件损坏时返回 `{success:false, error}` 并退出码 `1`。
+
+`eval radar-run` 串联月度发现、逐候选隔离实测、归档回写与幂等提案提交：`status` 取值 `no_new_candidates` / `completed` / `completed_with_errors` / `failed`。无新候选时静默返回 `success:true` 且退出码 `0`；单模型失败隔离不中断后续候选（若指定 `--fail-on-partial-error` 则在存在错误时以 `success:false` + 退出码 `1` 告警）；`--dry-run` 完整输出归档与提案正文预览而不调用 `gh issue create`。
 
 ## 特殊语义说明
 

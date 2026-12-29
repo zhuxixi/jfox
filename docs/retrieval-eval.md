@@ -220,3 +220,21 @@ uv run jfox eval radar-ledger decide \
 # 查看账本中的历史评测与人工处置记录
 uv run jfox eval radar-ledger list --json
 ```
+
+## 月度自动巡检编排与升级提案（`jfox eval radar-run`，`#721`）
+
+`jfox eval radar-run` 将「发现新候选 → 逐模型隔离实测与清理未入选权重 → 归档对比报告并回写账本 → 幂等去重并向 GitHub 提交带完整证据包的升级提案 Issue」串联为单条无头命令，可直接交由 **Zima PJob** 或系统 `crontab`/`systemd timer` 按月定时触发。
+
+```bash
+# 本地干跑预演：完整走通发现、隔离实测与提案正文生成，绝不向 GitHub 创建 Issue
+uv run jfox eval radar-run \
+  --golden ~/jfox-eval/golden_set.yaml \
+  --hardware-profile gpu \
+  --archive-dir ~/jfox-eval/reports/dry-run \
+  --dry-run \
+  --json
+```
+
+- **幂等防刷屏**：提案正文末尾写入隐藏标记 `<!-- jfox-model-radar-meta: {...} -->`，提交前自动查仓跳过已有 Open 提案、同 revision 已关闭或已贴 `wontfix` 的提案（并同步回写本地账本）；上游发布新 revision 时自动重新触发。
+- **人机边界红线**：自动巡检只负责实测、归档证据与提提案 Issue，绝不自动修改默认模型代码、不发 PR、不改动线上 `~/.zettelkasten`。
+- **Zima PJob 调度模板与运维手册**：见 `docs/zima-pjob/model-radar/README.md`（含 `pjob.yaml`、`workflow.yaml`、`agent.yaml` 与 `monthly-cron.example`）。

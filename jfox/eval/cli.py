@@ -745,3 +745,240 @@ def radar_ledger_decide_cmd(
 
 
 eval_app.add_typer(radar_ledger_app, name="radar-ledger")
+
+
+@eval_app.command(
+    "radar-run",
+    help="执行月度模型巡检全链路编排：发现 → 逐候选隔离实测 → 归档与记账 → 幂等提案（对接 Zima PJob）。",
+)
+def radar_run_cmd(
+    golden: Path = typer.Option(
+        ...,
+        "--golden",
+        "-g",
+        help="冻结黄金标注集 YAML 路径（golden_set.yaml）",
+    ),
+    corpus: Optional[Path] = typer.Option(
+        None,
+        "--corpus",
+        help="冻结语料目录（默认取 golden_set.yaml 的 corpus.path）",
+    ),
+    baseline: Optional[Path] = typer.Option(
+        None,
+        "--baseline",
+        help="既有基线报告 JSON 路径（未传则同跑对照默认基线模型）",
+    ),
+    baseline_model: Optional[str] = typer.Option(
+        None,
+        "--baseline-model",
+        help="显式指定对照基线模型 ID（默认 gpu=BAAI/bge-m3，cpu=BAAI/bge-small-zh-v1.5）",
+    ),
+    config: Optional[Path] = typer.Option(
+        None,
+        "--config",
+        "-c",
+        help="模型雷达 YAML/JSON 配置文件路径",
+    ),
+    manual: Optional[List[str]] = typer.Option(
+        None,
+        "--manual",
+        "-m",
+        help="手工追加候选模型 ID（支持逗号分隔或重复传入）",
+    ),
+    manual_file: Optional[Path] = typer.Option(
+        None,
+        "--manual-file",
+        help="本地手工候选清单文件路径（支持 .txt / .yaml / .json）",
+    ),
+    hardware_profile: str = typer.Option(
+        "gpu",
+        "--hardware-profile",
+        help="硬件档位预设：gpu / cpu_8c / cpu_4c",
+    ),
+    device: str = typer.Option(
+        "auto",
+        "--device",
+        help="推理设备：auto / cuda / cuda:N / cpu",
+    ),
+    cpu_threads: Optional[int] = typer.Option(
+        None,
+        "--cpu-threads",
+        help="覆盖子进程 CPU 线程数",
+    ),
+    cuda_visible_devices: Optional[str] = typer.Option(
+        None,
+        "--cuda-visible-devices",
+        help="覆盖传给隔离 worker 子进程的 CUDA_VISIBLE_DEVICES",
+    ),
+    gate_config: Optional[Path] = typer.Option(
+        None,
+        "--gate-config",
+        help="自定义决策闸门阈值 JSON/YAML 文件路径",
+    ),
+    ledger: Optional[Path] = typer.Option(
+        None,
+        "--ledger",
+        help="评测历史账本路径（默认 ~/.jfox-eval/model_radar_ledger.json）",
+    ),
+    archive_dir: Optional[Path] = typer.Option(
+        None,
+        "--archive-dir",
+        help="本次巡检对比报告与提案预览归档目录（默认 ~/.jfox-eval/reports/<YYYY-MM-DD>）",
+    ),
+    repo: str = typer.Option(
+        "zhuxixi/jfox",
+        "--repo",
+        help="接收模型升级提案的目标 GitHub 仓库（owner/repo）",
+    ),
+    label: Optional[List[str]] = typer.Option(
+        None,
+        "--label",
+        help="提案 Issue 附加标签（可重复传入，默认 model-radar）",
+    ),
+    max_candidates: Optional[int] = typer.Option(
+        None,
+        "--max-candidates",
+        help="单轮最多实测的候选模型数量上限（可选，防止单月突发过多候选超时）",
+    ),
+    timeout_seconds: int = typer.Option(
+        600,
+        "--timeout-seconds",
+        help="单个候选模型隔离实测硬超时秒数",
+    ),
+    radar_timeout_seconds: Optional[float] = typer.Option(
+        None,
+        "--radar-timeout-seconds",
+        help="覆盖模型雷达外部元数据单次 HTTP 请求超时秒数",
+    ),
+    offline: bool = typer.Option(
+        False,
+        "--offline",
+        help="严格离线模式：禁止一切网络发现与权重下载，仅使用本地缓存",
+    ),
+    allow_remote_code: bool = typer.Option(
+        False,
+        "--allow-remote-code",
+        help="允许信任远程模型代码（默认关闭）",
+    ),
+    allow_unlisted_license: Optional[bool] = typer.Option(
+        None,
+        "--allow-unlisted-license/--no-allow-unlisted-license",
+        help="覆盖配置中的非白名单协议放行开关",
+    ),
+    cleanup_unselected_cache: bool = typer.Option(
+        True,
+        "--cleanup-unselected-cache/--no-cleanup-unselected-cache",
+        help="单模型评测后是否安全清理本轮新下载且未入选的权重缓存（默认开启）",
+    ),
+    propose_manual_review: bool = typer.Option(
+        True,
+        "--propose-manual-review/--no-propose-manual-review",
+        help="对高潜 needs_manual_review（如高未标注率待补标）是否也触发人工复核提案",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="干跑预览模式：完整走完发现、评测与生成提案正文，不向 GitHub 创建 Issue 且默认不改写账本",
+    ),
+    record_in_dry_run: bool = typer.Option(
+        False,
+        "--record-in-dry-run",
+        help="在 --dry-run 模式下仍允许回写评测历史账本（默认关闭）",
+    ),
+    check_github_in_dry_run: bool = typer.Option(
+        False,
+        "--check-github-in-dry-run",
+        help="在 --dry-run 模式下仍执行只读 GitHub 历史提案去重查询（绝不创建 Issue）",
+    ),
+    fail_on_partial_error: bool = typer.Option(
+        False,
+        "--fail-on-partial-error",
+        help="存在单模型失败或单条提案错误时以退出码 1 退出（供运维告警）",
+    ),
+    output_format: str = typer.Option(
+        "markdown",
+        "--format",
+        "-f",
+        help="输出格式：markdown / json",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="JSON 输出快捷方式（等价于 --format json）",
+    ),
+    output: Optional[Path] = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="将本次巡检汇总报告原子写入指定文件路径",
+    ),
+) -> None:
+    """运行无头月度模型巡检编排（无新候选静默退出 0，单模型故障不中断）。"""
+    fmt = "json" if json_output else output_format.strip().lower()
+    if fmt not in ("markdown", "json"):
+        _fail(f"不支持的输出格式 {output_format!r}，仅允许: markdown, json", fmt)
+
+    try:
+        from .radar_run import (
+            DEFAULT_PROPOSAL_LABELS,
+            format_radar_run_markdown,
+            radar_run_report_to_dict,
+            run_radar_monthly,
+        )
+
+        eff_labels = tuple(label) if label else DEFAULT_PROPOSAL_LABELS
+        report = run_radar_monthly(
+            golden_path=golden,
+            corpus_dir=corpus,
+            baseline_path=baseline,
+            baseline_model=baseline_model,
+            config_path=config,
+            manual_models=tuple(manual or ()),
+            manual_file=manual_file,
+            hardware_profile=hardware_profile,
+            device=device,
+            cpu_threads=cpu_threads,
+            cuda_visible_devices=cuda_visible_devices,
+            gate_config_path=gate_config,
+            ledger_path=ledger,
+            archive_dir=archive_dir,
+            repo=repo,
+            labels=eff_labels,
+            max_candidates=max_candidates,
+            timeout_seconds=timeout_seconds,
+            radar_timeout_seconds=radar_timeout_seconds,
+            offline=offline,
+            allow_remote_code=allow_remote_code,
+            allow_unlisted_license=allow_unlisted_license,
+            cleanup_unselected_cache=cleanup_unselected_cache,
+            propose_manual_review=propose_manual_review,
+            dry_run=dry_run,
+            record_in_dry_run=record_in_dry_run,
+            check_github_in_dry_run=check_github_in_dry_run,
+            fail_on_partial_error=fail_on_partial_error,
+        )
+
+        if fmt == "json":
+            rendered = json.dumps(
+                radar_run_report_to_dict(report),
+                ensure_ascii=False,
+                indent=2,
+                allow_nan=False,
+            )
+        else:
+            rendered = format_radar_run_markdown(report)
+
+        if output is not None:
+            _atomic_write_text(output, rendered.rstrip("\n") + "\n")
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _fail(str(exc), fmt)
+
+    if fmt == "json":
+        _json_console.print(rendered, soft_wrap=True)
+    else:
+        print(rendered, end="")
+
+    if report.exit_code != 0:
+        raise typer.Exit(report.exit_code)

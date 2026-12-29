@@ -200,6 +200,12 @@ def _enrich_candidate_lightweight(
             timeout_seconds=timeout_seconds,
             http_get=http_get,
         )
+        if err_code == "auth_failed":
+            return replace(
+                enriched,
+                config_error="auth_failed",
+                config_error_detail=err_detail,
+            )
         if err_code == "gated_model":
             return replace(
                 enriched,
@@ -499,6 +505,11 @@ def run_radar_discover(
             ),
         )
         ledger_saved = True
+
+    if any(f.filter_reason == "auth_failed" for f in filtered_candidates):
+        warnings.append(
+            "检测到携 token 请求 HuggingFace 返回 HTTP 401（auth_failed），请检查环境变量 HF_TOKEN / HUGGING_FACE_HUB_TOKEN 是否失效或过期"
+        )
 
     if source_errors:
         warnings.append(
