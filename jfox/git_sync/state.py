@@ -132,6 +132,8 @@ class MountAutoSyncState:
     added: int = 0
     updated: int = 0
     removed: int = 0
+    semantic_skipped: bool = False
+    semantic_pending_count: int = 0
     warnings: List[str] = field(default_factory=list)
     consecutive_failures: int = 0
 
@@ -144,6 +146,8 @@ class MountAutoSyncState:
             return cls()
         raw_ok = data.get("last_ok")
         last_ok = raw_ok if isinstance(raw_ok, bool) else None
+        raw_skip = data.get("semantic_skipped")
+        semantic_skipped = raw_skip if isinstance(raw_skip, bool) else False
 
         def _opt_str(key: str) -> Optional[str]:
             val = data.get(key)
@@ -172,6 +176,8 @@ class MountAutoSyncState:
             added=_safe_int("added"),
             updated=_safe_int("updated"),
             removed=_safe_int("removed"),
+            semantic_skipped=semantic_skipped,
+            semantic_pending_count=_safe_int("semantic_pending_count"),
             warnings=warnings,
             consecutive_failures=_safe_int("consecutive_failures"),
         )

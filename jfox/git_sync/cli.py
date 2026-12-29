@@ -165,6 +165,7 @@ def status_cmd(
         mt.add_column("Auto Sync")
         mt.add_column("Interval")
         mt.add_column("Last OK")
+        mt.add_column("Action", min_width=8)
         mt.add_column("Commit")
         mt.add_column("Last Sync")
         mt.add_column("Error")
@@ -174,11 +175,23 @@ def status_cmd(
                 if info["last_ok"] is True
                 else ("[red]✗[/red]" if info["last_ok"] is False else "-")
             )
+            action_raw = info["last_action"] or "-"
+            pending_cnt = int(info.get("semantic_pending_count") or 0)
+            action_label = (
+                f"{action_raw} (pending={pending_cnt})" if pending_cnt > 0 else action_raw
+            )
+            if action_raw == "error":
+                action_cell = f"[red]{rich_escape(action_label)}[/red]"
+            elif action_raw == "degraded" or pending_cnt > 0:
+                action_cell = f"[yellow]{rich_escape(action_label)}[/yellow]"
+            else:
+                action_cell = rich_escape(action_label)
             mt.add_row(
                 rich_escape(mname),
                 "yes" if info["enabled"] else "no",
                 f"{info['interval_minutes']}m",
                 ok_str,
+                action_cell,
                 rich_escape((info["last_commit"] or "-")[:8]),
                 rich_escape((info["last_sync_at"] or "-")[:19]),
                 rich_escape((info["last_error"] or "-")[:60]),
@@ -447,10 +460,18 @@ def run_cmd(
 
     for item in mount_results:
         if item["ok"]:
-            _console.print(
-                f"[green]✓[/green] mount [bold]{rich_escape(item['name'])}[/bold]: "
-                f"+{item['added']} ~{item['updated']} -{item['removed']}"
-            )
+            if item.get("action") == "degraded":
+                pending_cnt = int(item.get("semantic_pending_count") or 0)
+                _console.print(
+                    f"[yellow]⚠[/yellow] mount [bold]{rich_escape(item['name'])}[/bold]: "
+                    f"+{item['added']} ~{item['updated']} -{item['removed']} "
+                    f"(degraded: semantic skipped, {pending_cnt} pending)"
+                )
+            else:
+                _console.print(
+                    f"[green]✓[/green] mount [bold]{rich_escape(item['name'])}[/bold]: "
+                    f"+{item['added']} ~{item['updated']} -{item['removed']}"
+                )
         else:
             _console.print(
                 f"[red]✗[/red] mount [bold]{rich_escape(item['name'])}[/bold]: "

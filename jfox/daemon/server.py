@@ -1117,4 +1117,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # 防止 `python -m jfox.daemon.server` 产生 `__main__` 与 `jfox.daemon.server` 双模块实例（#755）：
+    # 统一委托给规范包路径模块 `jfox.daemon.server.main()`，确保所有模块级全局态与日志器
+    # (`logging.getLogger("jfox.daemon.server")`) 落在同一规范模块对象上。
+    from jfox.daemon.server import main as _canonical_main
+
+    _canonical_main()

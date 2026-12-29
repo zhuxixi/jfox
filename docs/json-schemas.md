@@ -73,7 +73,7 @@ else:
 
 | 命令 | 成功顶层字段 | 实体位置 | 失败形状 |
 |------|--------------|----------|----------|
-| `mount add <name> <source> --json` | `success, mount{name,path,readonly,mount_type,mount_source,mount_branch,mount_include[],mount_exclude[],searchable,owner,last_synced,last_commit,indexed_notes,cache_dir}` + 可选 `sync{name,strategy,pulled,commit,added,updated,removed,relocated,unchanged,skipped_non_notes,semantic_skipped,warnings[],errors[],synced_at}` | 嵌套 `mount` / `sync` | `{success, error[, code]}` |
+| `mount add <name> <source> --json` | `success, mount{name,path,readonly,mount_type,mount_source,mount_branch,mount_include[],mount_exclude[],searchable,owner,last_synced,last_commit,indexed_notes,cache_dir}` + 可选 `sync{name,strategy,pulled,commit,added,updated,removed,relocated,unchanged,skipped_non_notes,semantic_skipped,semantic_pending_count,warnings[],errors[],synced_at}` | 嵌套 `mount` / `sync` | `{success, error[, code]}` |
 | `mount list --json` | `success, total, mounts[]` | 列表 `mounts` | `{success, error}` |
 | `mount info <name> --json` | `success, mount{...}` | 嵌套 `mount` | `{success, error}` |
 | `mount sync [name\|--all] --json` | `success, synced[]` + 可选 `errors{}` | 列表 `synced` | `{success, error}` / `{success:false, error, synced[], errors{}}` |
@@ -83,10 +83,10 @@ else:
 
 | 命令 | 成功顶层字段 | 实体位置 | 失败形状 |
 |------|--------------|----------|----------|
-| `git-sync status --json` | `success, enabled, mount_sync_enabled, include_local_mounts, mount_interval_minutes, tick_seconds, task_running, repos{<kb>{enabled,interval_minutes,debounce_seconds,remote,branch,allowed_paths[],max_file_size_mb,last_sync_at,last_attempt_at,last_ok,last_error,error_code,last_commit,last_action,consecutive_failures}}, mounts{<name>{enabled,override,interval_minutes,pull,last_sync_at,last_attempt_at,last_ok,last_error,last_commit,last_action,strategy,added,updated,removed,warnings[],consecutive_failures}}` | 嵌套 `repos` / `mounts` | `{success, error}` |
+| `git-sync status --json` | `success, enabled, mount_sync_enabled, include_local_mounts, mount_interval_minutes, tick_seconds, task_running, repos{<kb>{enabled,interval_minutes,debounce_seconds,remote,branch,allowed_paths[],max_file_size_mb,last_sync_at,last_attempt_at,last_ok,last_error,error_code,last_commit,last_action,consecutive_failures}}, mounts{<name>{enabled,override,interval_minutes,pull,last_sync_at,last_attempt_at,last_ok,last_error,last_commit,last_action,strategy,added,updated,removed,semantic_skipped,semantic_pending_count,warnings[],consecutive_failures}}`（`mounts.<name>.last_action` 在跳过语义索引且 `semantic_pending_count > 0` 时为 `"degraded"`，#755） | 嵌套 `repos` / `mounts` | `{success, error}` |
 | `git-sync enable <kb> --json` | `success, kb, enabled, repo{...}, restart_hint` | 嵌套 `repo` | `{success, error[, code]}` |
 | `git-sync disable [kb\|--all] --json` | 单库：`success, kb, enabled`；全局：`success, enabled, scope` | 平铺 | `{success, error}` |
-| `git-sync run [--kb <kb>\|--mounts\|--all] --json` | `success, publish[], mounts[]` | 列表 `publish` / `mounts` | `{success:false, error, publish[], mounts[]}` / `{success:false, error[, code]}` |
+| `git-sync run [--kb <kb>\|--mounts\|--all] --json` | `success, publish[], mounts[]`（`mounts[]` 含 `semantic_skipped, semantic_pending_count` 及 `action: synced\|degraded\|skipped_locked\|error`，#755） | 列表 `publish` / `mounts` | `{success:false, error, publish[], mounts[]}` / `{success:false, error[, code]}` |
 | `git-sync mount enable/disable --json` | `success, mount_sync{enabled,interval_minutes,include_local_mounts,overrides{}}`（enable 另含 `restart_hint`） | 嵌套 `mount_sync` | `{success, error}` |
 
 ### template

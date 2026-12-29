@@ -155,15 +155,38 @@ def test_cli_run_status_disable_and_mount_subcommands(tmp_path, monkeypatch):
     assert mrun_data["success"] is True
     assert mrun_data["mounts"][0]["name"] == "peer"
     assert mrun_data["mounts"][0]["added"] == 2
+    assert mrun_data["mounts"][0]["action"] == "degraded"
+    assert mrun_data["mounts"][0]["semantic_skipped"] is True
+    assert mrun_data["mounts"][0]["semantic_pending_count"] == 2
 
-    # status --json 与 table 正常输出
+    # status --json 与 table 正常输出，清晰体现 degraded 与 pending 计数
     r_st = runner.invoke(app, ["git-sync", "status", "--json"])
     assert r_st.exit_code == 0, r_st.output
     st_data = json.loads(r_st.output)
     assert st_data["success"] is True
     assert st_data["repos"]["jfox"]["last_ok"] is True
     assert st_data["mounts"]["peer"]["last_ok"] is True
-    assert runner.invoke(app, ["git-sync", "status"]).exit_code == 0
+    assert st_data["mounts"]["peer"]["last_action"] == "degraded"
+    assert st_data["mounts"]["peer"]["semantic_skipped"] is True
+    assert st_data["mounts"]["peer"]["semantic_pending_count"] == 2
+
+    r_st_tbl = runner.invoke(app, ["git-sync", "status"], env={"COLUMNS": "160"})
+    assert r_st_tbl.exit_code == 0
+    assert "degraded (pending=2)" in r_st_tbl.output
+
+    # error 且存在 pending 时，表格保留 error 动作名而不误显示为 degraded
+    from jfox.git_sync.state import update_git_sync_state
+
+    def _mark_err(st):
+        st.mounts["peer"].last_ok = False
+        st.mounts["peer"].last_action = "error"
+        st.mounts["peer"].last_error = "network down"
+
+    update_git_sync_state(_mark_err)
+    r_st_err = runner.invoke(app, ["git-sync", "status"], env={"COLUMNS": "160"})
+    assert r_st_err.exit_code == 0
+    assert "error (pending=2)" in r_st_err.output
+    assert "degraded (pending=2)" not in r_st_err.output
 
     # 单库禁用 & 挂载单库禁用 & 全局禁用
     assert runner.invoke(app, ["git-sync", "disable", "jfox", "--json"]).exit_code == 0
