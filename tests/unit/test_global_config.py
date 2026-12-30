@@ -26,6 +26,7 @@ from jfox.global_config import (
     DEFAULT_KB_PATH,
     TEST_KB_PREFIXES,
     AutoSummaryConfig,
+    AutoUpgradeConfig,
     BackupConfig,
     FragmentCaptureConfig,
     GitSyncConfig,
@@ -1050,6 +1051,7 @@ class TestBackupCorruptedConfig:
 
 SECTION_CLASSES = {
     "auto_summary": AutoSummaryConfig,
+    "auto_upgrade": AutoUpgradeConfig,
     "fragment_capture": FragmentCaptureConfig,
     "backup": BackupConfig,
     "prompt_capture": PromptCaptureConfig,
