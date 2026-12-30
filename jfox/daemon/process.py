@@ -12,9 +12,16 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from . import DEFAULT_HOST, DEFAULT_PORT
+from .systemd import (
+    ACTIVE_SYSTEMD_STATES,
+    query_systemd_unit,
+    resolve_managed_by,
+    run_systemctl_action,
+    should_delegate_to_systemd,
+)
 
 
 def _get_pythonw_executable() -> str:
@@ -157,6 +164,219 @@ def is_daemon_running() -> bool:
     return _probe_daemon(clean_stale_pid=False) is not None
 
 
+def has_active_systemd_unit() -> bool:
+    """检查 Linux systemd 用户服务是否处于 active/activating/reloading 状态（#744）。
+
+    用于在服务处于 activating（如端口冲突重启循环）尚未通过 /health 就绪时，
+    仍允许 `jfox daemon stop` 委托 `systemctl --user stop` 停止该服务。
+    """
+    unit_info = query_systemd_unit()
+    return bool(
+        unit_info is not None
+        and unit_info.load_state == "loaded"
+        and unit_info.active_state in ACTIVE_SYSTEMD_STATES
+    )
+
+
+def _emit_notice(
+    notice: Optional[Callable[[str], None]],
+    message: str,
+    *,
+    level: str = "info",
+) -> None:
+    """写日志并按需通过回调向 CLI 终端输出提示（避免黑盒委托）。"""
+    log_fn = getattr(logger, level, logger.info)
+    log_fn(message)
+    if notice is not None:
+        notice(message)
+
+
+def _extract_valid_pid(raw: object) -> int:
+    """安全提取正整数 PID，排除 bool 及非法类型。"""
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return 0
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """检查 POSIX 进程是否仍存活（用于复核 /shutdown 释放端口后的显存滞留进程）。"""
+    if sys.platform == "win32" or _extract_valid_pid(pid) == 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_jfox_daemon_pid(pid: int) -> bool:
+    """在 Linux 上通过 /proc/<pid>/cmdline 校验目标 PID 是否确为 jfox.daemon.server 进程。
+
+    采用 fail-closed：非 Linux、读取失败或命令行不含 jfox.daemon.server 一律返回 False，
+    防止 stale PID 文件被 OS 回收复用后误杀无关进程。
+    """
+    if not sys.platform.startswith("linux") or _extract_valid_pid(pid) == 0:
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    if not raw:
+        return False
+    tokens = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part]
+    return any(token == "jfox.daemon.server" for token in tokens)
+
+
+def _wait_for_daemon_ready(
+    host: str,
+    port: int,
+    timeout: int,
+    *,
+    exclude_pid: int = 0,
+) -> Optional[dict]:
+    """轮询 /health 等待 daemon 就绪。"""
+    for _ in range(timeout):
+        time.sleep(1)
+        health = _http_health_check(host, port)
+        if health is not None:
+            hp = _extract_valid_pid(health.get("pid", 0))
+            if exclude_pid > 0 and hp == exclude_pid:
+                continue
+            return health
+    return None
+
+
+def _wait_for_daemon_stopped(
+    host: str,
+    port: int,
+    *,
+    attempts: int = 20,
+    interval: float = 0.5,
+) -> bool:
+    """轮询 /health 直到端口不可达。"""
+    for idx in range(attempts):
+        if _http_health_check(host, port) is None:
+            return True
+        if idx + 1 < attempts:
+            time.sleep(interval)
+    return _http_health_check(host, port) is None
+
+
+def _stop_unmanaged_process(
+    host: str,
+    port: int,
+    *,
+    known_pid: int = 0,
+    pid_verified_by_health: bool = False,
+    force_kill: bool = False,
+) -> bool:
+    """停止非 systemd 托管的独立 daemon 进程。
+
+    顺序：HTTP /shutdown → 端口释放后复核已验明身份的旧 PID 存活（防 GPU 显存滞留，2026-12-30 实测）
+    → SIGTERM / taskkill → force_kill=True 时升级 SIGKILL。
+    若初始 /health 不可达且 PID 仅来自残留 PID 文件（无法通过 /proc 确认为 jfox.daemon.server），
+    仅清理 PID 文件并返回 True，绝不向被 OS 复用的无关进程发送信号。
+    """
+    pid = _extract_valid_pid(known_pid)
+    verified = pid_verified_by_health and pid > 0
+    health = _http_health_check(host, port)
+
+    if health is None:
+        can_signal_stale = pid > 0 and (verified or _is_jfox_daemon_pid(pid))
+        if not can_signal_stale or not _is_pid_alive(pid):
+            _remove_pid_file()
+            return True
+    else:
+        health_pid = _extract_valid_pid(health.get("pid", 0))
+        if health_pid > 0:
+            pid = health_pid
+            verified = True
+
+        # 1. 优先通过 HTTP /shutdown 让 daemon 自行退出
+        logger.info("正在通过 /shutdown 请求 daemon 停止...")
+        shutdown_ok = _http_shutdown(host, port)
+
+        if shutdown_ok:
+            for _ in range(6):
+                if _http_health_check(host, port) is None:
+                    should_recheck = pid > 0 and (verified or _is_jfox_daemon_pid(pid))
+                    if not should_recheck or not _is_pid_alive(pid):
+                        _remove_pid_file()
+                        logger.info("Daemon 已通过 /shutdown 停止")
+                        return True
+                    # 端口已释放但进程仍滞留（可能仍占用 GPU 显存），跳出补发 SIGTERM
+                    logger.warning(
+                        f"Daemon 端口已释放但旧进程 (PID: {pid}) 仍存活，补发 SIGTERM 释放资源"
+                    )
+                    break
+                time.sleep(0.5)
+
+    # 2. /shutdown 失败、超时，或端口释放后旧进程仍滞留：补查 PID 后发送终止信号
+    if pid == 0:
+        health = _http_health_check(host, port)
+        if health:
+            pid = _extract_valid_pid(health.get("pid", 0))
+            if pid > 0:
+                verified = True
+
+    if pid > 0:
+        try:
+            if sys.platform == "win32":
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=10,
+                )
+            else:
+                os.kill(pid, 15)  # SIGTERM
+        except ProcessLookupError:
+            logger.debug(f"进程 {pid} 已退出")
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.warning(f"停止 daemon 失败: {e}")
+
+    # 等待进程与端口均退出（最多 5 秒）
+    for _ in range(10):
+        if _http_health_check(host, port) is None and (pid == 0 or not _is_pid_alive(pid)):
+            _remove_pid_file()
+            logger.info(f"Daemon 已停止 (PID: {pid})")
+            return True
+        time.sleep(0.5)
+
+    # 3. 若允许强制终止（如 restart 孤儿进程自愈），升级 SIGKILL 再等最多 5 秒
+    if force_kill and pid > 0:
+        logger.warning(f"Daemon 未能优雅停止，强制终止 (PID: {pid})")
+        try:
+            if sys.platform == "win32":
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=10,
+                )
+            else:
+                import signal
+
+                os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            logger.debug(f"进程 {pid} 已退出，无需强制终止")
+        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired) as e:
+            logger.warning(f"强制终止失败: {e}")
+
+        for _ in range(10):
+            if _http_health_check(host, port) is None and not _is_pid_alive(pid):
+                _remove_pid_file()
+                logger.info(f"Daemon 已强制停止 (PID: {pid})")
+                return True
+            time.sleep(0.5)
+
+    # 超时未退出 — 不删 PID 文件，保留追踪信息
+    logger.warning(f"Daemon 停止超时 (PID: {pid})")
+    return False
+
+
 def _check_model_cache() -> dict:
     """
     检查当前模型是否已缓存
@@ -228,13 +448,88 @@ def _check_model_cache() -> dict:
         return {"needs_download": True, "model_name": "unknown", "size_hint": ""}
 
 
-def start_daemon(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> bool:
+def start_daemon(
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    *,
+    notice: Optional[Callable[[str], None]] = None,
+) -> bool:
     """
-    启动 daemon 后台进程
+    启动 daemon 后台进程（Linux 上已配置 systemd 用户服务时自动委托 systemctl --user）
 
     Returns:
         True 表示启动成功
     """
+    unit_info = query_systemd_unit()
+    if should_delegate_to_systemd(unit_info, host=host, port=port):
+        assert unit_info is not None
+        unit = unit_info.unit
+        health = _http_health_check(host, port)
+        if health is not None:
+            running_pid = _extract_valid_pid(health.get("pid", 0))
+            is_orphan = unit_info.active_state != "active" or (
+                unit_info.main_pid > 0 and running_pid != unit_info.main_pid
+            )
+            if is_orphan:
+                _emit_notice(
+                    notice,
+                    f"检测到端口 {port} 正由非 systemd 进程 (PID: {running_pid or 'unknown'}) 占用，"
+                    f"已跳过 systemctl --user start {unit}（避免端口冲突）；"
+                    "请执行 `jfox daemon restart` 切回 systemd 托管。",
+                    level="warning",
+                )
+            else:
+                _emit_notice(
+                    notice,
+                    f"Daemon 已由 systemd 用户服务 ({unit}) 托管运行 (PID: {running_pid})",
+                )
+            _write_pid_file(
+                {
+                    "pid": running_pid,
+                    "host": host,
+                    "port": port,
+                    "started_at": time.time(),
+                }
+            )
+            return True
+
+        _emit_notice(
+            notice,
+            f"检测到 Linux systemd 用户服务 ({unit})，委托执行: systemctl --user start {unit}",
+        )
+        ok, err = run_systemctl_action("start", unit)
+        if not ok:
+            _emit_notice(
+                notice,
+                f"systemctl --user start {unit} 失败: {err}（请运行 journalctl --user -u {unit} -n 50 查看日志）",
+                level="error",
+            )
+            return False
+
+        cache_info = _check_model_cache()
+        timeout = FIRST_RUN_TIMEOUT if cache_info.get("needs_download") else STARTUP_TIMEOUT
+        health = _wait_for_daemon_ready(host, port, timeout)
+        if health is not None:
+            real_pid = _extract_valid_pid(health.get("pid", 0)) or unit_info.main_pid
+            _write_pid_file(
+                {
+                    "pid": real_pid,
+                    "host": host,
+                    "port": port,
+                    "started_at": time.time(),
+                }
+            )
+            logger.info(f"Daemon 已由 systemd ({unit}) 就绪 (PID: {real_pid}, port: {port})")
+            return True
+
+        _emit_notice(
+            notice,
+            f"systemd 服务 {unit} 启动等待 /health 超时（{timeout}秒），"
+            f"请运行 journalctl --user -u {unit} -n 50 查看日志",
+            level="warning",
+        )
+        return False
+
     # 检查是否已在运行
     health = _http_health_check(host, port)
     if health is not None:
@@ -332,9 +627,9 @@ def start_daemon(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> bool:
         log_file.close()
 
 
-def stop_daemon() -> bool:
+def stop_daemon(*, notice: Optional[Callable[[str], None]] = None) -> bool:
     """
-    停止 daemon 进程
+    停止 daemon 进程（Linux 上由 systemd 用户服务托管时自动委托 systemctl --user stop）
 
     Returns:
         True 表示停止成功
@@ -345,71 +640,192 @@ def stop_daemon() -> bool:
     pid = 0
 
     if data is not None:
-        pid = data.get("pid", 0)
+        pid = _extract_valid_pid(data.get("pid", 0))
         host = data.get("host", DEFAULT_HOST)
         port = data.get("port", DEFAULT_PORT)
 
-    # 先检查是否真的在跑
-    health = _http_health_check(host, port)
-    if health is None:
-        _remove_pid_file()
-        return True
+    # 若 PID 文件指向不可达的非默认地址，回落探测默认地址（与 #600 一致）
+    if (host, port) != (DEFAULT_HOST, DEFAULT_PORT) and _http_health_check(host, port) is None:
+        if _http_health_check(DEFAULT_HOST, DEFAULT_PORT) is not None:
+            host = DEFAULT_HOST
+            port = DEFAULT_PORT
+            pid = 0
 
-    # 1. 优先通过 HTTP /shutdown 让 daemon 自行退出
-    logger.info("正在通过 /shutdown 请求 daemon 停止...")
-    shutdown_ok = _http_shutdown(host, port)
+    unit_info = query_systemd_unit()
+    # 若当前探测地址不可达（无 PID 文件或 PID 文件已过期），但活跃 systemd unit 配置了不同地址，则对齐到 unit 地址
+    if (
+        unit_info is not None
+        and unit_info.active_state in ACTIVE_SYSTEMD_STATES
+        and (unit_info.host, unit_info.port) != (host, port)
+        and _http_health_check(host, port) is None
+    ):
+        host = unit_info.host
+        port = unit_info.port
+        pid = 0
 
-    if shutdown_ok:
-        # 等待 daemon 自行退出（最多 3 秒）
-        for _ in range(6):
-            if _http_health_check(host, port) is None:
-                _remove_pid_file()
-                logger.info("Daemon 已通过 /shutdown 停止")
-                return True
-            time.sleep(0.5)
+    if (
+        should_delegate_to_systemd(unit_info, host=host, port=port)
+        and unit_info is not None
+        and unit_info.active_state in ACTIVE_SYSTEMD_STATES
+    ):
+        unit = unit_info.unit
+        _emit_notice(
+            notice,
+            f"检测到 Linux systemd 用户服务 ({unit})，委托执行: systemctl --user stop {unit}",
+        )
+        ok, err = run_systemctl_action("stop", unit)
+        if not ok:
+            _emit_notice(
+                notice,
+                f"systemctl --user stop {unit} 失败: {err}（请运行 journalctl --user -u {unit} -n 50 查看日志）",
+                level="error",
+            )
+            return False
 
-    # 2. /shutdown 失败或超时，从 /health 获取真实 PID 后尝试 taskkill/kill
-    if pid == 0:
-        health = _http_health_check(host, port)
-        if health:
-            pid = health.get("pid", 0)
-            if not isinstance(pid, int):
-                pid = 0
-
-    if pid > 0:
-        try:
-            if sys.platform == "win32":
-                subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/T", "/F"],
-                    capture_output=True,
-                    timeout=10,
-                )
-            else:
-                os.kill(pid, 15)  # SIGTERM
-        except (OSError, subprocess.SubprocessError) as e:
-            logger.warning(f"停止 daemon 失败: {e}")
-
-    # 等待进程退出（最多 5 秒）
-    for _ in range(10):
-        if _http_health_check(host, port) is None:
+        if _wait_for_daemon_stopped(host, port, attempts=20, interval=0.5):
             _remove_pid_file()
-            logger.info(f"Daemon 已停止 (PID: {pid})")
+            logger.info(f"Daemon 已通过 systemd ({unit}) 停止")
             return True
-        time.sleep(0.5)
 
-    # 超时未退出 — 不删 PID 文件，保留追踪信息
-    logger.warning(f"Daemon 停止超时 (PID: {pid})")
-    return False
+        remaining = _http_health_check(host, port)
+        rem_pid = _extract_valid_pid((remaining or {}).get("pid", 0))
+        _emit_notice(
+            notice,
+            f"已执行 systemctl --user stop {unit}，但端口 {port} 仍被进程 (PID: {rem_pid or 'unknown'}) 占用",
+            level="warning",
+        )
+        return False
+
+    return _stop_unmanaged_process(host, port, known_pid=pid, force_kill=False)
 
 
-def restart_daemon(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> bool:
+def restart_daemon(
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    *,
+    notice: Optional[Callable[[str], None]] = None,
+) -> bool:
     """
-    重启 daemon 进程（stop → force kill if needed → start）
+    重启 daemon 进程（Linux 上已配置 systemd 用户服务时自动委托 systemctl --user，
+    若检测到端口上存在非 systemd 孤儿进程则自动清理并拉回 systemd 托管）。
 
     Returns:
         True 表示重启成功
     """
-    stop_ok = stop_daemon()
+    unit_info = query_systemd_unit()
+    if should_delegate_to_systemd(unit_info, host=host, port=port):
+        assert unit_info is not None
+        unit = unit_info.unit
+        health = _http_health_check(host, port)
+        health_pid = _extract_valid_pid((health or {}).get("pid", 0))
+        has_orphan = health is not None and (
+            unit_info.active_state not in {"active", "reloading"}
+            or (unit_info.main_pid > 0 and health_pid != unit_info.main_pid)
+        )
+
+        if has_orphan:
+            _emit_notice(
+                notice,
+                f"检测到端口 {port} 存在非 systemd 托管进程 (PID: {health_pid or 'unknown'})，"
+                f"正在清理并切回 systemd 用户服务 ({unit})...",
+            )
+            if unit_info.active_state == "activating":
+                # 先刹停可能因端口冲突触发的 RestartSec 重试循环（#744 / 2026-12-27 实测）
+                stop_unit_ok, stop_unit_err = run_systemctl_action("stop", unit)
+                if not stop_unit_ok:
+                    logger.warning(f"预停 {unit} 失败（继续清理孤儿进程）: {stop_unit_err}")
+
+            if not _stop_unmanaged_process(
+                host,
+                port,
+                known_pid=health_pid,
+                pid_verified_by_health=health_pid > 0,
+                force_kill=True,
+            ):
+                _emit_notice(
+                    notice,
+                    f"未能终止端口 {port} 上的非 systemd 进程 (PID: {health_pid or 'unknown'})，"
+                    f"已中止拉起 {unit} 以避免端口冲突",
+                    level="error",
+                )
+                return False
+
+            _emit_notice(
+                notice,
+                f"非 systemd 进程已清理，委托执行: systemctl --user start {unit}",
+            )
+            ok, err = run_systemctl_action("start", unit)
+            if not ok:
+                _emit_notice(
+                    notice,
+                    f"systemctl --user start {unit} 失败: {err}（请运行 journalctl --user -u {unit} -n 50 查看日志）",
+                    level="error",
+                )
+                return False
+
+            cache_info = _check_model_cache()
+            timeout = FIRST_RUN_TIMEOUT if cache_info.get("needs_download") else STARTUP_TIMEOUT
+            new_health = _wait_for_daemon_ready(host, port, timeout)
+            if new_health is not None:
+                real_pid = _extract_valid_pid(new_health.get("pid", 0))
+                _write_pid_file(
+                    {
+                        "pid": real_pid,
+                        "host": host,
+                        "port": port,
+                        "started_at": time.time(),
+                    }
+                )
+                logger.info(f"Daemon 已切换回 systemd ({unit}) 托管并就绪 (PID: {real_pid})")
+                return True
+
+            _emit_notice(
+                notice,
+                f"systemd 服务 {unit} 启动等待 /health 超时（{timeout}秒），"
+                f"请运行 journalctl --user -u {unit} -n 50 查看日志",
+                level="warning",
+            )
+            return False
+
+        _emit_notice(
+            notice,
+            f"检测到 Linux systemd 用户服务 ({unit})，委托执行: systemctl --user restart {unit}",
+        )
+        old_pid = unit_info.main_pid if unit_info.main_pid > 0 else health_pid
+        ok, err = run_systemctl_action("restart", unit)
+        if not ok:
+            _emit_notice(
+                notice,
+                f"systemctl --user restart {unit} 失败: {err}（请运行 journalctl --user -u {unit} -n 50 查看日志）",
+                level="error",
+            )
+            return False
+
+        cache_info = _check_model_cache()
+        timeout = FIRST_RUN_TIMEOUT if cache_info.get("needs_download") else STARTUP_TIMEOUT
+        new_health = _wait_for_daemon_ready(host, port, timeout, exclude_pid=old_pid)
+        if new_health is not None:
+            real_pid = _extract_valid_pid(new_health.get("pid", 0))
+            _write_pid_file(
+                {
+                    "pid": real_pid,
+                    "host": host,
+                    "port": port,
+                    "started_at": time.time(),
+                }
+            )
+            logger.info(f"Daemon 已通过 systemd ({unit}) 重启并就绪 (PID: {real_pid})")
+            return True
+
+        _emit_notice(
+            notice,
+            f"systemd 服务 {unit} 重启等待 /health 超时（{timeout}秒），"
+            f"请运行 journalctl --user -u {unit} -n 50 查看日志",
+            level="warning",
+        )
+        return False
+
+    stop_ok = stop_daemon() if notice is None else stop_daemon(notice=notice)
     if not stop_ok:
         # stop 失败，强制 kill
         data = _read_pid_file()
@@ -459,7 +875,9 @@ def restart_daemon(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> bool:
             logger.error("Daemon 未能在 10s 内终止，放弃重启")
             return False
 
-    return start_daemon(host=host, port=port)
+    if notice is None:
+        return start_daemon(host=host, port=port)
+    return start_daemon(host=host, port=port, notice=notice)
 
 
 def get_daemon_status() -> Optional[dict]:
@@ -497,6 +915,14 @@ def get_daemon_status() -> Optional[dict]:
     except Exception:  # noqa: BLE001 - old daemon without /git_sync/status must not break status
         git_sync = None
 
+    # Linux systemd 托管方式（#744）：只读探测，异常一律降级为 "process"
+    managed_by = "process"
+    try:
+        unit_info = query_systemd_unit()
+        managed_by = resolve_managed_by(health.get("pid", 0), unit_info)
+    except Exception:  # noqa: BLE001 - systemd probe failure must not break status
+        managed_by = "process"
+
     return {
         "pid": health.get("pid", 0),
         "host": host,
@@ -506,6 +932,7 @@ def get_daemon_status() -> Optional[dict]:
         "device": health.get("device", "unknown"),
         "adapter_fingerprint": health.get("adapter_fingerprint"),
         "started_at": pid_data.get("started_at") if pid_data else None,
+        "managed_by": managed_by,
         "search_engine": search_engine,
         "git_sync": git_sync,
     }

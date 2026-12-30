@@ -376,6 +376,7 @@ class TestGetDaemonStatus:
             "device": "cuda",
             "adapter_fingerprint": None,
             "started_at": "t0",
+            "managed_by": "process",
             "search_engine": None,
             "git_sync": None,
         }

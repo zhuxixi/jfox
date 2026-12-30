@@ -406,6 +406,15 @@ def _snapshot_chroma_system_keys() -> set:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_systemd_delegation(monkeypatch):
+    """默认禁用 Linux systemd 自动委托，防止单测误触宿主机在线 jfox-daemon.service（#744）。
+
+    专门验证 systemd 委托行为的用例应显式删除 JFOX_DAEMON_NO_SYSTEMD 并全程 mock systemctl。
+    """
+    monkeypatch.setenv("JFOX_DAEMON_NO_SYSTEMD", "1")
+
+
+@pytest.fixture(autouse=True)
 def _cleanup_chroma_handles():
     """测试结束后释放全局 VectorStore 单例与本次测试新增的未关闭 Chroma 系统（#683）。"""
     before_keys = _snapshot_chroma_system_keys()
