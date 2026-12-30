@@ -216,19 +216,34 @@ def has_complete_sbert_modules(model_dir: Path) -> bool:
 
 
 def _resolve_hf_hub_cache_dir(hub_cache: Optional[Path] = None) -> Path:
-    """解析 HuggingFace Hub 缓存目录（不强制要求已安装 huggingface_hub）。"""
+    """解析 HuggingFace Hub 缓存目录（不强制要求已安装 huggingface_hub）。
+
+    优先级：显式参数 > HF_HUB_CACHE > HUGGINGFACE_HUB_CACHE > HF_HOME/hub
+    > huggingface_hub.constants > ~/.cache/huggingface/hub。
+    """
     if hub_cache is not None:
         return hub_cache
-    env_hub = os.environ.get("HUGGINGFACE_HUB_CACHE")
+    env_hub = (
+        os.environ.get("HF_HUB_CACHE", "").strip()
+        or os.environ.get("HUGGINGFACE_HUB_CACHE", "").strip()
+    )
     if env_hub:
         return Path(env_hub).expanduser()
+    env_home = os.environ.get("HF_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser() / "hub"
     try:
         import huggingface_hub.constants
 
-        return Path(huggingface_hub.constants.HUGGINGFACE_HUB_CACHE)
+        return Path(
+            getattr(
+                huggingface_hub.constants,
+                "HF_HUB_CACHE",
+                huggingface_hub.constants.HUGGINGFACE_HUB_CACHE,
+            )
+        )
     except ImportError:
-        hf_home = os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface"))
-        return Path(hf_home).expanduser() / "hub"
+        return Path.home() / ".cache" / "huggingface" / "hub"
 
 
 def find_hf_hub_snapshot_dir(model_name: str, hub_cache: Optional[Path] = None) -> Optional[Path]:
@@ -290,13 +305,7 @@ class ModelDownloader:
 
     def _get_hf_hub_cache(self) -> Path:
         """获取 HuggingFace Hub 缓存目录"""
-        try:
-            import huggingface_hub.constants
-
-            return Path(huggingface_hub.constants.HUGGINGFACE_HUB_CACHE)
-        except ImportError:
-            hf_home = os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface"))
-            return Path(hf_home) / "hub"
+        return _resolve_hf_hub_cache_dir()
 
     def ensure_cached(self) -> bool:
         """

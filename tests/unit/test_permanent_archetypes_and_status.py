@@ -165,6 +165,41 @@ class TestPermanentModelsAndSerialization:
         assert "subtype" not in cand.to_dict()
 
 
+class TestPostFilterPolicy:
+    """Fast CI 覆盖 #736 后过滤 over-fetch 判定真值表（nodeid 避开 slow 关键字）。"""
+
+    @pytest.mark.parametrize(
+        ("include_archived", "include_deprecated", "subtype", "status", "expected"),
+        [
+            (True, True, None, None, False),
+            (True, True, None, "   ", False),
+            (True, False, None, None, True),
+            (False, True, None, None, True),
+            (True, True, "adr", None, True),
+            (True, True, None, "active", True),
+            (True, False, None, "deprecated", True),
+            (True, True, None, "deprecated", True),
+        ],
+    )
+    def test_post_filter_flag_truth_table(
+        self,
+        include_archived: bool,
+        include_deprecated: bool,
+        subtype: str | None,
+        status: str | None,
+        expected: bool,
+    ):
+        assert (
+            HybridSearchEngine._has_post_filter(
+                include_archived=include_archived,
+                include_deprecated=include_deprecated,
+                subtype=subtype,
+                status=status,
+            )
+            is expected
+        )
+
+
 class TestTemplateManagerNineArchetypes:
     """内置 9 套永久笔记原型模板与自定义覆写保护。"""
 

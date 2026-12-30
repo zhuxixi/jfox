@@ -1,9 +1,46 @@
 """EmbeddingBackend 本地路径加载测试"""
 
+import json
+import logging
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+
+def _populate_complete_local_model_dir(model_dir: Path) -> None:
+    """写入含权重与完整 SBERT modules.json/Pooling 配置的本地模型目录（满足 #731 守卫）。"""
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "config.json").write_text('{"model_type": "bert"}', encoding="utf-8")
+    (model_dir / "model.safetensors").write_bytes(b"fake-weights")
+    modules = [
+        {"idx": 0, "name": "0", "path": "", "type": "sentence_transformers.models.Transformer"},
+        {
+            "idx": 1,
+            "name": "1",
+            "path": "1_Pooling",
+            "type": "sentence_transformers.models.Pooling",
+        },
+        {
+            "idx": 2,
+            "name": "2",
+            "path": "2_Normalize",
+            "type": "sentence_transformers.models.Normalize",
+        },
+    ]
+    (model_dir / "modules.json").write_text(json.dumps(modules), encoding="utf-8")
+    pooling_dir = model_dir / "1_Pooling"
+    pooling_dir.mkdir(parents=True, exist_ok=True)
+    (pooling_dir / "config.json").write_text('{"pooling_mode_cls_token": true}', encoding="utf-8")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_model_caches(monkeypatch, tmp_path: Path):
+    """隔离宿主机 HF Hub 与 ~/.zettelkasten/.models 缓存，避免单测受宿主机真实缓存影响（#754）。"""
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf_home"))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf_hub"))
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(tmp_path / "hf_hub"))
+    monkeypatch.setattr("jfox.model_downloader._LOCAL_MODEL_DIR", tmp_path / ".models")
 
 
 class TestEmbeddingLocalLoad:
@@ -62,11 +99,12 @@ class TestEmbeddingLocalLoad:
             result = backend._get_local_model_path()
             assert result is None
 
-    def test_load_uses_local_path_when_available(self, backend):
-        """本地目录存在时优先使用本地路径加载"""
+    def test_load_uses_local_path_when_available(self, backend, tmp_path):
+        """本地目录存在且 SBERT 模块完整时优先使用本地路径加载"""
         mock_model = MagicMock()
         mock_model.get_sentence_embedding_dimension.return_value = 384
-        fake_path = Path("/fake/local/model")
+        fake_path = tmp_path / "local-model"
+        _populate_complete_local_model_dir(fake_path)
 
         with patch.object(backend, "_get_local_model_path", return_value=fake_path):
             with patch(
@@ -156,10 +194,16 @@ class TestLoadFallsBackToModelDownloader:
             backend.load()
         assert calls == ["BAAI/bge-small-zh-v1.5"]
 
-    def test_load_uses_local_dir_after_download(self, monkeypatch, tmp_path):
+    def test_load_uses_local_dir_after_download(self, monkeypatch, tmp_path, caplog):
         backend, eb = self._make_backend(monkeypatch)
         local_dir = tmp_path / "downloaded-model"
-        local_dir.mkdir()
+        _populate_complete_local_model_dir(local_dir)
+
+        # 即使隔离 HF Hub 缓存中同时存在完整快照，完整的本地下载目录仍应优先加载
+        hf_snap = (
+            tmp_path / "hf_hub" / "models--BAAI--bge-small-zh-v1.5" / "snapshots" / "complete_snap"
+        )
+        _populate_complete_local_model_dir(hf_snap)
 
         # First probe misses, second probe (after download) hits
         probes = []
@@ -190,9 +234,11 @@ class TestLoadFallsBackToModelDownloader:
 
         monkeypatch.setattr("sentence_transformers.SentenceTransformer", FakeST)
 
-        backend.load()
+        with caplog.at_level(logging.WARNING, logger="jfox.embedding_backend"):
+            backend.load()
         assert loaded_with == [str(local_dir)]
         assert backend.dimension == 512
+        assert not any("缺少完整的 SBERT" in rec.message for rec in caplog.records)
 
     def test_ensure_cached_true_but_no_local_dir_loads_by_name(self, monkeypatch):
         # ensure_cached() landed the model in the HF hub cache (not
