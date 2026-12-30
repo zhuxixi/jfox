@@ -297,15 +297,38 @@ def _maybe_start_auto_upgrade() -> None:
 
 
 async def _maybe_stop_auto_upgrade() -> None:
-    """关闭 auto-upgrade 后台循环（lifespan shutdown 阶段调用，#747）。"""
+    """关闭 auto-upgrade 后台循环（lifespan shutdown 阶段调用，#747）。
+
+    若关停时检测到包升级子进程仍在途（`is_upgrade_in_progress()`），延长等待上限至
+    `upgrade_timeout_seconds + 10`（封顶 610s）而不提前 15s cancel，避免在包管理器改写
+    tool venv 中途被打断或留滞留线程。Linux systemd 启用自动升级时建议在 unit 中按需
+    调大 `TimeoutStopSec`（如 180s）。
+    """
     global _auto_upgrade_task, _auto_upgrade_stop_event
     if _auto_upgrade_stop_event is not None:
         _auto_upgrade_stop_event.set()
     if _auto_upgrade_task is not None:
+        wait_timeout = 15.0
         try:
-            await asyncio.wait_for(_auto_upgrade_task, timeout=15)
+            from ..auto_upgrade.upgrader import is_upgrade_in_progress
+            from ..global_config import get_global_config_manager
+
+            if is_upgrade_in_progress():
+                cfg_timeout = (
+                    get_global_config_manager().get_auto_upgrade_config().upgrade_timeout_seconds
+                )
+                wait_timeout = float(min(max(cfg_timeout + 10, 60), 610))
+                logger.warning(
+                    "Daemon: 检测到在途 auto-upgrade 包升级，延长关停等待至 %.0fs 以保护 tool venv 完整",
+                    wait_timeout,
+                )
+        except Exception:  # noqa: BLE001
+            wait_timeout = 15.0
+
+        try:
+            await asyncio.wait_for(_auto_upgrade_task, timeout=wait_timeout)
         except asyncio.TimeoutError:
-            logger.warning("Daemon: auto-upgrade task 15s 内未退出，取消之")
+            logger.warning("Daemon: auto-upgrade task %.0fs 内未退出，取消之", wait_timeout)
             _auto_upgrade_task.cancel()
             await asyncio.gather(_auto_upgrade_task, return_exceptions=True)
         except Exception as e:

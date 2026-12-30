@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,15 @@ from .version import (
 )
 
 logger = logging.getLogger(__name__)
+
+# 模块级在途升级守卫：daemon 关停时据此延长等待，避免在包管理器写入 tool venv 中途被打断（#747）。
+# Linux systemd 启用 auto_upgrade 时建议在 unit 文件中按需调大 TimeoutStopSec（如 180s）。
+_upgrade_in_progress_event = threading.Event()
+
+
+def is_upgrade_in_progress() -> bool:
+    """返回当前是否存在正在执行的后台包升级子进程。"""
+    return _upgrade_in_progress_event.is_set()
 
 
 @dataclass(frozen=True)
@@ -159,37 +169,40 @@ def execute_package_upgrade(
     except OSError:
         neutral_cwd = str(Path(sys.executable).resolve().parent)
 
+    _upgrade_in_progress_event.set()
     try:
-        proc = runner(
-            command,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            stdin=subprocess.DEVNULL,
-            cwd=neutral_cwd,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired as exc:
-        stderr_txt = _decode_output_text(getattr(exc, "stderr", None))
-        return UpgradeExecutionResult(
-            ok=False,
-            method=method,
-            previous_version=previous_version,
-            installed_version=previous_version,
-            command=command,
-            error=_tail_error_line(stderr_txt, f"升级命令执行超时（{int(timeout)}s）"),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return UpgradeExecutionResult(
-            ok=False,
-            method=method,
-            previous_version=previous_version,
-            installed_version=previous_version,
-            command=command,
-            error=str(exc),
-        )
+        try:
+            proc = runner(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                stdin=subprocess.DEVNULL,
+                cwd=neutral_cwd,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            stderr_txt = _decode_output_text(getattr(exc, "stderr", None))
+            return UpgradeExecutionResult(
+                ok=False,
+                method=method,
+                previous_version=previous_version,
+                installed_version=previous_version,
+                command=command,
+                error=_tail_error_line(stderr_txt, f"升级命令执行超时（{int(timeout)}s）"),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return UpgradeExecutionResult(
+                ok=False,
+                method=method,
+                previous_version=previous_version,
+                installed_version=previous_version,
+                command=command,
+                error=str(exc),
+            )
     finally:
+        _upgrade_in_progress_event.clear()
         if temp_dir is not None:
             temp_dir.cleanup()
 

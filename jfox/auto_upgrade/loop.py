@@ -48,34 +48,46 @@ def reconcile_post_restart_verification(
     current_version: str,
     now_iso: str,
 ) -> Optional[str]:
-    """核验上一次自动重启后的版本是否成功落地。
+    """核验上一次自动重启或用户手动重启后的版本是否成功落地。
 
     Returns:
-        无待核验版本时返回 None；否则返回本次核验结果动作（`"upgraded"` 或 `"restart_verify_failed"`）。
+        无待核验/待清理版本时返回 None；否则返回本次核验结果动作（`"upgraded"` 或 `"restart_verify_failed"`）。
     """
     pending = state.pending_verify_version
-    if not pending:
-        return None
+    if pending:
+        state.pending_verify_version = None
+        if is_version_at_least(current_version, pending):
+            state.last_action = "upgraded"
+            state.last_ok = True
+            state.last_error = None
+            state.pending_restart_version = None
+            state.consecutive_failures = 0
+            state.blocked_versions.pop(pending, None)
+            return "upgraded"
 
-    state.pending_verify_version = None
-    if is_version_at_least(current_version, pending):
-        state.last_action = "upgraded"
-        state.last_ok = True
-        state.last_error = None
+        state.last_action = "restart_verify_failed"
+        state.last_ok = False
+        state.last_error = (
+            f"自动重启后当前运行版本 ({current_version}) 仍低于目标版本 ({pending})，"
+            "已加入冷却防止循环重启"
+        )
+        state.consecutive_failures += 1
+        state.blocked_versions[pending] = now_iso
+        return "restart_verify_failed"
+
+    # 非 systemd 或重启失败路径下，用户手动重启至目标版本后清除 pending_restart_version
+    pending_manual = state.pending_restart_version
+    if pending_manual and is_version_at_least(current_version, pending_manual):
         state.pending_restart_version = None
-        state.consecutive_failures = 0
-        state.blocked_versions.pop(pending, None)
+        if state.last_action in ("upgraded_pending_restart", "restart_failed"):
+            state.last_action = "upgraded"
+            state.last_ok = True
+            state.last_error = None
+            state.consecutive_failures = 0
+            state.blocked_versions.pop(pending_manual, None)
         return "upgraded"
 
-    state.last_action = "restart_verify_failed"
-    state.last_ok = False
-    state.last_error = (
-        f"自动重启后当前运行版本 ({current_version}) 仍低于目标版本 ({pending})，"
-        "已加入冷却防止循环重启"
-    )
-    state.consecutive_failures += 1
-    state.blocked_versions[pending] = now_iso
-    return "restart_verify_failed"
+    return None
 
 
 def build_auto_upgrade_status_payload(
@@ -92,6 +104,10 @@ def build_auto_upgrade_status_payload(
     resolved_dir = Path(state_dir) if state_dir is not None else default_auto_upgrade_dir()
     state = load_auto_upgrade_state(resolved_dir)
     ver = current_version if current_version is not None else _JFOX_VERSION
+    # 只读展示兜底：用户已手动重启到目标版本且尚未跑下一轮 tick 时，不继续展示过时的 pending_restart_version
+    effective_pending_restart = state.pending_restart_version
+    if effective_pending_restart and is_version_at_least(ver, effective_pending_restart):
+        effective_pending_restart = None
 
     return {
         "enabled": cfg.enabled,
@@ -111,7 +127,7 @@ def build_auto_upgrade_status_payload(
         "last_upgraded_from": state.last_upgraded_from,
         "last_upgraded_to": state.last_upgraded_to,
         "last_upgraded_at": state.last_upgraded_at,
-        "pending_restart_version": state.pending_restart_version,
+        "pending_restart_version": effective_pending_restart,
         "pending_verify_version": state.pending_verify_version,
         "consecutive_failures": state.consecutive_failures,
         "blocked_versions": dict(state.blocked_versions),
@@ -156,9 +172,13 @@ def run_auto_upgrade_tick(
     now_iso = now_dt.isoformat()
     running_ver = current_version if current_version is not None else _JFOX_VERSION
 
-    # 0. 先完成上一次自动重启后的落地核验（不依赖 enabled 或检查周期）
+    # 0. 先完成上一次自动重启或手动重启后的落地核验（不依赖 enabled 或检查周期）
     pre_state = load_auto_upgrade_state(resolved_dir)
-    if pre_state.pending_verify_version:
+    needs_reconcile = bool(pre_state.pending_verify_version) or bool(
+        pre_state.pending_restart_version
+        and is_version_at_least(running_ver, pre_state.pending_restart_version)
+    )
+    if needs_reconcile:
         verify_outcome: Dict[str, Optional[str]] = {"action": None}
 
         def _do_verify(st: AutoUpgradeState) -> None:
@@ -246,6 +266,10 @@ def run_auto_upgrade_tick(
                 st.last_error = None
                 st.consecutive_failures = 0
                 st.blocked_versions = active_blocks
+                if st.pending_restart_version and is_version_at_least(
+                    running_ver, st.pending_restart_version
+                ):
+                    st.pending_restart_version = None
 
             update_auto_upgrade_state(_mark_up_to_date, state_dir=resolved_dir)
             return f"当前已是最新版本 ({running_ver} / remote={remote_ver})，跳过"
@@ -308,14 +332,15 @@ def run_auto_upgrade_tick(
             update_auto_upgrade_state(_mark_upg_fail, state_dir=resolved_dir)
             return f"升级失败 ({remote_ver}): {res.error}"
 
-        # 升级核验通过：按托管方式决定自动脱钩重启或降级提示待手动重启
+        # 升级核验通过：若升级期间收到 daemon 关停信号，不再额外触发重启，直接记录待重启后优雅退出
+        stopping_now = stop_event is not None and stop_event.is_set()
         managed_resolver = (
             resolve_managed_by_fn
             if resolve_managed_by_fn is not None
             else _default_resolve_managed_by
         )
         managed_by = managed_resolver()
-        if cfg.auto_restart and managed_by.startswith("systemd:"):
+        if not stopping_now and cfg.auto_restart and managed_by.startswith("systemd:"):
             unit_name = managed_by.split(":", 1)[1]
 
             def _mark_restarting(st: AutoUpgradeState) -> None:

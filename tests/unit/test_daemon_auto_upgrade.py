@@ -477,6 +477,139 @@ class TestAutoUpgradeTickOrchestration:
         assert st.last_action == "upgraded_pending_restart"
         assert st.pending_restart_version == "1.27.3"
 
+    def test_non_systemd_manual_restart_clears_pending_restart_version(self, tmp_path):
+        """CR-R1 回归：非 systemd 升级到 1.27.3 后用户手动重启，状态展示与下轮 tick 均应清除 pending。"""
+        gm = _make_gm(tmp_path, {"enabled": True, "auto_restart": True})
+        state_dir = tmp_path / "st"
+        t0 = datetime(2026, 12, 30, 10, 0, 0)
+        pypi_payload = {
+            "releases": {
+                "1.27.3": [{"filename": "jfox_cli-1.27.3-py3-none-any.whl", "yanked": False}]
+            }
+        }
+        run_auto_upgrade_tick(
+            gm=gm,
+            state_dir=state_dir,
+            now_fn=lambda: t0,
+            current_version="1.27.0",
+            detect_install_method_fn=lambda: "uv",
+            fetch_pypi_fn=lambda **kw: pypi_payload,
+            execute_upgrade_fn=lambda *a, **kw: UpgradeExecutionResult(
+                ok=True,
+                method="uv",
+                previous_version="1.27.0",
+                installed_version="1.27.3",
+                command=["uv"],
+            ),
+            resolve_managed_by_fn=lambda: "process",
+            backup_running_fn=lambda: False,
+        )
+        assert load_auto_upgrade_state(state_dir).pending_restart_version == "1.27.3"
+
+        # 手动重启后新进程已在 1.27.3 运行：即便尚未到下轮 tick，status 视图已不再误报待重启
+        status_payload = build_auto_upgrade_status_payload(
+            gm=gm, state_dir=state_dir, task_running=True, current_version="1.27.3"
+        )
+        assert status_payload["pending_restart_version"] is None
+
+        # 下轮 tick 持久化清除 pending_restart_version（即便尚未到 6h 检查周期也应立刻清理）
+        run_auto_upgrade_tick(
+            gm=gm,
+            state_dir=state_dir,
+            now_fn=lambda: t0 + timedelta(minutes=5),
+            current_version="1.27.3",
+            backup_running_fn=lambda: False,
+        )
+        st_after = load_auto_upgrade_state(state_dir)
+        assert st_after.pending_restart_version is None
+        assert st_after.last_action == "upgraded"
+
+    def test_upgrade_in_progress_guard_and_extended_shutdown_wait(self, tmp_path, monkeypatch):
+        """CR-R1 回归：包升级在途时 is_upgrade_in_progress 为 True，关停等待超时延长保护 tool venv。"""
+        import asyncio
+        import threading
+
+        from jfox.auto_upgrade.upgrader import is_upgrade_in_progress
+
+        observed_in_progress = []
+
+        def fake_run(*a, **kw):
+            observed_in_progress.append(is_upgrade_in_progress())
+            return subprocess.CompletedProcess(args=["uv"], returncode=0, stdout="", stderr="")
+
+        assert is_upgrade_in_progress() is False
+        res = execute_package_upgrade(
+            "uv",
+            previous_version="1.27.0",
+            target_version="1.27.1",
+            run_fn=fake_run,
+            get_installed_version_fn=lambda: "1.27.1",
+        )
+        assert res.ok is True
+        assert observed_in_progress == [True]
+        assert is_upgrade_in_progress() is False
+
+        # 验证升级期间若收到 stop_event，完成后跳过脱钩重启并落盘 pending_restart
+        stop_ev = threading.Event()
+        gm = _make_gm(
+            tmp_path, {"enabled": True, "auto_restart": True, "upgrade_timeout_seconds": 180}
+        )
+        state_dir = tmp_path / "st"
+        pypi_payload = {
+            "releases": {
+                "1.27.4": [{"filename": "jfox_cli-1.27.4-py3-none-any.whl", "yanked": False}]
+            }
+        }
+        restarter = MagicMock()
+
+        def fake_upgrade(*a, **kw):
+            stop_ev.set()  # 模拟升级期间 daemon 收到关停信号
+            return UpgradeExecutionResult(
+                ok=True,
+                method="uv",
+                previous_version="1.27.0",
+                installed_version="1.27.4",
+                command=["uv"],
+            )
+
+        run_auto_upgrade_tick(
+            stop_ev,
+            gm=gm,
+            state_dir=state_dir,
+            current_version="1.27.0",
+            detect_install_method_fn=lambda: "uv",
+            fetch_pypi_fn=lambda **kw: pypi_payload,
+            execute_upgrade_fn=fake_upgrade,
+            resolve_managed_by_fn=lambda: "systemd:jfox-daemon.service",
+            trigger_restart_fn=restarter,
+            backup_running_fn=lambda: False,
+        )
+        restarter.assert_not_called()
+        assert load_auto_upgrade_state(state_dir).pending_restart_version == "1.27.4"
+
+        # 验证 _maybe_stop_auto_upgrade 在 is_upgrade_in_progress()=True 时延长 wait_for 超时（> 15s）
+        captured_timeouts = []
+        monkeypatch.setattr("jfox.global_config.get_global_config_manager", lambda: gm)
+        monkeypatch.setattr("jfox.auto_upgrade.upgrader.is_upgrade_in_progress", lambda: True)
+
+        async def _run_stop():
+            async def _noop():
+                return None
+
+            server._auto_upgrade_stop_event = threading.Event()
+            server._auto_upgrade_task = asyncio.create_task(_noop())
+            orig_wait_for = asyncio.wait_for
+
+            async def spy_wait_for(aw, timeout):
+                captured_timeouts.append(timeout)
+                return await orig_wait_for(aw, timeout=timeout)
+
+            with patch("jfox.daemon.server.asyncio.wait_for", side_effect=spy_wait_for):
+                await server._maybe_stop_auto_upgrade()
+
+        asyncio.run(_run_stop())
+        assert captured_timeouts and captured_timeouts[0] == 190.0
+
 
 class TestDaemonServerEndpointAndCli:
     """A6：GET /auto_upgrade/status、get_daemon_status 挂载、CLI 展示与 --enable-auto-upgrade 开关。"""
