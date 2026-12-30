@@ -5444,12 +5444,16 @@ def daemon(
     from .daemon.process import (
         DAEMON_LOG_FILE,
         get_daemon_status,
+        has_active_systemd_unit,
         is_daemon_running,
         restart_daemon,
         start_daemon,
         stop_daemon,
     )
     from .embedding_backend import format_embed_hint, is_local_embed_available
+
+    def _emit_daemon_notice(msg: str) -> None:
+        console.print(f"[cyan]{msg}[/cyan]")
 
     def _print_daemon_status():
         """打印 daemon 状态表格"""
@@ -5461,6 +5465,7 @@ def daemon(
             table.add_row("状态", "[green]运行中[/green]")
             table.add_row("PID", str(info["pid"]))
             table.add_row("端口", str(info["port"]))
+            table.add_row("托管方式", info.get("managed_by") or "process")
             table.add_row("模型", info["model"])
             table.add_row("维度", _display_dimension(info.get("dimension")))
             table.add_row("设备", info.get("device", "unknown"))
@@ -5498,7 +5503,7 @@ def daemon(
 
             console.print("[yellow]正在启动 embedding daemon...[/yellow]")
             console.print(f"[dim]日志文件: {DAEMON_LOG_FILE}[/dim]")
-            ok = start_daemon(port=port)
+            ok = start_daemon(port=port, notice=_emit_daemon_notice)
             if ok:
                 # daemon 成功后再写入配置
                 if _pending_auto_summary is not None:
@@ -5522,11 +5527,11 @@ def daemon(
                 raise typer.Exit(1)
 
         elif action == "stop":
-            if not is_daemon_running():
+            if not is_daemon_running() and not has_active_systemd_unit():
                 console.print("[dim]Daemon 未运行[/dim]")
                 return
             console.print("[yellow]正在停止 daemon...[/yellow]")
-            if stop_daemon():
+            if stop_daemon(notice=_emit_daemon_notice):
                 console.print("[green]✓ Daemon 已停止[/green]")
             else:
                 console.print("[red]✗ Daemon 停止失败，请手动终止进程[/red]")
@@ -5546,7 +5551,7 @@ def daemon(
                 _pending_auto_summary = False
 
             console.print("[yellow]正在重启 daemon...[/yellow]")
-            if restart_daemon(port=port):
+            if restart_daemon(port=port, notice=_emit_daemon_notice):
                 # daemon 成功后再写入配置
                 if _pending_auto_summary is not None:
                     if get_global_config_manager().update_auto_summary_config(
@@ -5600,6 +5605,7 @@ def daemon(
                     table.add_row("状态", "[green]运行中[/green]")
                     table.add_row("PID", str(info["pid"]))
                     table.add_row("端口", str(info["port"]))
+                    table.add_row("托管方式", info.get("managed_by") or "process")
                     table.add_row("模型", info.get("model", "unknown"))
                     table.add_row("维度", _display_dimension(info.get("dimension")))
                     table.add_row("设备", info.get("device", "unknown"))
