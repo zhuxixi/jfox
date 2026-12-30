@@ -127,16 +127,22 @@ class TestNoDaemon:
         assert "512" not in dimension
 
     def test_table_dimension_assertion_ignores_512_in_base_path(self, no_daemon):
+        from rich.console import Console
+
         from tests.utils.temp_kb import temp_kb_registered
 
         _reset_global_config_cache()
-        with temp_kb_registered("zk_test_0f3e5512") as kb_name:
+        with (
+            temp_kb_registered("zk_test_0f3e5512") as kb_name,
+            # Windows 临时目录路径较长，固定宽终端避免 Rich 在 80 列截断 Base Path 末尾的 "512"
+            patch("jfox.cli.console", Console(width=240, height=40, legacy_windows=False)),
+        ):
             _reset_global_config_cache()
             result = runner.invoke(app, ["status", "--kb", kb_name])
             assert result.exit_code == 0, result.output
             out = result.output
 
-        assert "512" in out
+        assert "512" in _extract_status_table_value(out, "Base Path")
         assert _extract_status_table_value(out, "Backend Source") == "unloaded"
         assert _extract_status_table_value(out, "Dimension") == "unknown"
         # 反向验证：若 Dimension 行真被伪造为 512，提取器应准确捕获
