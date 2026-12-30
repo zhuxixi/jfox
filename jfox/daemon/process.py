@@ -213,6 +213,24 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
+def _is_jfox_daemon_pid(pid: int) -> bool:
+    """在 Linux 上通过 /proc/<pid>/cmdline 校验目标 PID 是否确为 jfox.daemon.server 进程。
+
+    采用 fail-closed：非 Linux、读取失败或命令行不含 jfox.daemon.server 一律返回 False，
+    防止 stale PID 文件被 OS 回收复用后误杀无关进程。
+    """
+    if not sys.platform.startswith("linux") or _extract_valid_pid(pid) == 0:
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    if not raw:
+        return False
+    tokens = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part]
+    return any(token == "jfox.daemon.server" for token in tokens)
+
+
 def _wait_for_daemon_ready(
     host: str,
     port: int,
@@ -253,23 +271,30 @@ def _stop_unmanaged_process(
     port: int,
     *,
     known_pid: int = 0,
+    pid_verified_by_health: bool = False,
     force_kill: bool = False,
 ) -> bool:
     """停止非 systemd 托管的独立 daemon 进程。
 
-    顺序：HTTP /shutdown → 端口释放后复核旧 PID 存活（防 GPU 显存滞留，2026-12-30 实测）
+    顺序：HTTP /shutdown → 端口释放后复核已验明身份的旧 PID 存活（防 GPU 显存滞留，2026-12-30 实测）
     → SIGTERM / taskkill → force_kill=True 时升级 SIGKILL。
+    若初始 /health 不可达且 PID 仅来自残留 PID 文件（无法通过 /proc 确认为 jfox.daemon.server），
+    仅清理 PID 文件并返回 True，绝不向被 OS 复用的无关进程发送信号。
     """
     pid = _extract_valid_pid(known_pid)
+    verified = pid_verified_by_health and pid > 0
     health = _http_health_check(host, port)
 
     if health is None:
-        if pid == 0 or not _is_pid_alive(pid):
+        can_signal_stale = pid > 0 and (verified or _is_jfox_daemon_pid(pid))
+        if not can_signal_stale or not _is_pid_alive(pid):
             _remove_pid_file()
             return True
     else:
-        if pid == 0:
-            pid = _extract_valid_pid(health.get("pid", 0))
+        health_pid = _extract_valid_pid(health.get("pid", 0))
+        if health_pid > 0:
+            pid = health_pid
+            verified = True
 
         # 1. 优先通过 HTTP /shutdown 让 daemon 自行退出
         logger.info("正在通过 /shutdown 请求 daemon 停止...")
@@ -278,7 +303,8 @@ def _stop_unmanaged_process(
         if shutdown_ok:
             for _ in range(6):
                 if _http_health_check(host, port) is None:
-                    if pid == 0 or not _is_pid_alive(pid):
+                    should_recheck = pid > 0 and (verified or _is_jfox_daemon_pid(pid))
+                    if not should_recheck or not _is_pid_alive(pid):
                         _remove_pid_file()
                         logger.info("Daemon 已通过 /shutdown 停止")
                         return True
@@ -294,6 +320,8 @@ def _stop_unmanaged_process(
         health = _http_health_check(host, port)
         if health:
             pid = _extract_valid_pid(health.get("pid", 0))
+            if pid > 0:
+                verified = True
 
     if pid > 0:
         try:
@@ -707,7 +735,13 @@ def restart_daemon(
                 if not stop_unit_ok:
                     logger.warning(f"预停 {unit} 失败（继续清理孤儿进程）: {stop_unit_err}")
 
-            if not _stop_unmanaged_process(host, port, known_pid=health_pid, force_kill=True):
+            if not _stop_unmanaged_process(
+                host,
+                port,
+                known_pid=health_pid,
+                pid_verified_by_health=health_pid > 0,
+                force_kill=True,
+            ):
                 _emit_notice(
                     notice,
                     f"未能终止端口 {port} 上的非 systemd 进程 (PID: {health_pid or 'unknown'})，"

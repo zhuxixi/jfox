@@ -443,6 +443,78 @@ class TestProcessDelegation:
         mock_action.assert_called_once_with("stop", DEFAULT_SYSTEMD_UNIT)
         assert removed == [1]
 
+    def test_stop_stale_pid_reused_by_unrelated_process_never_sends_signal(self, monkeypatch):
+        """CR-R1 回归：/health 不可达且 stale PID 已被无关进程复用时，只删 PID 文件、绝不发 SIGTERM。"""
+        removed = []
+        kill_calls = []
+        monkeypatch.setattr(process, "query_systemd_unit", lambda: None)
+        monkeypatch.setattr(
+            process, "_read_pid_file", lambda: {"pid": 54321, "host": "127.0.0.1", "port": 18700}
+        )
+        monkeypatch.setattr(process, "_http_health_check", lambda *a, **kw: None)
+        monkeypatch.setattr(process, "_is_pid_alive", lambda pid: True)
+        monkeypatch.setattr(process, "_is_jfox_daemon_pid", lambda pid: False)
+        monkeypatch.setattr(process, "_remove_pid_file", lambda: removed.append(1))
+        monkeypatch.setattr(process.os, "kill", lambda pid, sig: kill_calls.append((pid, sig)))
+
+        ok = process.stop_daemon()
+
+        assert ok is True
+        assert kill_calls == []
+        assert removed == [1]
+
+    def test_stop_stale_pid_verified_jfox_daemon_cmdline_sends_sigterm(self, monkeypatch):
+        """CR-R1 回归：/health 已释放但 /proc 确认为滞留 jfox.daemon.server 进程时，补发 SIGTERM 释放资源。"""
+        removed = []
+        kill_calls = []
+        alive_seq = iter([True, False])
+        monkeypatch.setattr(process, "query_systemd_unit", lambda: None)
+        monkeypatch.setattr(process, "time", MagicMock())
+        monkeypatch.setattr(process.sys, "platform", "linux")
+        monkeypatch.setattr(
+            process, "_read_pid_file", lambda: {"pid": 54322, "host": "127.0.0.1", "port": 18700}
+        )
+        monkeypatch.setattr(process, "_http_health_check", lambda *a, **kw: None)
+        monkeypatch.setattr(process, "_is_pid_alive", lambda pid: next(alive_seq))
+        monkeypatch.setattr(process, "_is_jfox_daemon_pid", lambda pid: True)
+        monkeypatch.setattr(process, "_remove_pid_file", lambda: removed.append(1))
+        monkeypatch.setattr(process.os, "kill", lambda pid, sig: kill_calls.append((pid, sig)))
+
+        ok = process.stop_daemon()
+
+        assert ok is True
+        assert kill_calls == [(54322, 15)]
+        assert removed == [1]
+
+    def test_is_jfox_daemon_pid_reads_proc_cmdline(self, monkeypatch, tmp_path):
+        """_is_jfox_daemon_pid 仅对含 jfox.daemon.server 的 /proc cmdline 返回 True，否则 fail-closed。"""
+        monkeypatch.setattr(process.sys, "platform", "linux")
+        fake_jfox = tmp_path / "jfox_cmdline"
+        fake_jfox.write_bytes(
+            b"/usr/bin/python3\x00-m\x00jfox.daemon.server\x00--port\x0018700\x00"
+        )
+        fake_other = tmp_path / "other_cmdline"
+        fake_other.write_bytes(b"/usr/bin/firefox\x00--profile\x00default\x00")
+
+        orig_path = process.Path
+
+        def fake_path(arg):
+            if arg == "/proc/1111/cmdline":
+                return fake_jfox
+            if arg == "/proc/2222/cmdline":
+                return fake_other
+            if arg == "/proc/3333/cmdline":
+                return tmp_path / "missing"
+            return orig_path(arg)
+
+        monkeypatch.setattr(process, "Path", fake_path)
+        assert process._is_jfox_daemon_pid(1111) is True
+        assert process._is_jfox_daemon_pid(2222) is False
+        assert process._is_jfox_daemon_pid(3333) is False
+
+        monkeypatch.setattr(process.sys, "platform", "win32")
+        assert process._is_jfox_daemon_pid(1111) is False
+
     def test_delegate_restart_enabled_active_uses_systemctl_restart(
         self, enable_systemd_probe, monkeypatch
     ):
