@@ -18,6 +18,7 @@ import pytest
 from jfox.embedding_backend import EmbeddingBackend
 from jfox.model_downloader import (
     ModelDownloader,
+    _resolve_hf_hub_cache_dir,
     find_hf_hub_snapshot_dir,
     has_complete_sbert_modules,
 )
@@ -142,6 +143,53 @@ class TestHasCompleteSbertModules:
         # When both snapshots are complete, refs/main takes precedence.
         _write_complete_sbert_modules(snap_incomplete)
         assert find_hf_hub_snapshot_dir("BAAI/bge-m3", hub_cache=hub) == snap_incomplete
+
+    def test_resolve_hf_hub_cache_dir_respects_runtime_env_precedence(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        """#754: 运行时环境变量 HF_HUB_CACHE > HUGGINGFACE_HUB_CACHE > HF_HOME/hub 优先于导入期常量。"""
+        stale_const_hub = tmp_path / "stale_import_time_hub"
+        fake_constants = SimpleNamespace(
+            HF_HUB_CACHE=str(stale_const_hub),
+            HUGGINGFACE_HUB_CACHE=str(stale_const_hub),
+        )
+        fake_hf_pkg = SimpleNamespace(constants=fake_constants)
+
+        monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+        monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+        monkeypatch.delenv("HF_HOME", raising=False)
+
+        with patch.dict(
+            "sys.modules",
+            {"huggingface_hub": fake_hf_pkg, "huggingface_hub.constants": fake_constants},
+        ):
+            # 未设环境变量时回退到 huggingface_hub.constants
+            assert _resolve_hf_hub_cache_dir() == stale_const_hub
+            assert ModelDownloader("BAAI/bge-m3")._get_hf_hub_cache() == stale_const_hub
+
+            # 运行时设置 HF_HOME 时必须覆盖导入期常量
+            custom_home = tmp_path / "custom_hf_home"
+            monkeypatch.setenv("HF_HOME", str(custom_home))
+            assert _resolve_hf_hub_cache_dir() == custom_home / "hub"
+            assert ModelDownloader("BAAI/bge-m3")._get_hf_hub_cache() == custom_home / "hub"
+
+            # HUGGINGFACE_HUB_CACHE 优先于 HF_HOME
+            legacy_hub = tmp_path / "legacy_hub"
+            monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(legacy_hub))
+            assert _resolve_hf_hub_cache_dir() == legacy_hub
+
+            # HF_HUB_CACHE 优先于 HUGGINGFACE_HUB_CACHE
+            primary_hub = tmp_path / "primary_hub"
+            monkeypatch.setenv("HF_HUB_CACHE", str(primary_hub))
+            assert _resolve_hf_hub_cache_dir() == primary_hub
+
+            # 空白字符串视为未设置，自动降级至下一优先级
+            monkeypatch.setenv("HF_HUB_CACHE", "   ")
+            assert _resolve_hf_hub_cache_dir() == legacy_hub
+
+            # 显式参数优先级最高
+            explicit_hub = tmp_path / "explicit_hub"
+            assert _resolve_hf_hub_cache_dir(explicit_hub) == explicit_hub
 
 
 class TestLegacyLocalCacheGuard:

@@ -270,6 +270,7 @@ class TestHybridSearchEngine:
             note.title = f"Note {note_id}"
             note.tags = []
             note.archived = False
+            note.status = None
             note.type.value = "permanent" if note_id == "n1" else "session"
             return note
 
@@ -283,12 +284,13 @@ class TestHybridSearchEngine:
                 mode=SearchMode.KEYWORD,
                 note_type="permanent",
                 include_archived=True,
+                include_deprecated=True,
             )
 
             assert len(results) == 1
             assert results[0]["id"] == "n1"
             assert results[0]["metadata"]["type"] == "permanent"
-            # 验证 BM25 搜索时传入了 note_type；仅 note_type 过滤时不应扩展 search_k
+            # 验证 BM25 搜索时传入了 note_type；关闭归档与过时后过滤后，仅 note_type 过滤不应扩展 search_k
             bm25.search.assert_called_once_with("test", top_k=5, note_type="permanent")
         finally:
             note_module.load_note_by_id = original_load
@@ -311,13 +313,101 @@ class TestHybridSearchEngine:
             {"note_id": "n3", "score": 3.0},
         ]
 
-        # BM25 结果会经过 tags / 归档过滤，需要 mock load_note_by_id
+        # BM25 结果会经过 tags / 归档 / 过时过滤，需要 mock load_note_by_id
         original_load = note_module.load_note_by_id
         mock_note = MagicMock()
         mock_note.content = "note content"
         mock_note.title = "Note"
         mock_note.type.value = "permanent"
         mock_note.archived = False
+        mock_note.status = None
+        mock_note.tags = []
+        note_module.load_note_by_id = lambda nid: mock_note
+
+        try:
+            engine = HybridSearchEngine(vector_store=vs, bm25_index=bm25, rrf_k=60)
+            results = engine.search(
+                "test",
+                top_k=5,
+                mode=SearchMode.HYBRID,
+                note_type="permanent",
+                include_archived=True,
+                include_deprecated=True,
+            )
+
+            # 关闭归档与过时后过滤后，语义分支和 BM25 分支均按 2x 窗口只调用一次并透传 note_type
+            vs.search.assert_called_once_with("test", top_k=10, note_type="permanent", tags=None)
+            bm25.search.assert_called_once_with("test", top_k=10, note_type="permanent")
+
+            # 结果只包含目标类型（语义结果 n1/n2 假设已过滤；BM25 n2/n3 由 mock 模拟已过滤）
+            ids = [r.get("id") or r.get("note_id") for r in results]
+            assert "n1" in ids
+            assert "n2" in ids
+            assert "n3" in ids
+        finally:
+            note_module.load_note_by_id = original_load
+
+    def test_keyword_search_default_excludes_deprecated_triggers_overfetch(self):
+        """测试 keyword 模式默认排除过时永久笔记时触发 over-fetch 与二次补足（#736/#754）"""
+        from unittest.mock import MagicMock, call
+
+        import jfox.note as note_module
+
+        bm25 = MagicMock()
+        bm25.search.return_value = [{"note_id": "n1", "score": 5.0}]
+
+        original_load = note_module.load_note_by_id
+        mock_note = MagicMock()
+        mock_note.content = "n1 content"
+        mock_note.title = "Note n1"
+        mock_note.tags = []
+        mock_note.archived = False
+        mock_note.status = None
+        mock_note.type.value = "permanent"
+        note_module.load_note_by_id = lambda nid: mock_note
+
+        try:
+            engine = HybridSearchEngine(vector_store=MagicMock(), bm25_index=bm25)
+            results = engine.search(
+                "test",
+                top_k=5,
+                mode=SearchMode.KEYWORD,
+                note_type="permanent",
+                include_archived=True,
+            )
+
+            assert [r["id"] for r in results] == ["n1"]
+            assert bm25.search.call_args_list == [
+                call("test", top_k=25, note_type="permanent"),
+                call("test", top_k=50, note_type="permanent"),
+            ]
+        finally:
+            note_module.load_note_by_id = original_load
+
+    def test_hybrid_search_default_excludes_deprecated_triggers_overfetch(self):
+        """测试 hybrid 模式默认排除过时永久笔记时触发 over-fetch 与二次补足（#736/#754）"""
+        from unittest.mock import MagicMock, call
+
+        import jfox.note as note_module
+
+        vs = MagicMock()
+        vs.search.return_value = [
+            {"id": "n1", "document": "doc1", "score": 0.9},
+            {"id": "n2", "document": "doc2", "score": 0.7},
+        ]
+        bm25 = MagicMock()
+        bm25.search.return_value = [
+            {"note_id": "n2", "score": 5.0},
+            {"note_id": "n3", "score": 3.0},
+        ]
+
+        original_load = note_module.load_note_by_id
+        mock_note = MagicMock()
+        mock_note.content = "note content"
+        mock_note.title = "Note"
+        mock_note.type.value = "permanent"
+        mock_note.archived = False
+        mock_note.status = None
         mock_note.tags = []
         note_module.load_note_by_id = lambda nid: mock_note
 
@@ -331,15 +421,15 @@ class TestHybridSearchEngine:
                 include_archived=True,
             )
 
-            # 语义分支和 BM25 分支都应传入 note_type
-            vs.search.assert_called_once_with("test", top_k=10, note_type="permanent", tags=None)
-            bm25.search.assert_called_once_with("test", top_k=10, note_type="permanent")
-
-            # 结果只包含目标类型（语义结果 n1/n2 假设已过滤；BM25 n2/n3 由 mock 模拟已过滤）
-            ids = [r.get("id") or r.get("note_id") for r in results]
-            assert "n1" in ids
-            assert "n2" in ids
-            assert "n3" in ids
+            assert {r.get("id") or r.get("note_id") for r in results} == {"n1", "n2", "n3"}
+            assert vs.search.call_args_list == [
+                call("test", top_k=25, note_type="permanent", tags=None),
+                call("test", top_k=50, note_type="permanent", tags=None),
+            ]
+            assert bm25.search.call_args_list == [
+                call("test", top_k=25, note_type="permanent"),
+                call("test", top_k=50, note_type="permanent"),
+            ]
         finally:
             note_module.load_note_by_id = original_load
 

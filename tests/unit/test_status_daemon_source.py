@@ -59,6 +59,18 @@ def _invoke(cli, *args):
     return result
 
 
+def _extract_status_table_value(output: str, label: str) -> str:
+    """从 jfox status 渲染的 Rich 表格按属性名提取对应单元格值（抗 Base Path 随机字符抖动）。"""
+    for raw_line in output.splitlines():
+        stripped = raw_line.strip()
+        for sep in ("│", "|"):
+            if stripped.startswith(sep) and stripped.endswith(sep):
+                key, found, val = stripped[1:-1].partition(sep)
+                if found and key.strip() == label:
+                    return val.strip()
+    raise AssertionError(f"Row {label!r} not found in status table:\n{output}")
+
+
 class TestDaemonRunning:
     """A2/A4：daemon 在跑时三格式都用 daemon 值。"""
 
@@ -109,9 +121,26 @@ class TestNoDaemon:
         _reset_global_config_cache()
         out = _invoke(cli).output
 
-        assert "Backend Source" in out
-        assert "unloaded" in out
-        assert "512" not in out
+        assert _extract_status_table_value(out, "Backend Source") == "unloaded"
+        dimension = _extract_status_table_value(out, "Dimension")
+        assert dimension == "unknown"
+        assert "512" not in dimension
+
+    def test_table_dimension_assertion_ignores_512_in_base_path(self, no_daemon):
+        from tests.utils.temp_kb import temp_kb_registered
+
+        _reset_global_config_cache()
+        with temp_kb_registered("zk_test_0f3e5512") as kb_name:
+            _reset_global_config_cache()
+            result = runner.invoke(app, ["status", "--kb", kb_name])
+            assert result.exit_code == 0, result.output
+            out = result.output
+
+        assert "512" in out
+        assert _extract_status_table_value(out, "Backend Source") == "unloaded"
+        assert _extract_status_table_value(out, "Dimension") == "unknown"
+        # 反向验证：若 Dimension 行真被伪造为 512，提取器应准确捕获
+        assert _extract_status_table_value("│ Dimension │ 512 │", "Dimension") == "512"
 
 
 class TestStatusSingleProbeReuse:
