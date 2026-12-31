@@ -2,6 +2,26 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
+## [1.28.0] - 2026-12-31
+
+### Features
+
+- **index**: skip unchanged notes in index rebuild via content_sha256 (#693) (#774)
+- **daemon**: add opt-in background auto-upgrade with safe systemd restart (#747) (#764)
+- **daemon**: auto-delegate lifecycle commands to Linux systemd user service (#744) (#763)
+- **eval**: add monthly radar-run orchestration, idempotent GitHub proposals, and Zima PJob templates (#721) (#760)
+
+### Fixes
+
+- **tests**: resolve #754 nightly test failures and harden HF cache/status test isolation (#762)
+- **daemon**: eliminate dual server module split and surface mount sync semantic degradation (#755) (#761)
+
+### Performance
+
+- **index**: add batched encoding and ChromaDB upsert for rebuild and repair (#691) (#766)
+
+[1.28.0]: https://github.com/zhuxixi/jfox/compare/v1.27.0...v1.28.0
+
 ## [1.27.0] - 2026-12-29
 
 ### Features
