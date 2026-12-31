@@ -647,16 +647,98 @@ class EmbeddingBackend:
                 encode_mode=mode,
                 has_title_or_content=(titles is not None or contents is not None),
             )
-            try:
-                if mode == "document" and titles is None and contents is None:
-                    return self._daemon_client.encode(texts, batch_size=batch_size)
+            from .daemon.client import DaemonEncodeError
+            from .encode_scheduler import CudaOomSingleItemError, encode_with_oom_backoff
+
+            def _call_daemon_chunk(
+                sub_texts: List[str],
+                cur_bs: int,
+                sub_titles: Optional[List[Optional[str]]],
+                sub_contents: Optional[List[str]],
+            ) -> np.ndarray:
+                if mode == "document" and sub_titles is None and sub_contents is None:
+                    return self._daemon_client.encode(sub_texts, batch_size=cur_bs)
                 return self._daemon_client.encode(
-                    texts,
-                    batch_size=batch_size,
+                    sub_texts,
+                    batch_size=cur_bs,
                     mode=mode,
-                    titles=list(titles) if titles is not None else None,
-                    contents=list(contents) if contents is not None else None,
+                    titles=sub_titles,
+                    contents=sub_contents,
                 )
+
+            try:
+                return _call_daemon_chunk(
+                    texts,
+                    batch_size,
+                    list(titles) if titles is not None else None,
+                    list(contents) if contents is not None else None,
+                )
+            except DaemonEncodeError as e:
+                if daemon_only:
+                    raise
+                if e.retryable_split and len(texts) > 1:
+                    logger.warning(
+                        "Daemon 批次编码返回 HTTP %d（%s），保持 daemon 连接并尝试客户端拆半重试: %s",
+                        e.status_code,
+                        e.error_code or "error",
+                        e,
+                    )
+                    try:
+                        # 首次整批已失败，直接从拆半后的左右两半继续，避免重复同一失败请求
+                        mid = len(texts) // 2
+                        t_list = list(titles) if titles is not None else None
+                        c_list = list(contents) if contents is not None else None
+
+                        def _is_retryable_daemon(exc: BaseException) -> bool:
+                            return isinstance(exc, DaemonEncodeError) and exc.retryable_split
+
+                        left_arr, _ = encode_with_oom_backoff(
+                            texts[:mid],
+                            batch_size=max(1, min(batch_size, mid)),
+                            encode_fn=_call_daemon_chunk,
+                            titles=t_list[:mid] if t_list is not None else None,
+                            contents=c_list[:mid] if c_list is not None else None,
+                            is_retryable_fn=_is_retryable_daemon,
+                        )
+                        right_arr, _ = encode_with_oom_backoff(
+                            texts[mid:],
+                            batch_size=max(1, min(batch_size, len(texts) - mid)),
+                            encode_fn=_call_daemon_chunk,
+                            titles=t_list[mid:] if t_list is not None else None,
+                            contents=c_list[mid:] if c_list is not None else None,
+                            is_retryable_fn=_is_retryable_daemon,
+                        )
+                        import numpy as np
+
+                        return np.concatenate([left_arr, right_arr], axis=0)
+                    except CudaOomSingleItemError as single_err:
+                        # 保持 _use_daemon = True，绝不退回本地另起第二份模型（#776）
+                        cause = single_err.__cause__
+                        logger.error(
+                            "Daemon 拆半至单篇仍编码失败，保持 daemon 连接不回退本地加载: %s",
+                            cause or single_err,
+                        )
+                        if isinstance(cause, DaemonEncodeError):
+                            raise cause from single_err
+                        raise
+                    except DaemonEncodeError as inner_err:
+                        logger.error(
+                            "Daemon 拆半重试仍返回服务端错误，保持 daemon 连接不回退本地加载: %s",
+                            inner_err,
+                        )
+                        raise
+                    except Exception as transport_err:
+                        logger.warning("Daemon 拆半重试期间连接中断，回退到本地: %s", transport_err)
+                        self._use_daemon = False
+                else:
+                    # 单篇 OOM / 服务端错误或 4xx 请求错误：daemon 仍在线，绝不毒化 _use_daemon
+                    logger.error(
+                        "Daemon 编码返回 HTTP %d（%s），保持 daemon 连接不回退本地加载: %s",
+                        e.status_code,
+                        e.error_code or "error",
+                        e,
+                    )
+                    raise
             except Exception as e:
                 if daemon_only:
                     raise
@@ -668,6 +750,14 @@ class EmbeddingBackend:
         if self.model is None:
             self.load()
 
+        from .encode_scheduler import (
+            clear_cuda_cache,
+            encode_with_oom_backoff,
+            maybe_release_cuda_cache,
+        )
+
+        device = self._resolved_device
+        had_oom = False
         try:
             raw_prompts = getattr(self.model, "prompts", None)
             available_prompts = raw_prompts if isinstance(raw_prompts, dict) else None
@@ -679,16 +769,45 @@ class EmbeddingBackend:
                 contents=contents,
                 available_prompts=available_prompts,
             )
-            return self.model.encode(
+
+            def _local_encode_chunk(
+                sub_texts: List[str],
+                cur_bs: int,
+                _sub_titles: Optional[List[Optional[str]]],
+                _sub_contents: Optional[List[str]],
+            ) -> np.ndarray:
+                return self.model.encode(
+                    sub_texts,
+                    batch_size=cur_bs,
+                    show_progress_bar=False,
+                    convert_to_numpy=True,
+                    **extra_kwargs,
+                )
+
+            def _log_local_split(
+                seg_len: int, left_len: int, right_len: int, exc: BaseException
+            ) -> None:
+                logger.warning(
+                    "本地编码命中 CUDA OOM（batch=%d），清理显存缓存并拆半为 %d + %d 重试: %s",
+                    seg_len,
+                    left_len,
+                    right_len,
+                    exc,
+                )
+
+            result, had_oom = encode_with_oom_backoff(
                 prepared_texts,
                 batch_size=batch_size,
-                show_progress_bar=False,
-                convert_to_numpy=True,
-                **extra_kwargs,
+                encode_fn=_local_encode_chunk,
+                clear_cache_fn=lambda: clear_cuda_cache(device),
+                on_oom_split=_log_local_split,
             )
+            return result
         except Exception as e:
             logger.error(f"编码失败: {e}")
             raise
+        finally:
+            maybe_release_cuda_cache(device, had_oom=had_oom)
 
     def encode_single(
         self,

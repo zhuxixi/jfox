@@ -27,6 +27,10 @@ from watchdog.observers import Observer
 
 from .config import ZKConfig
 from .embedding_backend import EmbedDependencyMissingError
+from .encode_scheduler import (
+    sort_note_files_by_size_bucket,
+    sort_notes_by_length_bucket,
+)
 from .index_state import (
     RuntimeModelIdentity,
     evaluate_index_compatibility,
@@ -39,6 +43,7 @@ from .vector_store import (
     VectorStore,
     _build_note_metadata,
     _dedupe_batch_notes,
+    _safe_note_text_len,
     _validate_batch_size,
 )
 
@@ -613,9 +618,14 @@ class Indexer:
             upsert_batch_fn = getattr(self.vector_store, "upsert_notes_batch", None)
             add_batch_fn = getattr(self.vector_store, "add_notes_batch", None)
             processed = 0
+            ordered_notes = (
+                sort_notes_by_length_bucket(notes, _safe_note_text_len)
+                if total > 1
+                else list(notes)
+            )
 
             for start in range(0, total, batch_size):
-                chunk = list(notes[start : start + batch_size])
+                chunk = list(ordered_notes[start : start + batch_size])
                 aborted = False
                 try:
                     if callable(upsert_batch_fn):
@@ -753,9 +763,11 @@ class Indexer:
             upsert_batch_fn = getattr(self.vector_store, "upsert_notes_batch", None)
             add_batch_fn = getattr(self.vector_store, "add_notes_batch", None)
             processed = 0
+            # 按文件大小粗分桶：短文件保持原字母序满批编码，长文件集中在末尾由 VectorStore 缩批隔离（#776）
+            ordered_files = sort_note_files_by_size_bucket(note_files)
 
             for start in range(0, total, batch_size):
-                chunk_files = note_files[start : start + batch_size]
+                chunk_files = ordered_files[start : start + batch_size]
                 loaded_notes: List[Any] = []
                 for note_file in chunk_files:
                     try:
