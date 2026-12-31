@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import logging
 import os
+import sys
 import threading
 from contextlib import asynccontextmanager
 from typing import List, Literal, Optional
@@ -55,6 +56,9 @@ def _load_model() -> None:
     """
     global _backend
     os.environ["JFOX_DAEMON_PROCESS"] = "1"
+    # Linux 上在首次初始化 CUDA 分配器前默认启用可扩展显存段，降低长短批交替引发的碎片（#776）
+    if sys.platform.startswith("linux"):
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     from ..embedding_backend import get_backend, reset_backend
 
     try:
@@ -680,6 +684,8 @@ class HealthResponse(BaseModel):
     device: str  # 实际使用的设备
     pid: int
     adapter_fingerprint: Optional[str] = None
+    vram_free_mb: Optional[int] = None
+    vram_total_mb: Optional[int] = None
 
 
 class EncodeRequest(BaseModel):
@@ -760,16 +766,25 @@ def health():
             "device": "none",
             "pid": os.getpid(),
             "adapter_fingerprint": None,
+            "vram_free_mb": None,
+            "vram_total_mb": None,
         }
+    from ..encode_scheduler import query_cuda_memory_mb
+
     raw_fp = getattr(_backend, "adapter_fingerprint", None)
     adapter_fp = raw_fp if isinstance(raw_fp, str) else None
+    raw_device = getattr(_backend, "resolved_device", "unknown")
+    device_str = raw_device if isinstance(raw_device, str) else "unknown"
+    vram_free_mb, vram_total_mb = query_cuda_memory_mb(device_str)
     return HealthResponse(
         status="ok",
         model=_backend.model_name,
         dimension=_backend.dimension,
-        device=_backend.resolved_device,
+        device=device_str,
         pid=os.getpid(),
         adapter_fingerprint=adapter_fp,
+        vram_free_mb=vram_free_mb,
+        vram_total_mb=vram_total_mb,
     )
 
 
@@ -783,19 +798,61 @@ def shutdown():
 
 @app.post("/encode")
 def encode(req: EncodeRequest):
-    """批量文本编码（模型不可用时返回结构化 503，不崩）"""
+    """批量文本编码（模型不可用返回 503；遇 CUDA OOM 自动清缓存拆半重试，单篇仍 OOM 返回 507）"""
     if _backend is None:
         raise HTTPException(status_code=503, detail="embedding model unavailable")
-    if req.mode == "document" and req.titles is None and req.contents is None:
-        embeddings = _backend.encode(req.texts, batch_size=req.batch_size)
-    else:
-        embeddings = _backend.encode(
+
+    from ..encode_scheduler import (
+        CudaOomSingleItemError,
+        clear_cuda_cache,
+        encode_with_oom_backoff,
+        maybe_release_cuda_cache,
+    )
+
+    device = getattr(_backend, "resolved_device", None)
+    had_oom = False
+
+    def _run_chunk(sub_texts, cur_bs, sub_titles, sub_contents):
+        if req.mode == "document" and sub_titles is None and sub_contents is None:
+            return _backend.encode(sub_texts, batch_size=cur_bs)
+        return _backend.encode(
+            sub_texts,
+            batch_size=cur_bs,
+            mode=req.mode,
+            titles=sub_titles,
+            contents=sub_contents,
+        )
+
+    def _log_split(seg_len: int, left_len: int, right_len: int, exc: BaseException) -> None:
+        logger.warning(
+            "Daemon /encode 命中 CUDA OOM（batch=%d），清理显存缓存并拆半为 %d + %d 重试: %s",
+            seg_len,
+            left_len,
+            right_len,
+            exc,
+        )
+
+    try:
+        embeddings, had_oom = encode_with_oom_backoff(
             req.texts,
             batch_size=req.batch_size,
-            mode=req.mode,
+            encode_fn=_run_chunk,
+            clear_cache_fn=lambda: clear_cuda_cache(device),
             titles=req.titles,
             contents=req.contents,
+            on_oom_split=_log_split,
         )
+    except CudaOomSingleItemError as exc:
+        had_oom = True
+        clear_cuda_cache(device)
+        logger.error("Daemon /encode 单篇文本仍触发 CUDA OOM，返回 HTTP 507: %s", exc)
+        raise HTTPException(
+            status_code=507,
+            detail={"code": "cuda_oom", "message": str(exc)},
+        ) from exc
+    finally:
+        maybe_release_cuda_cache(device, had_oom=had_oom)
+
     return EncodeResponse(
         embeddings=embeddings.tolist(),
         dimension=_backend.dimension,
@@ -804,18 +861,42 @@ def encode(req: EncodeRequest):
 
 @app.post("/encode_single")
 def encode_single(req: EncodeSingleRequest):
-    """单文本编码（模型不可用时返回结构化 503，不崩）"""
+    """单文本编码（模型不可用返回 503；遇 CUDA OOM 清缓存返回 507，编码后按需回收缓存）"""
     if _backend is None:
         raise HTTPException(status_code=503, detail="embedding model unavailable")
-    if req.mode == "document" and req.title is None and req.content is None:
-        embedding = _backend.encode_single(req.text)
-    else:
-        embedding = _backend.encode_single(
-            req.text,
-            mode=req.mode,
-            title=req.title,
-            content=req.content,
-        )
+
+    from ..encode_scheduler import (
+        CudaOomSingleItemError,
+        clear_cuda_cache,
+        is_cuda_oom_error,
+        maybe_release_cuda_cache,
+    )
+
+    device = getattr(_backend, "resolved_device", None)
+    had_oom = False
+    try:
+        if req.mode == "document" and req.title is None and req.content is None:
+            embedding = _backend.encode_single(req.text)
+        else:
+            embedding = _backend.encode_single(
+                req.text,
+                mode=req.mode,
+                title=req.title,
+                content=req.content,
+            )
+    except Exception as exc:
+        if isinstance(exc, CudaOomSingleItemError) or is_cuda_oom_error(exc):
+            had_oom = True
+            clear_cuda_cache(device)
+            logger.error("Daemon /encode_single 触发 CUDA OOM，返回 HTTP 507: %s", exc)
+            raise HTTPException(
+                status_code=507,
+                detail={"code": "cuda_oom", "message": str(exc)},
+            ) from exc
+        raise
+    finally:
+        maybe_release_cuda_cache(device, had_oom=had_oom)
+
     return EncodeSingleResponse(
         embedding=embedding.tolist(),
         dimension=_backend.dimension,

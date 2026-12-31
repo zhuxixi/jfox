@@ -23,6 +23,12 @@ from .embedding_backend import (
     is_embedding_service_available,
     resolve_runtime_identity_from_backend,
 )
+from .encode_scheduler import (
+    EncodeBudget,
+    plan_length_bucketed_batches,
+    query_cuda_memory_mb,
+    resolve_encode_budget,
+)
 from .index_state import (
     STATE_FILENAME,
     IndexFingerprint,
@@ -97,6 +103,60 @@ def _dedupe_batch_notes(notes: Sequence[Note]) -> List[Note]:
     for idx, n in enumerate(notes):
         last_index_by_id[n.id] = idx
     return [n for idx, n in enumerate(notes) if last_index_by_id.get(n.id) == idx]
+
+
+def _safe_note_text_len(note: Any) -> int:
+    """容错估算笔记编码文本长度（title + content），遇到畸形对象返回 0 不抛错（#776）。"""
+    try:
+        title = getattr(note, "title", "")
+        content = getattr(note, "content", "")
+        t_len = len(title) if isinstance(title, str) else 0
+        c_len = len(content) if isinstance(content, str) else 0
+        return t_len + c_len + 1
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _resolve_backend_encode_budget(backend: Any, batch_size: int) -> EncodeBudget:
+    """从运行期后端只读探测硬件画像并解析动态切批预算（零 load、零 torch 导入，#776）。"""
+    if backend is None or isinstance(backend, NonCallableMock):
+        return resolve_encode_budget(None, max_batch_size=batch_size)
+
+    device: Optional[str] = None
+    free_vram_mb: Optional[int] = None
+    max_seq_length: Optional[int] = None
+
+    use_daemon = getattr(backend, "_use_daemon", None) is True
+    daemon_client = getattr(backend, "_daemon_client", None)
+    model_obj = getattr(backend, "model", None)
+
+    if model_obj is None and use_daemon and daemon_client is not None:
+        if not isinstance(daemon_client, NonCallableMock):
+            raw_dev = getattr(daemon_client, "device", None)
+            if isinstance(raw_dev, str) and raw_dev.strip():
+                device = raw_dev.strip()
+            raw_free = getattr(daemon_client, "vram_free_mb", None)
+            if isinstance(raw_free, int) and not isinstance(raw_free, bool) and raw_free >= 0:
+                free_vram_mb = raw_free
+    elif model_obj is not None:
+        raw_dev = getattr(backend, "resolved_device", None)
+        if not isinstance(raw_dev, str) or raw_dev in ("", "unknown"):
+            raw_dev = getattr(backend, "_resolved_device", None)
+        if isinstance(raw_dev, str) and raw_dev.strip():
+            device = raw_dev.strip()
+            if device.lower().startswith("cuda"):
+                free_vram_mb, _ = query_cuda_memory_mb(device)
+
+    raw_seq = getattr(backend, "loaded_max_seq_length", None)
+    if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0:
+        max_seq_length = raw_seq
+
+    return resolve_encode_budget(
+        device,
+        free_vram_mb=free_vram_mb,
+        max_batch_size=batch_size,
+        max_seq_length=max_seq_length,
+    )
 
 
 def _build_batch_payload(
@@ -895,12 +955,25 @@ class VectorStore:
         if self.collection is None:
             self.init()
 
+        from .daemon.client import DaemonEncodeError
         from .embedding_backend import encode_documents_with_backend
 
-        chunks = _chunk_items(note_list, size)
+        # 所有元素均具备合法字符串 id 时先跨入参去重（保留最后一次），防止长度重排颠倒新旧版本（#776）
+        collapsed_dups = 0
+        planning_notes = note_list
+        if len(note_list) > 1 and all(isinstance(getattr(n, "id", None), str) for n in note_list):
+            deduped_all = _dedupe_batch_notes(note_list)
+            collapsed_dups = len(note_list) - len(deduped_all)
+            planning_notes = deduped_all
+
+        backend_for_budget = self._resolve_backend()
+        budget = _resolve_backend_encode_budget(backend_for_budget, size)
+        planned_groups = plan_length_bucketed_batches(planning_notes, _safe_note_text_len, budget)
+        chunks = [[item for _, item in group] for group in planned_groups]
         processed = 0
 
         for chunk_idx, raw_batch in enumerate(chunks):
+            chunk_advance = len(raw_batch) + (collapsed_dups if chunk_idx == len(chunks) - 1 else 0)
             try:
                 deduped = _dedupe_batch_notes(raw_batch)
                 ids, documents, titles, contents, metadatas = _build_batch_payload(deduped)
@@ -913,7 +986,7 @@ class VectorStore:
                 aborted = self._fallback_write_single_batch(
                     raw_batch, skip_delete=skip_delete, result=result
                 )
-                processed += len(raw_batch)
+                processed += chunk_advance
                 if on_batch_done is not None:
                     on_batch_done(processed, total)
                 if aborted:
@@ -932,7 +1005,7 @@ class VectorStore:
                 raw_embeddings = encode_documents_with_backend(
                     backend,
                     documents,
-                    batch_size=size,
+                    batch_size=min(size, len(deduped)),
                     titles=titles,
                     contents=contents,
                 )
@@ -961,7 +1034,7 @@ class VectorStore:
                         for rem in rem_chunk:
                             rem_id = getattr(rem, "id", "<unknown>")
                             result.failed.append({"id": str(rem_id), "error": fp_warning})
-                    processed += len(raw_batch)
+                    processed += chunk_advance
                     if on_batch_done is not None:
                         on_batch_done(processed, total)
                     break
@@ -1001,10 +1074,19 @@ class VectorStore:
                         for rem in rem_chunk:
                             rem_id = getattr(rem, "id", "<unknown>")
                             result.failed.append({"id": str(rem_id), "error": warning})
-                    processed += len(raw_batch)
+                    processed += chunk_advance
                     if on_batch_done is not None:
                         on_batch_done(processed, total)
                     break
+
+                if len(deduped) == 1 and isinstance(e, DaemonEncodeError):
+                    # 单篇在 daemon 上已明确失败（如 507 cuda_oom），直接记录失败，避免重复触发同一次单篇 OOM
+                    logger.error("Single note %s failed on daemon: %s", deduped[0].id, error_msg)
+                    result.failed.append({"id": deduped[0].id, "error": error_msg})
+                    processed += chunk_advance
+                    if on_batch_done is not None:
+                        on_batch_done(processed, total)
+                    continue
 
                 logger.warning(
                     "Batch write failed for %d note(s) (%s), falling back to single writes",
@@ -1014,7 +1096,7 @@ class VectorStore:
                 aborted = self._fallback_write_single_batch(
                     deduped, skip_delete=skip_delete, result=result
                 )
-                processed += len(raw_batch)
+                processed += chunk_advance
                 if on_batch_done is not None:
                     on_batch_done(processed, total)
                 if aborted:
@@ -1027,7 +1109,7 @@ class VectorStore:
                     break
                 continue
 
-            processed += len(raw_batch)
+            processed += chunk_advance
             if on_batch_done is not None:
                 on_batch_done(processed, total)
 

@@ -45,3 +45,13 @@ If `index verify` passes but results are still stale, verify cannot see the caus
 ## ChromaDB Lock File
 
 If you see errors about ChromaDB lock files, ensure no other `jfox` process is running, then retry. The lock file is auto-cleaned on next startup.
+
+## GPU VRAM Usage and Fragmentation (Linux CUDA)
+
+During full `jfox index rebuild`, JFox automatically groups notes by length, shrinks batches for long notes based on available GPU memory, splits batches on CUDA OOM, and releases idle PyTorch CUDA caches afterward.
+
+On Linux, the embedding daemon sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` by default (unless already configured) to reduce CUDA allocator fragmentation. If you manage the daemon via a custom `systemd` user unit, you can also pin it explicitly in `[Service]`:
+
+```ini
+Environment="PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+```
