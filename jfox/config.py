@@ -62,6 +62,7 @@ class ZKConfig:
     embedding_model: str = "auto"  # auto = 根据 device 自动选择模型
     embedding_dimension: int = 0  # 0 = 动态，由模型决定
     embedding_allow_remote_code: bool = False  # 默认禁 trust_remote_code（#718 / PR #729 A1）
+    embedding_dtype: str = "auto"  # auto / fp16 / bf16 / fp32（#777）
     device: str = "auto"  # auto / cuda / cpu
     batch_size: int = 32
 
@@ -86,6 +87,11 @@ class ZKConfig:
         self.chroma_dir = self.zk_dir / "chroma_db"
         self.embedding_allow_remote_code = _parse_config_bool(
             self.embedding_allow_remote_code, default=False
+        )
+        from .model_adapter import normalize_embedding_dtype
+
+        self.embedding_dtype = normalize_embedding_dtype(
+            self.embedding_dtype, default="auto", strict=False
         )
 
     def ensure_dirs(self):
@@ -119,6 +125,7 @@ class ZKConfig:
             "embedding_model": self.embedding_model,
             "embedding_dimension": self.embedding_dimension,
             "embedding_allow_remote_code": self.embedding_allow_remote_code,
+            "embedding_dtype": self.embedding_dtype,
             "device": self.device,
             "batch_size": self.batch_size,
             "default_semantic_top": self.default_semantic_top,

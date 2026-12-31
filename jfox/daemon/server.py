@@ -69,7 +69,8 @@ def _load_model() -> None:
         _backend = backend
         logger.info(
             f"Daemon: 模型已加载 {_backend.model_name} "
-            f"(device={_backend._resolved_device}, dimension={_backend._resolved_dim})"
+            f"(device={_backend._resolved_device}, dtype={_backend.loaded_dtype}, "
+            f"dimension={_backend._resolved_dim})"
         )
     except Exception as e:
         # 不留半初始化的单例，否则常驻检索栈会复用它
@@ -402,6 +403,7 @@ def _snapshot_kb_config():
         embedding_model=config.embedding_model,
         embedding_dimension=config.embedding_dimension,
         embedding_allow_remote_code=config.embedding_allow_remote_code,
+        embedding_dtype=config.embedding_dtype,
         device=config.device,
         batch_size=config.batch_size,
         default_semantic_top=config.default_semantic_top,
@@ -683,6 +685,7 @@ class HealthResponse(BaseModel):
     dimension: int
     device: str  # 实际使用的设备
     pid: int
+    loaded_dtype: Optional[str] = None
     adapter_fingerprint: Optional[str] = None
     vram_free_mb: Optional[int] = None
     vram_total_mb: Optional[int] = None
@@ -765,6 +768,7 @@ def health():
             "dimension": 0,
             "device": "none",
             "pid": os.getpid(),
+            "loaded_dtype": None,
             "adapter_fingerprint": None,
             "vram_free_mb": None,
             "vram_total_mb": None,
@@ -773,6 +777,8 @@ def health():
 
     raw_fp = getattr(_backend, "adapter_fingerprint", None)
     adapter_fp = raw_fp if isinstance(raw_fp, str) else None
+    raw_dtype = getattr(_backend, "loaded_dtype", None)
+    loaded_dtype = raw_dtype.strip() if isinstance(raw_dtype, str) and raw_dtype.strip() else None
     raw_device = getattr(_backend, "resolved_device", "unknown")
     device_str = raw_device if isinstance(raw_device, str) else "unknown"
     vram_free_mb, vram_total_mb = query_cuda_memory_mb(device_str)
@@ -782,6 +788,7 @@ def health():
         dimension=_backend.dimension,
         device=device_str,
         pid=os.getpid(),
+        loaded_dtype=loaded_dtype,
         adapter_fingerprint=adapter_fp,
         vram_free_mb=vram_free_mb,
         vram_total_mb=vram_total_mb,

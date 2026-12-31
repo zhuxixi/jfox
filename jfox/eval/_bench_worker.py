@@ -289,6 +289,7 @@ def execute_worker_request(req: Mapping[str, Any]) -> Dict[str, Any]:
         from ..bm25_index import BM25Index
         from ..config import ZKConfig
         from ..embedding_backend import EmbeddingBackend, encode_query_with_backend
+        from ..model_adapter import resolve_embedding_dtype_preference
         from ..mount.filters import load_mounted_note
         from ..note_index import NoteIndex
         from ..search_engine import SearchMode, create_search_engine_for_kb
@@ -305,10 +306,15 @@ def execute_worker_request(req: Mapping[str, Any]) -> Dict[str, Any]:
 
         reset_gpu_peak_memory_stats(effective_device)
 
+        embedding_dtype = resolve_embedding_dtype_preference(
+            req.get("embedding_dtype", "auto"),
+            os.environ.get("JFOX_EMBED_DTYPE"),
+        )
         backend = EmbeddingBackend(
             model_name=model_id,
             device=effective_device,
             allow_remote_code=allow_remote_code,
+            embedding_dtype=embedding_dtype,
             use_daemon=False,
             offline=offline,
         )

@@ -83,7 +83,13 @@ for _lib in (
 logger = logging.getLogger(__name__)
 
 # config set 支持的配置项
-_VALID_CONFIG_KEYS = {"device", "embedding_model", "batch_size", "embedding_allow_remote_code"}
+_VALID_CONFIG_KEYS = {
+    "device",
+    "embedding_model",
+    "batch_size",
+    "embedding_allow_remote_code",
+    "embedding_dtype",
+}
 
 # 创建应用
 app = typer.Typer(
@@ -216,8 +222,17 @@ def _print_embed_refusal(output_format: str, context: str):
         print(f"✗ {hint}", file=sys.stderr)
 
 
+def _clean_optional_dtype(value: Any) -> Optional[str]:
+    """规整可选 loaded_dtype 字符串（非字符串或空串返回 None）。"""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped:
+            return stripped
+    return None
+
+
 def _status_backend_payload(local: dict, daemon_info: Optional[dict]) -> dict:
-    """#363 组装 status 的 backend 块（纯函数，json/yaml/table 三态共用）。
+    """#363 / #777 组装 status 的 backend 块（纯函数，json/yaml/table 三态共用）。
 
     daemon 在跑时它就是 embedding 的真实服务方，用其自报值覆盖本地快照；
     否则退回进程内 backend 快照，并用 source 标明可信度。
@@ -228,6 +243,7 @@ def _status_backend_payload(local: dict, daemon_info: Optional[dict]) -> dict:
             "model": daemon_info.get("model") or "unknown",
             "dimension": daemon_info.get("dimension"),
             "source": "daemon",
+            "loaded_dtype": _clean_optional_dtype(daemon_info.get("loaded_dtype")),
         }
 
     device = local.get("type") or "unknown"
@@ -237,12 +253,14 @@ def _status_backend_payload(local: dict, daemon_info: Optional[dict]) -> dict:
             "model": local.get("model"),
             "dimension": local.get("dimension"),
             "source": "local",
+            "loaded_dtype": _clean_optional_dtype(local.get("loaded_dtype")),
         }
     return {
         "type": device,
         "model": local.get("model") or "auto (未加载)",
         "dimension": None,
         "source": "unloaded",
+        "loaded_dtype": None,
     }
 
 
@@ -2176,6 +2194,10 @@ def _config_set_impl(key: str, value: str):
         parsed_value = int(value)
     elif key == "embedding_allow_remote_code":
         parsed_value = _parse_cli_bool_config(key, value)
+    elif key == "embedding_dtype":
+        from .model_adapter import normalize_embedding_dtype
+
+        parsed_value = normalize_embedding_dtype(value, strict=True)
 
     # 写入配置
     data[key] = parsed_value
@@ -2214,6 +2236,7 @@ def config_cmd(
         jfox config set embedding_model BAAI/bge-m3
         jfox config set embedding_model auto
         jfox config set embedding_allow_remote_code true
+        jfox config set embedding_dtype auto
     """
     try:
         if action == "set":
@@ -2305,6 +2328,7 @@ def _status_impl(output_format: str, json_output: bool):
         "model": backend.model_name,
         "loaded": backend.model is not None,
         "dimension": backend.dimension,
+        "loaded_dtype": backend.loaded_dtype,
     }
     daemon_info = get_daemon_status()
 
@@ -2355,6 +2379,7 @@ def _status_impl(output_format: str, json_output: bool):
         table.add_row("Backend", result["backend"]["type"])
         table.add_row("Model", result["backend"]["model"])
         table.add_row("Dimension", _display_dimension(result["backend"]["dimension"]))
+        table.add_row("Loaded Dtype", result["backend"].get("loaded_dtype") or "unknown")
         table.add_row("Backend Source", result["backend"]["source"])
         table.add_row(
             "Embed Component",
@@ -5575,6 +5600,7 @@ def daemon(
             table.add_row("模型", info["model"])
             table.add_row("维度", _display_dimension(info.get("dimension")))
             table.add_row("设备", info.get("device", "unknown"))
+            table.add_row("加载精度", info.get("loaded_dtype") or "未上报（旧版 daemon）")
             table.add_row("适配指纹", info.get("adapter_fingerprint") or "未上报（旧版 daemon）")
             console.print(table)
         else:
@@ -5762,6 +5788,10 @@ def daemon(
                     table.add_row("模型", info.get("model", "unknown"))
                     table.add_row("维度", _display_dimension(info.get("dimension")))
                     table.add_row("设备", info.get("device", "unknown"))
+                    table.add_row(
+                        "加载精度",
+                        info.get("loaded_dtype") or "[dim]未上报（旧版 daemon）[/dim]",
+                    )
                     table.add_row(
                         "适配指纹",
                         info.get("adapter_fingerprint") or "[dim]未上报（旧版 daemon）[/dim]",

@@ -22,7 +22,9 @@ from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Set, T
 logger = logging.getLogger(__name__)
 
 EncodeMode = Literal["document", "query"]
-DtypePolicy = Literal["default", "prefer_bf16", "no_fp16", "fp32"]
+DtypePolicy = Literal["default", "prefer_gpu_half", "prefer_bf16", "no_fp16", "fp32"]
+UserDtypePreference = Literal["auto", "fp16", "bf16", "fp32"]
+VALID_EMBEDDING_DTYPES: Tuple[UserDtypePreference, ...] = ("auto", "fp16", "bf16", "fp32")
 ProfileSource = Literal["builtin", "auto_probe", "fallback"]
 IncompatibleReason = Literal[
     "requires_trust_remote_code",
@@ -86,14 +88,17 @@ class ModelProfile:
 
 
 # 内置主流开源模型画像（按精确模型 ID 匹配）
-# 注意：BAAI/bge-m3 与 BAAI/bge-small-zh-v1.5 保持无指令、default 精度，
-# 确保与既有索引、阈值及构造签名 100% 向后兼容。
+# 注意：
+# - BAAI/bge-m3 经 RTX 2080 Ti (SM 7.5) 黄金集与真实语料实测零掉点且余弦相似度 0.999998，
+#   默认启用 prefer_gpu_half（SM 7.x 用 fp16、SM >= 8.0 用 bf16、CPU/SM < 7.0 保持 fp32），
+#   且不改变 adapter_fingerprint 以保持存量 FP32 索引 100% 向后兼容（#777）。
+# - BAAI/bge-small-zh-v1.5 保持无指令、default 精度，确保 CPU 默认构造签名不变。
 BUILTIN_MODEL_PROFILES: Dict[str, ModelProfile] = {
     "BAAI/bge-m3": ModelProfile(
         model_id="BAAI/bge-m3",
         default_dimension=1024,
         max_seq_length=8192,
-        dtype_policy="default",
+        dtype_policy="prefer_gpu_half",
         source="builtin",
     ),
     "BAAI/bge-small-zh-v1.5": ModelProfile(
@@ -388,24 +393,122 @@ def resolve_model_profile(
     return ModelProfile(model_id=model_name, source="fallback")
 
 
+def normalize_embedding_dtype(
+    value: Any,
+    *,
+    default: UserDtypePreference = "auto",
+    strict: bool = False,
+) -> UserDtypePreference:
+    """规整用户配置的 embedding_dtype（纯函数，#777）。
+
+    仅接受 auto / fp16 / bf16 / fp32（大小写与首尾空白不敏感）。
+    - strict=True（用于 `jfox config set`）：非法值抛 ValueError；
+    - strict=False（用于 YAML 加载与环境变量解析）：记 WARNING 并 fail-closed 回落 default。
+    """
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in VALID_EMBEDDING_DTYPES:
+            return norm  # type: ignore[return-value]
+    allowed = ", ".join(VALID_EMBEDDING_DTYPES)
+    if strict:
+        raise ValueError(f"embedding_dtype 仅支持 {allowed}，收到: {value!r}")
+    logger.warning(
+        "Invalid embedding_dtype %r (allowed: %s); falling back to %r",
+        value,
+        allowed,
+        default,
+    )
+    return default
+
+
+def resolve_embedding_dtype_preference(
+    config_value: Any,
+    env_value: Optional[str],
+) -> UserDtypePreference:
+    """解析生效的 embedding_dtype 偏好（纯函数，fail-closed，#777）。
+
+    优先级：非空环境变量 JFOX_EMBED_DTYPE > ZKConfig.embedding_dtype > "auto"。
+    非法非空环境变量按 fail-closed 直接回落 "auto" 并记 WARNING。
+    """
+    if env_value is not None and isinstance(env_value, str) and env_value.strip():
+        return normalize_embedding_dtype(env_value, default="auto", strict=False)
+    if config_value is None:
+        return "auto"
+    return normalize_embedding_dtype(config_value, default="auto", strict=False)
+
+
 def resolve_torch_dtype_name(
     dtype_policy: DtypePolicy,
     device: str,
     cuda_capability: Optional[Tuple[int, int]] = None,
+    *,
+    preferred_dtype: UserDtypePreference = "auto",
 ) -> Optional[str]:
-    """根据模型精度策略、目标设备与 CUDA Compute Capability 解析目标精度名。
+    """根据模型精度策略、目标设备、CUDA 算力与用户偏好解析目标精度名（纯函数，#717/#777）。
 
     返回值：
-    - None：保持 SentenceTransformer 默认行为，不传额外 dtype 参数；
-    - "bfloat16"：仅在 CUDA Ampere 及以上（SM >= 8.0）启用；
-    - "float32"：Turing（如 RTX 2080 Ti SM 7.5）、CPU、未知算力或显式 fp32 策略。
+    - None：保持 SentenceTransformer 默认行为，不传额外 dtype 参数（仅 default 策略 + auto 偏好）；
+    - "bfloat16"：CUDA Ampere 及以上（SM >= 8.0）；
+    - "float16"：CUDA Volta/Turing 及以上（SM >= 7.0）且策略允许半精度（prefer_gpu_half 或用户显式 fp16）；
+    - "float32"：CPU、MPS、老旧显卡（SM < 7.0）、未知算力、显式 fp32 或触发安全降级保护时。
     """
+    valid_policies = ("default", "prefer_gpu_half", "prefer_bf16", "no_fp16", "fp32")
+    if dtype_policy not in valid_policies:
+        raise ValueError(f"Unsupported dtype_policy: {dtype_policy!r}")
+    if preferred_dtype not in VALID_EMBEDDING_DTYPES:
+        raise ValueError(f"Unsupported preferred_dtype: {preferred_dtype!r}")
+
+    is_cuda = isinstance(device, str) and device.strip().lower().startswith("cuda")
+
+    if preferred_dtype == "fp32":
+        return "float32"
+
+    if preferred_dtype == "fp16":
+        if not is_cuda:
+            logger.warning(
+                "embedding_dtype='fp16' 仅支持 CUDA GPU，当前设备 %r 将强制保持 float32",
+                device,
+            )
+            return "float32"
+        if cuda_capability is None or cuda_capability < (7, 0):
+            logger.warning(
+                "embedding_dtype='fp16' 需要 CUDA SM >= 7.0（当前算力 %r），已安全回落 float32",
+                cuda_capability,
+            )
+            return "float32"
+        if dtype_policy == "no_fp16":
+            fallback = "bfloat16" if cuda_capability >= (8, 0) else "float32"
+            logger.warning(
+                "当前模型画像标注 no_fp16（防止 FP16 数值溢出），忽略 fp16 覆写并安全回落 %s",
+                fallback,
+            )
+            return fallback
+        return "float16"
+
+    if preferred_dtype == "bf16":
+        if is_cuda and cuda_capability is not None and cuda_capability >= (8, 0):
+            return "bfloat16"
+        logger.warning(
+            "embedding_dtype='bf16' 需要 CUDA SM >= 8.0（当前设备 %r / 算力 %r），已安全回落 float32",
+            device,
+            cuda_capability,
+        )
+        return "float32"
+
+    # preferred_dtype == "auto"
     if dtype_policy == "default":
         return None
     if dtype_policy == "fp32":
         return "float32"
+    if dtype_policy == "prefer_gpu_half":
+        if is_cuda and cuda_capability is not None:
+            if cuda_capability >= (8, 0):
+                return "bfloat16"
+            if cuda_capability >= (7, 0):
+                return "float16"
+        return "float32"
     if dtype_policy in ("prefer_bf16", "no_fp16"):
-        if device.startswith("cuda") and cuda_capability is not None and cuda_capability >= (8, 0):
+        if is_cuda and cuda_capability is not None and cuda_capability >= (8, 0):
             return "bfloat16"
         return "float32"
     raise ValueError(f"Unsupported dtype_policy: {dtype_policy!r}")
@@ -417,13 +520,19 @@ def build_st_init_spec(
     device: str,
     cuda_capability: Optional[Tuple[int, int]] = None,
     allow_remote_code: bool = False,
+    preferred_dtype: UserDtypePreference = "auto",
 ) -> Tuple[Dict[str, Any], Optional[str]]:
     """构造 SentenceTransformer 声明式初始化规格：(st_kwargs, dtype_name)。
 
-    仅在存在非默认覆写时写入 st_kwargs，确保默认模型（如 BGE-M3 / bge-small-zh）
+    仅在存在非默认覆写时写入 st_kwargs，确保 default 策略模型（如 bge-small-zh）
     返回 ({}, None)，不向 SentenceTransformer 传递多余关键字参数。
     """
-    dtype_name = resolve_torch_dtype_name(profile.dtype_policy, device, cuda_capability)
+    dtype_name = resolve_torch_dtype_name(
+        profile.dtype_policy,
+        device,
+        cuda_capability,
+        preferred_dtype=preferred_dtype,
+    )
     st_kwargs: Dict[str, Any] = {}
     if profile.config_kwargs:
         st_kwargs["config_kwargs"] = dict(profile.config_kwargs)
