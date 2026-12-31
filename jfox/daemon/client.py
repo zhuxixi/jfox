@@ -126,6 +126,7 @@ class DaemonClient:
         self._model: Optional[str] = None
         self._adapter_fingerprint: Optional[str] = None
         self._device: Optional[str] = None
+        self._loaded_dtype: Optional[str] = None
         self._vram_free_mb: Optional[int] = None
         self._vram_total_mb: Optional[int] = None
 
@@ -155,6 +156,10 @@ class DaemonClient:
             raw_device = data.get("device")
             self._device = (
                 raw_device.strip() if isinstance(raw_device, str) and raw_device.strip() else None
+            )
+            raw_dtype = data.get("loaded_dtype")
+            self._loaded_dtype = (
+                raw_dtype.strip() if isinstance(raw_dtype, str) and raw_dtype.strip() else None
             )
             self._vram_free_mb = _parse_optional_nonneg_int(data.get("vram_free_mb"))
             self._vram_total_mb = _parse_optional_nonneg_int(data.get("vram_total_mb"))
@@ -281,6 +286,11 @@ class DaemonClient:
     def device(self) -> Optional[str]:
         """返回最近一次 /health 缓存的设备类型（如 cuda / cpu）。"""
         return self._device
+
+    @property
+    def loaded_dtype(self) -> Optional[str]:
+        """返回最近一次 /health 缓存的实际加载精度（旧版 daemon 缺字段为 None，#777）。"""
+        return self._loaded_dtype
 
     @property
     def vram_free_mb(self) -> Optional[int]:

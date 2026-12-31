@@ -83,6 +83,7 @@ class TestDaemonRunning:
             "model": "BAAI/bge-m3",
             "dimension": 1024,
             "source": "daemon",
+            "loaded_dtype": None,
         }
 
     def test_daemon_model_not_shadowed_by_local_fallback(self, cli, running_daemon):

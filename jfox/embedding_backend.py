@@ -20,7 +20,9 @@ from .model_adapter import (
     detect_daemon_drift,
     get_builtin_profile,
     get_installed_model_types,
+    normalize_embedding_dtype,
     prepare_encode_call,
+    resolve_embedding_dtype_preference,
     resolve_model_profile,
     validate_encode_inputs,
 )
@@ -106,6 +108,7 @@ def format_embed_hint(context: str = "") -> str:
 _GPU_DEFAULT_MODEL = "BAAI/bge-m3"
 _CPU_DEFAULT_MODEL = "BAAI/bge-small-zh-v1.5"
 _TRUST_REMOTE_CODE_ENV = "JFOX_EMBED_TRUST_REMOTE_CODE"
+_EMBED_DTYPE_ENV = "JFOX_EMBED_DTYPE"
 
 
 def resolve_allow_remote_code(config_flag: Any, env_value: Optional[str]) -> bool:
@@ -237,6 +240,7 @@ class EmbeddingBackend:
         *,
         profile: Optional[ModelProfile] = None,
         allow_remote_code: bool = False,
+        embedding_dtype: str = "auto",
         use_daemon: bool = True,
         offline: bool = False,
     ):
@@ -246,6 +250,9 @@ class EmbeddingBackend:
         self.device = device
         self._explicit_profile = profile
         self._allow_remote_code = allow_remote_code
+        self._embedding_dtype = normalize_embedding_dtype(
+            embedding_dtype, default="auto", strict=False
+        )
         self._allow_daemon = bool(use_daemon)
         self._offline = bool(offline)
         self._resolved_profile: Optional[ModelProfile] = None
@@ -578,6 +585,7 @@ class EmbeddingBackend:
                 device=self._resolved_device,
                 cuda_capability=cuda_cap,
                 allow_remote_code=self._allow_remote_code,
+                preferred_dtype=self._embedding_dtype,
             )
             init_kwargs = self._materialize_st_kwargs(st_kwargs, dtype_name)
 
@@ -616,7 +624,8 @@ class EmbeddingBackend:
             )
             logger.info(
                 f"模型已加载: {self.model_name} "
-                f"(device={self._resolved_device}, dimension={self._resolved_dim}, "
+                f"(device={self._resolved_device}, dtype={self._loaded_dtype}, "
+                f"dimension={self._resolved_dim}, "
                 f"profile_source={self._resolved_profile.source})"
             )
         except Exception as e:
@@ -947,7 +956,11 @@ class EmbeddingBackend:
 
     @property
     def loaded_dtype(self) -> Optional[str]:
-        """模型实际加载权重精度（未加载时返回 None）。"""
+        """模型实际加载权重精度（daemon 代理态透传服务端声明；未加载时返回 None）。"""
+        if self.model is None and self._use_daemon and self._daemon_client is not None:
+            remote_dtype = getattr(self._daemon_client, "loaded_dtype", None)
+            if isinstance(remote_dtype, str) and remote_dtype.strip():
+                return remote_dtype.strip()
         return self._loaded_dtype
 
     @property
@@ -1037,10 +1050,15 @@ def get_backend() -> EmbeddingBackend:
             getattr(config, "embedding_allow_remote_code", False),
             os.environ.get(_TRUST_REMOTE_CODE_ENV),
         )
+        embedding_dtype = resolve_embedding_dtype_preference(
+            getattr(config, "embedding_dtype", "auto"),
+            os.environ.get(_EMBED_DTYPE_ENV),
+        )
         _backend = EmbeddingBackend(
             model_name=model_name,
             device=config.device,
             allow_remote_code=allow_remote_code,
+            embedding_dtype=embedding_dtype,
         )
     return _backend
 

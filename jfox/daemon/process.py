@@ -944,6 +944,9 @@ def get_daemon_status() -> Optional[dict]:
     except Exception:  # noqa: BLE001 - systemd probe failure must not break status
         managed_by = "process"
 
+    raw_dtype = health.get("loaded_dtype")
+    loaded_dtype = raw_dtype.strip() if isinstance(raw_dtype, str) and raw_dtype.strip() else None
+
     return {
         "pid": health.get("pid", 0),
         "host": host,
@@ -951,6 +954,7 @@ def get_daemon_status() -> Optional[dict]:
         "model": health.get("model", "unknown"),
         "dimension": health.get("dimension"),
         "device": health.get("device", "unknown"),
+        "loaded_dtype": loaded_dtype,
         "adapter_fingerprint": health.get("adapter_fingerprint"),
         "started_at": pid_data.get("started_at") if pid_data else None,
         "managed_by": managed_by,

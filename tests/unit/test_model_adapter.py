@@ -46,14 +46,16 @@ class TestBuiltinProfilesAndDtype:
         assert expected_ids.issubset(set(BUILTIN_MODEL_PROFILES.keys()))
 
     @pytest.mark.parametrize(
-        ("model_id", "expected_dim"),
+        ("model_id", "expected_dim", "expected_dtype_sm75"),
         [
-            ("BAAI/bge-m3", 1024),
-            ("BAAI/bge-small-zh-v1.5", 512),
+            ("BAAI/bge-m3", 1024, "float16"),
+            ("BAAI/bge-small-zh-v1.5", 512, None),
         ],
         ids=["bge_m3", "bge_small_zh"],
     )
-    def test_default_bge_profiles_produce_empty_init_spec(self, model_id, expected_dim):
+    def test_default_bge_profiles_produce_expected_init_spec(
+        self, model_id, expected_dim, expected_dtype_sm75
+    ):
         profile = resolve_model_profile(model_id)
         assert profile.source == "builtin"
         assert profile.default_dimension == expected_dim
@@ -63,7 +65,7 @@ class TestBuiltinProfilesAndDtype:
 
         st_kwargs, dtype_name = build_st_init_spec(profile, device="cuda", cuda_capability=(7, 5))
         assert st_kwargs == {}
-        assert dtype_name is None
+        assert dtype_name == expected_dtype_sm75
 
     @pytest.mark.parametrize(
         ("policy", "device", "cap", "expected"),
