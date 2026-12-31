@@ -1,6 +1,7 @@
 """ChromaDB 向量存储封装"""
 
 import copy
+import hashlib
 import logging
 import re
 import shutil
@@ -42,6 +43,29 @@ _READ_ONLY_CLEANUP_ATTEMPTS = 3
 
 # 批量编码与 ChromaDB 批量 upsert 的默认批大小（#691）
 DEFAULT_VECTOR_BATCH_SIZE = 32
+
+# ChromaDB metadata 中记录向量输入归一化摘要的键名（#693）
+CONTENT_SHA256_KEY = "content_sha256"
+
+
+def compute_note_content_sha256(title: str, content: str) -> str:
+    """计算笔记向量输入（标题 + 正文）的归一化 SHA-256 十六进制摘要（纯函数，#693）。
+
+    统一将 CRLF/CR 换行归一化为 LF，避免跨平台同步导致误重算。
+    """
+    normalized = f"{title or ''}\n{content or ''}".replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _build_note_metadata(note: Note) -> Dict[str, Any]:
+    """构造单篇笔记写入 ChromaDB 的完整 metadata 字典（全写入口单一真源，#693）。"""
+    return {
+        "title": note.title,
+        "type": note.type.value,
+        "filepath": str(note.filepath),
+        "tags": ",".join(note.tags),
+        CONTENT_SHA256_KEY: compute_note_content_sha256(note.title, note.content),
+    }
 
 
 @dataclass
@@ -89,14 +113,7 @@ def _build_batch_payload(
         documents.append(f"{n.title}\n{n.content}")
         titles.append(n.title)
         contents.append(n.content)
-        metadatas.append(
-            {
-                "title": n.title,
-                "type": n.type.value,
-                "filepath": str(n.filepath),
-                "tags": ",".join(n.tags),
-            }
-        )
+        metadatas.append(_build_note_metadata(n))
     return ids, documents, titles, contents, metadatas
 
 
@@ -621,14 +638,7 @@ class VectorStore:
                 ids=[note.id],
                 documents=[document],
                 embeddings=[embedding],
-                metadatas=[
-                    {
-                        "title": note.title,
-                        "type": note.type.value,
-                        "filepath": str(note.filepath),
-                        "tags": ",".join(note.tags),
-                    }
-                ],
+                metadatas=[_build_note_metadata(note)],
             )
 
             # 5. 空集合首条写入成功（含 reset_collection 后的重建首篇）：覆写最新模型指纹
@@ -1063,6 +1073,131 @@ class VectorStore:
         except Exception as e:
             logger.warning(f"Failed to update filepath metadata for {note_id}: {e}")
             return False
+
+    def update_notes_metadata_batch(
+        self,
+        notes: Sequence[Note],
+        batch_size: int = DEFAULT_VECTOR_BATCH_SIZE,
+    ) -> bool:
+        """仅更新未变更向量的 metadata（如 tags/type/filepath 漂移），不重算 embedding（#693）。
+
+        空序列直接返回 True；底层集合缺少 update 方法或执行异常时返回 False 供调用方回退重算。
+        """
+        size = _validate_batch_size(batch_size)
+        note_list = list(notes)
+        if not note_list:
+            return True
+
+        if self.collection is None:
+            self.init()
+
+        collection = self.collection
+        assert collection is not None
+        update_fn = getattr(collection, "update", None)
+        if not callable(update_fn):
+            return False
+
+        try:
+            for raw_batch in _chunk_items(note_list, size):
+                deduped = _dedupe_batch_notes(raw_batch)
+                ids = [n.id for n in deduped]
+                metadatas = [_build_note_metadata(n) for n in deduped]
+                update_fn(ids=ids, metadatas=metadatas)
+            return True
+        except Exception as e:
+            logger.warning("Batch metadata update failed (%d notes): %s", len(note_list), e)
+            return False
+
+    def get_all_metadatas(self, *, strict: bool = True) -> Dict[str, Dict[str, Any]]:
+        """读取集合内全部笔记 ID 对应的 metadata 字典（#693 增量重建用）。
+
+        单行 None metadata 规整为空字典 ``{}``；当集合不可读、非空 ids 缺 metadatas 或长度不一致时，
+        ``strict=True`` 抛 ``VectorStoreReadError`` 触发上层 fail-closed 全量兜底。
+        """
+        if self.collection is None:
+            self.init()
+
+        try:
+            collection = self.collection
+            assert collection is not None
+            result = collection.get(include=["metadatas"])
+            if not isinstance(result, dict):
+                raise VectorStoreReadError(
+                    f"Unexpected collection.get result type: {type(result).__name__}"
+                )
+            raw_ids = result.get("ids")
+            ids = list(raw_ids) if raw_ids is not None else []
+            if not ids:
+                return {}
+            raw_metas = result.get("metadatas")
+            if raw_metas is None or len(raw_metas) != len(ids):
+                got_len = 0 if raw_metas is None else len(raw_metas)
+                raise VectorStoreReadError(
+                    f"Corrupt metadata response: ids={len(ids)}, metadatas={got_len}"
+                )
+            mapped: Dict[str, Dict[str, Any]] = {}
+            for nid, meta in zip(ids, raw_metas):
+                if meta is None:
+                    mapped[str(nid)] = {}
+                elif isinstance(meta, dict):
+                    mapped[str(nid)] = dict(meta)
+                else:
+                    raise VectorStoreReadError(
+                        f"Invalid metadata entry for note {nid}: {type(meta).__name__}"
+                    )
+            return mapped
+        except VectorStoreReadError:
+            if strict:
+                raise
+            return {}
+        except Exception as e:
+            if strict:
+                raise VectorStoreReadError(f"Failed to read vector metadatas: {e}") from e
+            logger.error(f"Failed to read vector metadatas: {e}")
+            return {}
+
+    def peek_dimension(self, *, strict: bool = True) -> Optional[int]:
+        """探测集合首条向量的真实维度并检验集合健康可读（#693）。
+
+        - 空集合返回 ``None``；
+        - 非空集合返回正整数维度；若 peek 异常、缺 embeddings 或维度非法，
+          ``strict=True`` 抛 ``VectorStoreReadError``。
+        """
+        if self.collection is None:
+            self.init()
+
+        try:
+            collection = self.collection
+            assert collection is not None
+            peek_fn = getattr(collection, "peek", None)
+            if not callable(peek_fn):
+                raise VectorStoreReadError("Collection does not support peek()")
+            res = peek_fn(limit=1)
+            if not isinstance(res, dict):
+                raise VectorStoreReadError(
+                    f"Unexpected collection.peek result type: {type(res).__name__}"
+                )
+            raw_ids = res.get("ids")
+            ids = list(raw_ids) if raw_ids is not None else []
+            if not ids:
+                return None
+            embeddings = res.get("embeddings")
+            if embeddings is None or len(embeddings) == 0:
+                raise VectorStoreReadError("Collection peek returned ids without embeddings")
+            first_vec = embeddings[0]
+            dim = len(first_vec)
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+                raise VectorStoreReadError(f"Invalid vector dimension from peek: {dim!r}")
+            return dim
+        except VectorStoreReadError:
+            if strict:
+                raise
+            return None
+        except Exception as e:
+            if strict:
+                raise VectorStoreReadError(f"Failed to peek vector dimension: {e}") from e
+            logger.error(f"Failed to peek vector dimension: {e}")
+            return None
 
     def get_all_ids(self, strict: bool = False) -> List[str]:
         """获取所有索引的笔记 ID。

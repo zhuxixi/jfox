@@ -9,6 +9,7 @@ Provides:
 """
 
 import fnmatch
+import logging
 import math
 import os
 import threading
@@ -16,7 +17,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 from unittest.mock import NonCallableMock
 
 from rich.console import Console
@@ -26,9 +27,23 @@ from watchdog.observers import Observer
 
 from .config import ZKConfig
 from .embedding_backend import EmbedDependencyMissingError
-from .vector_store import DEFAULT_VECTOR_BATCH_SIZE, VectorStore, _validate_batch_size
+from .index_state import (
+    RuntimeModelIdentity,
+    evaluate_index_compatibility,
+    extract_index_fingerprint,
+    load_index_state,
+)
+from .vector_store import (
+    CONTENT_SHA256_KEY,
+    DEFAULT_VECTOR_BATCH_SIZE,
+    VectorStore,
+    _build_note_metadata,
+    _dedupe_batch_notes,
+    _validate_batch_size,
+)
 
 console = Console()
+logger = logging.getLogger(__name__)
 
 
 def _supports_batch_write(vector_store: Any) -> bool:
@@ -40,6 +55,244 @@ def _supports_batch_write(vector_store: Any) -> bool:
     return callable(getattr(vector_store, "upsert_notes_batch", None)) or callable(
         getattr(vector_store, "add_notes_batch", None)
     )
+
+
+def _supports_metadata_probe(vector_store: Any) -> bool:
+    """判断向量存储对象是否支持增量重建所需的 metadata 与维度探测（过滤 Mock 与轻量桩，#693）。"""
+    if isinstance(vector_store, VectorStore):
+        return True
+    if isinstance(vector_store, NonCallableMock):
+        return False
+    return callable(getattr(vector_store, "get_all_metadatas", None)) and callable(
+        getattr(vector_store, "peek_dimension", None)
+    )
+
+
+@dataclass(frozen=True)
+class RebuildDecision:
+    """`index rebuild` 模式决策结果（纯数据，#693）。"""
+
+    mode: Literal["incremental", "full"]
+    reasons: Tuple[str, ...] = ()
+
+
+@dataclass
+class IncrementalRebuildPlan:
+    """基于 content_sha256 计算出的增量重建计划（纯数据，#693）。
+
+    注意：`reused_ids` 包含 `metadata_only_updates` 中的 ID（二者共同代表零 embedding 复用）；
+    若后续 `update_notes_metadata_batch()` 失败，执行层会将对应笔记移入 `to_index` 并从 `reused` 扣减。
+    """
+
+    to_index: List[Any] = field(default_factory=list)
+    reused_ids: List[str] = field(default_factory=list)
+    metadata_only_updates: List[Any] = field(default_factory=list)
+    to_remove: List[str] = field(default_factory=list)
+
+
+@dataclass
+class RebuildReport:
+    """`Indexer.rebuild_index()` 执行结果汇总（#693）。"""
+
+    mode: Literal["incremental", "full"] = "full"
+    fallback_reasons: List[str] = field(default_factory=list)
+    indexed: int = 0
+    reused: int = 0
+    removed: int = 0
+    metadata_updated: int = 0
+    failed: int = 0
+    total_files: int = 0
+    reset_performed: bool = False
+    aborted_reason: Optional[str] = None
+
+
+def decide_rebuild_mode(
+    stored_state: Optional[Mapping[str, Any]],
+    current_runtime: RuntimeModelIdentity,
+    *,
+    force: bool = False,
+    collection_readable: bool = True,
+    existing_count: Optional[int] = None,
+    observed_dimension: Optional[int] = None,
+) -> RebuildDecision:
+    """按 fail-closed 原则决定本次 rebuild 走增量还是清库全量重算（纯函数，无 IO，#693）。
+
+    仅当满足全部条件时才返回 ``mode="incremental"``：
+    1. 未显式传 ``force=True``；
+    2. 向量集合健康可读（``collection_readable=True``）且非空；
+    3. ``evaluate_index_compatibility()`` 严格返回 ``status="consistent"``；
+    4. 身份比对条件完整：``observed_dimension`` 与 ``current_runtime.dimension`` 均为正整数，
+       且当存量记录了 ``adapter_fingerprint`` 时 ``current_runtime.adapter_fingerprint`` 亦非空。
+    其余所有场景一律回退 ``mode="full"`` 并附带明确原因码。
+    """
+    stored_fp = extract_index_fingerprint(stored_state)
+    if force:
+        check = evaluate_index_compatibility(
+            stored_fp,
+            current_runtime,
+            observed_dimension=observed_dimension,
+            index_count=existing_count,
+        )
+        return RebuildDecision(mode="full", reasons=("force", *check.reasons))
+
+    if not collection_readable:
+        return RebuildDecision(mode="full", reasons=("collection_unreadable",))
+
+    if existing_count == 0:
+        return RebuildDecision(mode="full", reasons=("empty_collection",))
+
+    check = evaluate_index_compatibility(
+        stored_fp,
+        current_runtime,
+        observed_dimension=observed_dimension,
+        index_count=existing_count,
+    )
+    if check.status == "mismatch":
+        return RebuildDecision(mode="full", reasons=check.reasons)
+    if check.status == "legacy_unknown":
+        return RebuildDecision(mode="full", reasons=("legacy_unknown",))
+    if check.status == "runtime_unknown":
+        return RebuildDecision(mode="full", reasons=("runtime_unknown",))
+    if check.status != "consistent":
+        return RebuildDecision(mode="full", reasons=("empty_collection",))
+
+    obs_dim_ok = (
+        isinstance(observed_dimension, int)
+        and not isinstance(observed_dimension, bool)
+        and observed_dimension > 0
+    )
+    cur_dim_ok = (
+        isinstance(current_runtime.dimension, int)
+        and not isinstance(current_runtime.dimension, bool)
+        and current_runtime.dimension > 0
+    )
+    fp_complete = stored_fp.adapter_fingerprint is None or bool(current_runtime.adapter_fingerprint)
+    if not (obs_dim_ok and cur_dim_ok and fp_complete):
+        return RebuildDecision(mode="full", reasons=("runtime_incomplete",))
+
+    return RebuildDecision(mode="incremental", reasons=())
+
+
+def plan_incremental_rebuild(
+    disk_notes: Sequence[Any],
+    existing_metadatas: Mapping[str, Mapping[str, Any]],
+    *,
+    allow_deletions: bool = True,
+) -> IncrementalRebuildPlan:
+    """比对磁盘笔记与既有向量 metadata，规划增量写入、零重算复用与孤儿清理（纯函数，#693）。"""
+    deduped = _dedupe_batch_notes(disk_notes)
+    to_index: List[Any] = []
+    reused_ids: List[str] = []
+    metadata_only_updates: List[Any] = []
+    disk_ids: set[str] = set()
+
+    for note in deduped:
+        disk_ids.add(note.id)
+        expected_meta = _build_note_metadata(note)
+        stored_meta = existing_metadatas.get(note.id)
+        if stored_meta is None:
+            to_index.append(note)
+            continue
+
+        stored_sha = stored_meta.get(CONTENT_SHA256_KEY)
+        if not isinstance(stored_sha, str) or stored_sha != expected_meta[CONTENT_SHA256_KEY]:
+            to_index.append(note)
+            continue
+
+        reused_ids.append(note.id)
+        if any(
+            stored_meta.get(key) != expected_meta[key]
+            for key in ("title", "type", "filepath", "tags")
+        ):
+            metadata_only_updates.append(note)
+
+    to_remove = sorted(set(existing_metadatas.keys()) - disk_ids) if allow_deletions else []
+    return IncrementalRebuildPlan(
+        to_index=to_index,
+        reused_ids=reused_ids,
+        metadata_only_updates=metadata_only_updates,
+        to_remove=to_remove,
+    )
+
+
+def _safe_load_index_state(cfg: Any) -> Optional[Dict[str, Any]]:
+    """容错读取 index_state.json（兼容仅设置 notes_dir 的测试 MagicMock config，#693）。"""
+    zk_dir = getattr(cfg, "zk_dir", None)
+    if not isinstance(zk_dir, (str, Path)):
+        return None
+    return load_index_state(cfg)
+
+
+def _resolve_rebuild_runtime_identity(vector_store: Any) -> RuntimeModelIdentity:
+    """轻量解析当前运行期模型身份，尽量避免加载本地模型权重（#693）。
+
+    优先复用已加载/注入后端；对未探测 daemon 的 ``EmbeddingBackend`` 执行一次轻量 ``_check_daemon()``
+    （仅读 ``/health``）；若无 daemon 且配置为 ``auto``，仅按设备与内置画像推导身份而不加载权重。
+    """
+    from .embedding_backend import EmbeddingBackend, resolve_runtime_identity_from_backend
+    from .model_adapter import compute_adapter_fingerprint, resolve_model_profile
+
+    if isinstance(vector_store, NonCallableMock):
+        return RuntimeModelIdentity(source="unknown")
+
+    resolve_fn = getattr(vector_store, "_resolve_backend", None)
+    if not callable(resolve_fn):
+        return RuntimeModelIdentity(source="unknown")
+
+    try:
+        backend = resolve_fn()
+    except Exception:  # noqa: BLE001
+        return RuntimeModelIdentity(source="unknown")
+
+    if backend is None or isinstance(backend, NonCallableMock):
+        return RuntimeModelIdentity(source="unknown")
+
+    if isinstance(backend, EmbeddingBackend):
+        if backend.model is None and backend._use_daemon is None and backend._allow_daemon:
+            try:
+                backend._check_daemon()
+            except Exception:  # noqa: BLE001
+                pass
+
+        rt = resolve_runtime_identity_from_backend(backend)
+        if rt.is_known() or backend._use_daemon is True:
+            return rt
+
+        raw_model = backend.model_name
+        if backend.model is None and (
+            raw_model is None
+            or (isinstance(raw_model, str) and raw_model.strip().lower() == "auto")
+        ):
+            try:
+                device = (
+                    backend._resolved_device
+                    if backend._resolved_device is not None
+                    else backend._resolve_device()
+                )
+                resolved_model = backend._resolve_model_name(device)
+                prof = resolve_model_profile(
+                    resolved_model,
+                    explicit_profile=backend._explicit_profile,
+                    allow_remote_code=backend._allow_remote_code,
+                )
+                if prof.source != "fallback":
+                    dim = (
+                        prof.truncate_dim
+                        if prof.truncate_dim is not None
+                        else prof.default_dimension
+                    )
+                    return RuntimeModelIdentity(
+                        model=resolved_model,
+                        adapter_fingerprint=compute_adapter_fingerprint(prof),
+                        dimension=dim,
+                        source="config",
+                    )
+                return RuntimeModelIdentity(model=resolved_model, source="config")
+            except Exception:  # noqa: BLE001
+                return RuntimeModelIdentity(source="unknown")
+        return rt
+
+    return resolve_runtime_identity_from_backend(backend)
 
 
 @dataclass
@@ -288,43 +541,181 @@ class Indexer:
             return self._handler.stats
         return IndexStats()
 
-    def index_all(
+    def _write_notes_in_batches(
         self,
+        notes: Sequence[Any],
+        *,
+        batch_size: int,
+        skip_delete: bool,
         progress_callback: Optional[Callable[[int, int], None]] = None,
-        batch_size: int = DEFAULT_VECTOR_BATCH_SIZE,
-    ) -> int:
-        """
-        Perform full re-indexing of all notes.
-
-        Args:
-            progress_callback: Called with (current, total) for progress updates
-            batch_size: Number of notes encoded and upserted per batch (#691)
-
-        Returns:
-            Number of notes indexed
-        """
-        from .note import NoteManager
-
-        size = _validate_batch_size(batch_size)
-        notes_dir = Path(self.config.notes_dir)
-        if not notes_dir.exists():
-            return 0
-
-        # 彻底重建 collection（删除旧结构 + 重建，解决模型切换后维度不匹配）
-        self.vector_store.reset_collection()
-
-        # Find all note files
-        note_files = list(notes_dir.rglob("*.md"))
-        total = len(note_files)
-
+        task_description: str = "Indexing",
+        quiet: bool = False,
+    ) -> Tuple[int, int, Optional[str]]:
+        """将已加载笔记列表分批写入向量库，返回 (indexed, failed, aborted_reason)。"""
+        total = len(notes)
         if total == 0:
-            return 0
+            return 0, 0, None
 
         indexed = 0
+        failed = 0
+        aborted_reason: Optional[str] = None
         use_batch = _supports_batch_write(self.vector_store)
 
         with Progress(
-            SpinnerColumn(), TextColumn("[progress.description]{task.description}"), console=console
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            console=console,
+            disable=quiet,
+        ) as progress:
+            task = progress.add_task(f"{task_description} {total} notes...", total=total)
+
+            if not use_batch:
+                for i, note in enumerate(notes):
+                    try:
+                        if self.vector_store.add_or_update_note(note):
+                            indexed += 1
+                            if self._handler:
+                                self._handler.stats.total_indexed += 1
+                        else:
+                            failed += 1
+                            dim_warn = getattr(self.vector_store, "last_dimension_warning", None)
+                            if dim_warn:
+                                aborted_reason = str(dim_warn)
+                                failed += total - i - 1
+                                progress.update(task, advance=total - i)
+                                if progress_callback:
+                                    progress_callback(total, total)
+                                break
+                    except EmbedDependencyMissingError as e:
+                        if quiet:
+                            logger.error("Failed to index %s: %s", note.id, e)
+                        else:
+                            console.print(f"[red]Failed to index {note.id}: {e}[/red]")
+                        aborted_reason = str(e)
+                        failed += total - i
+                        progress.update(task, advance=total - i)
+                        if progress_callback:
+                            progress_callback(total, total)
+                        break
+                    except Exception as e:
+                        if quiet:
+                            logger.error("Failed to index %s: %s", note.id, e)
+                        else:
+                            console.print(f"[red]Failed to index {note.id}: {e}[/red]")
+                        failed += 1
+
+                    progress.update(task, advance=1)
+                    if progress_callback:
+                        progress_callback(i + 1, total)
+
+                return indexed, failed, aborted_reason
+
+            upsert_batch_fn = getattr(self.vector_store, "upsert_notes_batch", None)
+            add_batch_fn = getattr(self.vector_store, "add_notes_batch", None)
+            processed = 0
+
+            for start in range(0, total, batch_size):
+                chunk = list(notes[start : start + batch_size])
+                aborted = False
+                try:
+                    if callable(upsert_batch_fn):
+                        batch_res = upsert_batch_fn(
+                            chunk, batch_size=batch_size, skip_delete=skip_delete
+                        )
+                        batch_ok = len(batch_res.succeeded_ids)
+                        failed += len(batch_res.failed)
+                        for fail_item in batch_res.failed:
+                            if quiet:
+                                logger.error(
+                                    "Failed to index %s: %s", fail_item["id"], fail_item["error"]
+                                )
+                            else:
+                                console.print(
+                                    f"[red]Failed to index {fail_item['id']}: "
+                                    f"{fail_item['error']}[/red]"
+                                )
+                        if batch_res.aborted_reason:
+                            aborted = True
+                            aborted_reason = batch_res.aborted_reason
+                            failed += total - (start + len(chunk))
+                    else:
+                        batch_ok = int(
+                            add_batch_fn(chunk, batch_size=batch_size, skip_delete=skip_delete)
+                        )
+                        if batch_ok < len(chunk):
+                            failed += len(chunk) - batch_ok
+                    indexed += batch_ok
+                    if self._handler and batch_ok > 0:
+                        self._handler.stats.total_indexed += batch_ok
+                except EmbedDependencyMissingError as e:
+                    if quiet:
+                        logger.error("Failed to index batch: %s", e)
+                    else:
+                        console.print(f"[red]Failed to index batch: {e}[/red]")
+                    aborted = True
+                    aborted_reason = str(e)
+                    failed += total - start
+                except Exception as e:
+                    if quiet:
+                        logger.error("Failed to index batch: %s", e)
+                    else:
+                        console.print(f"[red]Failed to index batch: {e}[/red]")
+                    failed += len(chunk)
+
+                processed += len(chunk)
+                progress.update(task, advance=len(chunk))
+                if progress_callback:
+                    progress_callback(processed, total)
+
+                if aborted:
+                    break
+
+        return indexed, failed, aborted_reason
+
+    def _execute_full_rebuild(
+        self,
+        notes_dir: Path,
+        reasons: Sequence[str],
+        *,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
+        batch_size: int = DEFAULT_VECTOR_BATCH_SIZE,
+        quiet: bool = False,
+    ) -> RebuildReport:
+        """执行清库全量重建，严格保留 index_all() 全部既有不变量（#691/#693）。"""
+        from .note import NoteManager
+
+        # 彻底重建 collection（删除旧结构 + 重建，解决模型切换后维度不匹配）
+        reset_ok = self.vector_store.reset_collection()
+        if reset_ok is False:
+            logger.error("VectorStore.reset_collection() returned False; aborting full rebuild")
+            return RebuildReport(
+                mode="full",
+                fallback_reasons=list(reasons),
+                total_files=0,
+                reset_performed=False,
+                aborted_reason="reset_collection failed",
+            )
+
+        note_files = _list_note_files(notes_dir)
+        total = len(note_files)
+        if total == 0:
+            return RebuildReport(
+                mode="full",
+                fallback_reasons=list(reasons),
+                total_files=0,
+                reset_performed=True,
+            )
+
+        indexed = 0
+        failed = 0
+        aborted_reason: Optional[str] = None
+        use_batch = _supports_batch_write(self.vector_store)
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            console=console,
+            disable=quiet,
         ) as progress:
             task = progress.add_task(f"Indexing {total} notes...", total=total)
 
@@ -335,25 +726,36 @@ class Indexer:
                         if note:
                             if self.vector_store.add_or_update_note(note):
                                 indexed += 1
-
                                 if self._handler:
                                     self._handler.stats.total_indexed += 1
+                            else:
+                                failed += 1
 
                         progress.update(task, advance=1)
-
                         if progress_callback:
                             progress_callback(i + 1, total)
 
                     except Exception as e:
-                        console.print(f"[red]Failed to index {note_file}: {e}[/red]")
-                return indexed
+                        if quiet:
+                            logger.error("Failed to index %s: %s", note_file, e)
+                        else:
+                            console.print(f"[red]Failed to index {note_file}: {e}[/red]")
+                        failed += 1
+                return RebuildReport(
+                    mode="full",
+                    fallback_reasons=list(reasons),
+                    indexed=indexed,
+                    failed=failed,
+                    total_files=total,
+                    reset_performed=True,
+                )
 
             upsert_batch_fn = getattr(self.vector_store, "upsert_notes_batch", None)
             add_batch_fn = getattr(self.vector_store, "add_notes_batch", None)
             processed = 0
 
-            for start in range(0, total, size):
-                chunk_files = note_files[start : start + size]
+            for start in range(0, total, batch_size):
+                chunk_files = note_files[start : start + batch_size]
                 loaded_notes: List[Any] = []
                 for note_file in chunk_files:
                     try:
@@ -361,35 +763,58 @@ class Indexer:
                         if note:
                             loaded_notes.append(note)
                     except Exception as e:
-                        console.print(f"[red]Failed to index {note_file}: {e}[/red]")
+                        if quiet:
+                            logger.error("Failed to index %s: %s", note_file, e)
+                        else:
+                            console.print(f"[red]Failed to index {note_file}: {e}[/red]")
 
                 aborted = False
                 if loaded_notes:
                     try:
                         if callable(upsert_batch_fn):
                             batch_res = upsert_batch_fn(
-                                loaded_notes, batch_size=size, skip_delete=True
+                                loaded_notes, batch_size=batch_size, skip_delete=True
                             )
                             batch_ok = len(batch_res.succeeded_ids)
+                            failed += len(batch_res.failed)
                             for fail_item in batch_res.failed:
-                                console.print(
-                                    f"[red]Failed to index {fail_item['id']}: "
-                                    f"{fail_item['error']}[/red]"
-                                )
+                                if quiet:
+                                    logger.error(
+                                        "Failed to index %s: %s",
+                                        fail_item["id"],
+                                        fail_item["error"],
+                                    )
+                                else:
+                                    console.print(
+                                        f"[red]Failed to index {fail_item['id']}: "
+                                        f"{fail_item['error']}[/red]"
+                                    )
                             if batch_res.aborted_reason:
                                 aborted = True
+                                aborted_reason = batch_res.aborted_reason
                         else:
                             batch_ok = int(
-                                add_batch_fn(loaded_notes, batch_size=size, skip_delete=True)
+                                add_batch_fn(loaded_notes, batch_size=batch_size, skip_delete=True)
                             )
+                            if batch_ok < len(loaded_notes):
+                                failed += len(loaded_notes) - batch_ok
                         indexed += batch_ok
                         if self._handler and batch_ok > 0:
                             self._handler.stats.total_indexed += batch_ok
                     except EmbedDependencyMissingError as e:
-                        console.print(f"[red]Failed to index batch: {e}[/red]")
+                        if quiet:
+                            logger.error("Failed to index batch: %s", e)
+                        else:
+                            console.print(f"[red]Failed to index batch: {e}[/red]")
                         aborted = True
+                        aborted_reason = str(e)
+                        failed += len(loaded_notes)
                     except Exception as e:
-                        console.print(f"[red]Failed to index batch: {e}[/red]")
+                        if quiet:
+                            logger.error("Failed to index batch: %s", e)
+                        else:
+                            console.print(f"[red]Failed to index batch: {e}[/red]")
+                        failed += len(loaded_notes)
 
                 processed += len(chunk_files)
                 progress.update(task, advance=len(chunk_files))
@@ -399,7 +824,209 @@ class Indexer:
                 if aborted:
                     break
 
-        return indexed
+        return RebuildReport(
+            mode="full",
+            fallback_reasons=list(reasons),
+            indexed=indexed,
+            reused=0,
+            removed=0,
+            failed=failed,
+            total_files=total,
+            reset_performed=True,
+            aborted_reason=aborted_reason,
+        )
+
+    def _execute_incremental_rebuild(
+        self,
+        notes_dir: Path,
+        existing_metadatas: Mapping[str, Mapping[str, Any]],
+        *,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
+        batch_size: int = DEFAULT_VECTOR_BATCH_SIZE,
+        quiet: bool = False,
+    ) -> RebuildReport:
+        """执行基于 content_sha256 的增量重建：未变更零编码、孤儿批删、元数据漂移轻量同步（#693）。"""
+        from .note import NoteManager
+
+        note_files = _list_note_files(notes_dir)
+        total_files = len(note_files)
+        disk_notes: List[Any] = []
+        unreadable_count = 0
+
+        for note_file in note_files:
+            try:
+                note = NoteManager.load_note(note_file)
+                if note is None:
+                    unreadable_count += 1
+                else:
+                    disk_notes.append(note)
+            except Exception as e:
+                unreadable_count += 1
+                if quiet:
+                    logger.error("Failed to load %s: %s", note_file, e)
+                else:
+                    console.print(f"[red]Failed to load {note_file}: {e}[/red]")
+
+        # #622 fail-closed：读不到 != 已删除，存在任意不可读文件时禁止本轮孤儿删除
+        plan = plan_incremental_rebuild(
+            disk_notes,
+            existing_metadatas,
+            allow_deletions=(unreadable_count == 0),
+        )
+
+        reused = len(plan.reused_ids)
+        removed = 0
+        metadata_updated = 0
+        failed = 0
+
+        if plan.to_remove:
+            if self.vector_store.delete_notes_batch(plan.to_remove):
+                removed = len(plan.to_remove)
+            else:
+                failed += len(plan.to_remove)
+                logger.error(
+                    "Incremental rebuild failed to delete %d orphan vector(s)",
+                    len(plan.to_remove),
+                )
+
+        to_index = list(plan.to_index)
+        if plan.metadata_only_updates:
+            update_meta_fn = getattr(self.vector_store, "update_notes_metadata_batch", None)
+            if callable(update_meta_fn) and update_meta_fn(
+                plan.metadata_only_updates, batch_size=batch_size
+            ):
+                metadata_updated = len(plan.metadata_only_updates)
+            else:
+                # 回退为重新写入该批笔记，并从 reused 扣减避免重复计数
+                to_index.extend(plan.metadata_only_updates)
+                reused -= len(plan.metadata_only_updates)
+
+        indexed = 0
+        aborted_reason: Optional[str] = None
+        if to_index:
+            indexed, write_failed, aborted_reason = self._write_notes_in_batches(
+                to_index,
+                batch_size=batch_size,
+                skip_delete=False,
+                progress_callback=progress_callback,
+                task_description="Re-indexing",
+                quiet=quiet,
+            )
+            failed += write_failed
+        elif progress_callback and total_files > 0:
+            progress_callback(total_files, total_files)
+
+        return RebuildReport(
+            mode="incremental",
+            fallback_reasons=[],
+            indexed=indexed,
+            reused=reused,
+            removed=removed,
+            metadata_updated=metadata_updated,
+            failed=failed,
+            total_files=total_files,
+            reset_performed=False,
+            aborted_reason=aborted_reason,
+        )
+
+    def rebuild_index(
+        self,
+        *,
+        force: bool = False,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
+        batch_size: int = DEFAULT_VECTOR_BATCH_SIZE,
+        quiet: bool = False,
+    ) -> RebuildReport:
+        """重建向量索引：默认按 content_sha256 增量跳过，不安全或 --force 时回退清库全量（#693）。"""
+        size = _validate_batch_size(batch_size)
+        notes_dir = Path(self.config.notes_dir)
+        if not notes_dir.exists():
+            return RebuildReport(
+                mode="full",
+                fallback_reasons=["force"] if force else ["notes_dir_missing"],
+                total_files=0,
+                reset_performed=False,
+            )
+
+        if force:
+            return self._execute_full_rebuild(
+                notes_dir,
+                ("force",),
+                progress_callback=progress_callback,
+                batch_size=size,
+                quiet=quiet,
+            )
+
+        existing_metadatas: Dict[str, Dict[str, Any]] = {}
+        observed_dim: Optional[int] = None
+        collection_readable = False
+
+        if _supports_metadata_probe(self.vector_store):
+            try:
+                existing_metadatas = self.vector_store.get_all_metadatas(strict=True)
+                if existing_metadatas:
+                    observed_dim = self.vector_store.peek_dimension(strict=True)
+                collection_readable = True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Vector collection health check failed; falling back to full rebuild: %s",
+                    exc,
+                )
+                collection_readable = False
+
+        stored_state = _safe_load_index_state(self.config)
+        runtime_id = (
+            _resolve_rebuild_runtime_identity(self.vector_store)
+            if (collection_readable and existing_metadatas)
+            else RuntimeModelIdentity(source="unknown")
+        )
+        decision = decide_rebuild_mode(
+            stored_state,
+            runtime_id,
+            force=False,
+            collection_readable=collection_readable,
+            existing_count=len(existing_metadatas) if collection_readable else None,
+            observed_dimension=observed_dim,
+        )
+
+        if decision.mode == "incremental":
+            return self._execute_incremental_rebuild(
+                notes_dir,
+                existing_metadatas,
+                progress_callback=progress_callback,
+                batch_size=size,
+                quiet=quiet,
+            )
+
+        return self._execute_full_rebuild(
+            notes_dir,
+            decision.reasons,
+            progress_callback=progress_callback,
+            batch_size=size,
+            quiet=quiet,
+        )
+
+    def index_all(
+        self,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
+        batch_size: int = DEFAULT_VECTOR_BATCH_SIZE,
+    ) -> int:
+        """
+        Perform full re-indexing of all notes (always resets collection, #691/#693).
+
+        Args:
+            progress_callback: Called with (current, total) for progress updates
+            batch_size: Number of notes encoded and upserted per batch (#691)
+
+        Returns:
+            Number of notes indexed
+        """
+        report = self.rebuild_index(
+            force=True,
+            progress_callback=progress_callback,
+            batch_size=batch_size,
+        )
+        return report.indexed
 
     def index_note(self, note_id: str) -> bool:
         """

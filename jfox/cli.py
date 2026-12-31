@@ -4114,7 +4114,16 @@ def inbox(
         raise typer.Exit(1)
 
 
-def _index_impl(action: str, output_format: str, backlinks: bool = False):
+def _supports_incremental_rebuild(indexer: Any) -> bool:
+    """判断 indexer 实例是否提供真实的 rebuild_index()（兼容旧测试桩与 MagicMock，#693）。"""
+    from unittest.mock import NonCallableMock
+
+    return not isinstance(indexer, NonCallableMock) and callable(
+        getattr(indexer, "rebuild_index", None)
+    )
+
+
+def _index_impl(action: str, output_format: str, backlinks: bool = False, force: bool = False):
     """索引管理实现：查看状态、重建索引、验证完整性"""
     if action in ("rebuild", "rebuild-bm25", "repair"):
         _guard_writable_cli(None, output_format=output_format, operation=f"index {action}")
@@ -4286,24 +4295,44 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
             )
             from .index_state import (
                 build_rebuild_state,
+                extract_index_fingerprint,
                 load_index_state,
                 merge_fingerprint_state,
                 save_index_state,
             )
+            from .indexer import RebuildReport
 
             existing_state = load_index_state(config)
             semantic_available = is_embedding_service_available()
-            count = 0
+            rebuild_mode: str = "skipped"
+            fallback_reasons: List[str] = []
+            report = RebuildReport(mode="full", indexed=0, reused=0, removed=0)
+
             if semantic_available:
                 if output_format != "json":
                     console.print("[yellow]Rebuilding index...[/yellow]")
-                count = indexer.index_all()
+                if _supports_incremental_rebuild(indexer):
+                    report = indexer.rebuild_index(force=force, quiet=(output_format == "json"))
+                else:
+                    legacy_count = indexer.index_all()
+                    report = RebuildReport(
+                        mode="full",
+                        fallback_reasons=["force"] if force else [],
+                        indexed=legacy_count,
+                        reused=0,
+                        removed=0,
+                        reset_performed=True,
+                    )
+                rebuild_mode = report.mode
+                fallback_reasons = list(report.fallback_reasons)
             else:
-                # #519：无编码能力时不调用 index_all（它会 reset collection 清空向量库），
+                # #519：无编码能力时不触碰向量库（绝不 reset collection 或删孤儿），
                 # 只重建 BM25，既有向量行原样保留
                 logger.info("语义组件不可用，跳过语义索引重建（#519）")
                 if output_format != "json":
                     console.print("[yellow]语义组件不可用，跳过语义索引重建（#519）[/yellow]")
+
+            count = report.indexed
 
             # 同时重建 BM25 索引
             from . import note as note_module
@@ -4315,11 +4344,10 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
             )
             bm25_success = bm25_index.rebuild_from_notes(notes)
 
-            # #539 / #718：仅在实际成功写入至少一条向量（count > 0）且后端已真实就绪时落盘新指纹；
-            # 若 semantic_available=False 则未动向量库，保留既有指纹；若库非空但 count==0 则不虚报 semantic=True。
+            # #539 / #718 / #693：按增量/全量/跳过分别持久化模型指纹与重建状态
             rebuilt_runtime = None
             verified_fp = False
-            if semantic_available and count > 0:
+            if semantic_available and count > 0 and report.aborted_reason is None:
                 backend_obj = get_backend()
                 rebuilt_runtime = resolve_runtime_identity_from_backend(backend_obj)
                 runtime_verified = (
@@ -4331,45 +4359,98 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                     runtime_verified and rebuilt_runtime.to_index_fingerprint().has_model_identity()
                 )
 
-            semantic_rebuilt = semantic_available and (count > 0 or len(notes) == 0)
-            if bm25_success:
-                if semantic_rebuilt and verified_fp and rebuilt_runtime is not None:
-                    save_index_state(
-                        build_rebuild_state(
-                            semantic=True,
-                            notes=len(notes),
-                            embedding_model=rebuilt_runtime.model,
-                            adapter_fingerprint=rebuilt_runtime.adapter_fingerprint,
-                            embedding_dimension=rebuilt_runtime.dimension,
-                        ),
-                        config,
-                    )
-                elif semantic_available:
-                    # 向量集合已由 index_all() reset：不沿用已失效的旧指纹，也不落盘未验证的伪指纹
-                    save_index_state(
-                        build_rebuild_state(
-                            semantic=semantic_rebuilt,
-                            notes=len(notes),
-                        ),
-                        config,
-                    )
-                else:
-                    save_index_state(
-                        build_rebuild_state(
-                            semantic=False,
-                            notes=len(notes),
-                            existing_state=existing_state,
-                        ),
-                        config,
-                    )
-            elif semantic_rebuilt and verified_fp and rebuilt_runtime is not None:
-                # BM25 失败但向量库已重建：仍刷新向量指纹防止残留旧模型指纹导致后续误判（#718 B1）
-                fp = rebuilt_runtime.to_index_fingerprint()
-                save_index_state(merge_fingerprint_state(existing_state, fp), config)
+            if semantic_available and report.mode == "incremental":
+                preserved_fp = extract_index_fingerprint(existing_state)
+                incremental_ok = (
+                    report.aborted_reason is None
+                    and report.failed == 0
+                    and (report.reused > 0 or count > 0 or len(notes) == 0)
+                )
+                if bm25_success:
+                    if incremental_ok and count > 0 and verified_fp and rebuilt_runtime is not None:
+                        save_index_state(
+                            build_rebuild_state(
+                                semantic=True,
+                                notes=len(notes),
+                                embedding_model=rebuilt_runtime.model,
+                                adapter_fingerprint=rebuilt_runtime.adapter_fingerprint,
+                                embedding_dimension=rebuilt_runtime.dimension,
+                            ),
+                            config,
+                        )
+                    elif incremental_ok:
+                        # 零重算复用或删空库：显式透传已验证的既有指纹，避免被误清空
+                        save_index_state(
+                            build_rebuild_state(
+                                semantic=True,
+                                notes=len(notes),
+                                embedding_model=preserved_fp.embedding_model,
+                                adapter_fingerprint=preserved_fp.adapter_fingerprint,
+                                embedding_dimension=preserved_fp.embedding_dimension,
+                            ),
+                            config,
+                        )
+                    else:
+                        # 增量写/删失败或中止：集合未被 reset，保留既有指纹但不得虚报 semantic=True
+                        save_index_state(
+                            build_rebuild_state(
+                                semantic=False,
+                                notes=len(notes),
+                                existing_state=existing_state,
+                            ),
+                            config,
+                        )
+                elif incremental_ok and count > 0 and verified_fp and rebuilt_runtime is not None:
+                    fp = rebuilt_runtime.to_index_fingerprint()
+                    save_index_state(merge_fingerprint_state(existing_state, fp), config)
+            else:
+                semantic_rebuilt = (
+                    semantic_available
+                    and report.aborted_reason is None
+                    and (count > 0 or len(notes) == 0)
+                )
+                if bm25_success:
+                    if semantic_rebuilt and verified_fp and rebuilt_runtime is not None:
+                        save_index_state(
+                            build_rebuild_state(
+                                semantic=True,
+                                notes=len(notes),
+                                embedding_model=rebuilt_runtime.model,
+                                adapter_fingerprint=rebuilt_runtime.adapter_fingerprint,
+                                embedding_dimension=rebuilt_runtime.dimension,
+                            ),
+                            config,
+                        )
+                    elif semantic_available and report.reset_performed:
+                        # 向量集合已由 reset_collection() 清空：不沿用已失效的旧指纹，也不落盘未验证的伪指纹
+                        save_index_state(
+                            build_rebuild_state(
+                                semantic=semantic_rebuilt,
+                                notes=len(notes),
+                            ),
+                            config,
+                        )
+                    else:
+                        save_index_state(
+                            build_rebuild_state(
+                                semantic=False,
+                                notes=len(notes),
+                                existing_state=existing_state,
+                            ),
+                            config,
+                        )
+                elif semantic_rebuilt and verified_fp and rebuilt_runtime is not None:
+                    # BM25 失败但向量库已重建：仍刷新向量指纹防止残留旧模型指纹导致后续误判（#718 B1）
+                    fp = rebuilt_runtime.to_index_fingerprint()
+                    save_index_state(merge_fingerprint_state(existing_state, fp), config)
 
             result = {
                 "success": True,
+                "mode": rebuild_mode,
+                "fallback_reasons": fallback_reasons,
                 "indexed": count,
+                "reused": report.reused,
+                "removed": report.removed,
                 "semantic_skipped": not semantic_available,
                 "bm25_rebuilt": bm25_success,
                 "bm25_indexed": len(notes),
@@ -4391,8 +4472,22 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
             if output_format == "json":
                 print(output_json(result))
             else:
-                console.print(f"[green]✓[/green] Indexed {count} notes")
-                if not semantic_available:
+                if semantic_available:
+                    if rebuild_mode == "incremental":
+                        console.print(
+                            f"[green]✓[/green] Vector index rebuilt (incremental): "
+                            f"{count} indexed, {report.reused} reused, {report.removed} removed"
+                        )
+                    else:
+                        reason_suffix = (
+                            f", reason: {', '.join(fallback_reasons)}" if fallback_reasons else ""
+                        )
+                        console.print(
+                            f"[green]✓[/green] Vector index rebuilt (full{reason_suffix}): "
+                            f"{count} indexed, {report.reused} reused, {report.removed} removed"
+                        )
+                else:
+                    console.print(f"[green]✓[/green] Indexed {count} notes")
                     console.print(f"[yellow]⚠ {format_embed_hint('重建语义索引')}[/yellow]")
                 if bm25_success:
                     console.print(f"[green]✓[/green] BM25 index rebuilt: {len(notes)} notes")
@@ -4537,7 +4632,7 @@ def _index_impl(action: str, output_format: str, backlinks: bool = False):
                     if len(abnormal_ids) > 5:
                         console.print(f"  ... and {len(abnormal_ids) - 5} more")
                     console.print(
-                        "  [dim]Hint: Run `jfox index rebuild` to re-encode all vectors "
+                        "  [dim]Hint: Run `jfox index rebuild --force` to re-encode all vectors "
                         "with the active model (`jfox index repair` only fixes ID diffs).[/dim]"
                     )
 
@@ -4696,6 +4791,11 @@ def index(
         False, "--json", help="JSON 输出（快捷方式，等同于 --format json）"
     ),
     backlinks: bool = typer.Option(False, "--backlinks", "-b", help="rebuild 时重新计算反向链接"),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="rebuild 时强制清空向量集合并全量重新编码（跳过 content_sha256 增量复用）",
+    ),
 ):
     """索引管理：查看状态、重建索引、验证完整性、增量修复"""
     try:
@@ -4706,7 +4806,7 @@ def index(
         from .config import use_kb
 
         with use_kb(kb):
-            _index_impl(action, output_format, backlinks=backlinks)
+            _index_impl(action, output_format, backlinks=backlinks, force=force)
 
     except typer.Exit:
         raise

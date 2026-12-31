@@ -285,17 +285,11 @@ def bulk_import_notes(
                         vector_allowed = False
 
                 if vector_allowed:
-                    # 批量添加到 ChromaDB
+                    # 批量添加到 ChromaDB（复用单一 metadata 真源以写入 content_sha256，#693）
+                    from .vector_store import _build_note_metadata
+
                     ids = [n.id for n in notes]
-                    metadatas = [
-                        {
-                            "title": n.title,
-                            "type": n.type.value,
-                            "filepath": str(n.filepath),
-                            "tags": ",".join(n.tags),
-                        }
-                        for n in notes
-                    ]
+                    metadatas = [_build_note_metadata(n) for n in notes]
 
                     vector_store.collection.add(
                         ids=ids, documents=documents, embeddings=embeddings, metadatas=metadatas

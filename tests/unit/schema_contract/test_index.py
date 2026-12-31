@@ -38,3 +38,11 @@ def test_index_verify_norm_fields_documented():
         "vector_norms{checked, healthy, abnormal_count, nonfinite_or_zero_count, "
         "abnormal_ids[], reasons[], min_norm, median_norm, max_norm}" in text
     )
+
+
+def test_index_rebuild_incremental_fields_documented():
+    text = DOC.read_text(encoding="utf-8")
+    assert (
+        "`rebuild`：`success, mode, fallback_reasons[], indexed, reused, removed, "
+        "semantic_skipped, bm25_rebuilt, bm25_indexed" in text
+    )
