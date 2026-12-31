@@ -386,12 +386,17 @@ class TestDaemonEndpointOomAndHealth:
             def load(self):
                 pass
 
+        # 隔离 _load_model() 对全局 _backend 与环境变量的写入，避免污染同进程其他测试
+        monkeypatch.setattr(daemon_server, "_backend", None)
+        monkeypatch.setenv("JFOX_DAEMON_PROCESS", "")
+        monkeypatch.delenv("JFOX_DAEMON_PROCESS", raising=False)
+        monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "")
+        monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
         monkeypatch.setattr("jfox.embedding_backend.get_backend", lambda: _DummyBackend())
         monkeypatch.setattr("jfox.embedding_backend.reset_backend", lambda: None)
 
         # Linux 未配置时自动设默认值
         monkeypatch.setattr(daemon_server.sys, "platform", "linux")
-        monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
         daemon_server._load_model()
         assert daemon_server.os.environ.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True"
 

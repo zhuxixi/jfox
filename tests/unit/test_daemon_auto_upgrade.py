@@ -622,10 +622,10 @@ class TestDaemonServerEndpointAndCli:
 
         def _seed(st: AutoUpgradeState) -> None:
             st.last_check_at = "2026-12-30T10:00:00"
-            st.last_remote_version = "1.28.0"
+            st.last_remote_version = "99.0.0"
             st.last_action = "upgraded_pending_restart"
             st.last_ok = True
-            st.pending_restart_version = "1.28.0"
+            st.pending_restart_version = "99.0.0"
 
         update_auto_upgrade_state(_seed, state_dir=state_dir)
 
@@ -636,7 +636,7 @@ class TestDaemonServerEndpointAndCli:
         assert body["enabled"] is True
         assert body["interval_hours"] == 12
         assert body["auto_restart"] is False
-        assert body["pending_restart_version"] == "1.28.0"
+        assert body["pending_restart_version"] == "99.0.0"
 
         # 验证 get_daemon_status() 挂载与 CLI table/--json 渲染
         monkeypatch.setattr(
@@ -669,7 +669,7 @@ class TestDaemonServerEndpointAndCli:
         monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
         status = process.get_daemon_status()
         assert status is not None
-        assert status["auto_upgrade"]["pending_restart_version"] == "1.28.0"
+        assert status["auto_upgrade"]["pending_restart_version"] == "99.0.0"
 
         runner = CliRunner()
         with (
@@ -682,11 +682,11 @@ class TestDaemonServerEndpointAndCli:
 
         assert table_res.exit_code == 0, table_res.output
         assert "自动升级" in table_res.output
-        assert "1.28.0" in table_res.output
+        assert "99.0.0" in table_res.output
 
         assert json_res.exit_code == 0, json_res.output
         jpayload = json.loads(json_res.output)
-        assert jpayload["auto_upgrade"]["pending_restart_version"] == "1.28.0"
+        assert jpayload["auto_upgrade"]["pending_restart_version"] == "99.0.0"
         assert jpayload["daemon"]["auto_upgrade"]["interval_hours"] == 12
 
     def test_cli_auto_upgrade_flags_mutual_exclusion_and_rollback(self, tmp_path):
