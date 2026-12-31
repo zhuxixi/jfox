@@ -2,6 +2,14 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
+## [1.28.2] - 2026-12-31
+
+### Features
+
+- **embedding**: add CUDA capability-adaptive half precision and loaded_dtype observability (#777) (#781)
+
+[1.28.2]: https://github.com/zhuxixi/jfox/compare/v1.28.1...v1.28.2
+
 ## [1.28.1] - 2026-12-31
 
 ### Performance
