@@ -7,8 +7,9 @@ import shutil
 import sys
 import tempfile
 import threading
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from unittest.mock import NonCallableMock
 
 import chromadb
@@ -38,6 +39,106 @@ logger = logging.getLogger(__name__)
 # 活跃数据库快照只做有限次尝试，避免写入持续进行时长时间阻塞命令。
 _READ_ONLY_SNAPSHOT_ATTEMPTS = 3
 _READ_ONLY_CLEANUP_ATTEMPTS = 3
+
+# 批量编码与 ChromaDB 批量 upsert 的默认批大小（#691）
+DEFAULT_VECTOR_BATCH_SIZE = 32
+
+
+@dataclass
+class BatchWriteResult:
+    """批量向量写入的逐篇结果汇总（供 execute_repair 精确归因与 add_notes_batch 复用，#691）。"""
+
+    succeeded_ids: List[str] = field(default_factory=list)
+    failed: List[Dict[str, str]] = field(default_factory=list)
+    aborted_reason: Optional[str] = None
+
+
+def _validate_batch_size(batch_size: int) -> int:
+    """校验批大小为正整数，非法值直接抛 ValueError。"""
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
+    return batch_size
+
+
+def _chunk_items(items: Sequence[Any], batch_size: int) -> List[List[Any]]:
+    """按固定 batch_size 将序列切分为批次列表（纯函数，无 I/O，#691）。"""
+    size = _validate_batch_size(batch_size)
+    seq = list(items)
+    return [seq[i : i + size] for i in range(0, len(seq), size)]
+
+
+def _dedupe_batch_notes(notes: Sequence[Note]) -> List[Note]:
+    """同批按 note.id 去重并保留最后一次出现，防止 ChromaDB upsert 报 DuplicateIDError（#691）。"""
+    last_index_by_id: Dict[str, int] = {}
+    for idx, n in enumerate(notes):
+        last_index_by_id[n.id] = idx
+    return [n for idx, n in enumerate(notes) if last_index_by_id.get(n.id) == idx]
+
+
+def _build_batch_payload(
+    notes: Sequence[Note],
+) -> Tuple[List[str], List[str], List[Optional[str]], List[str], List[Dict[str, Any]]]:
+    """将一批笔记组装为 ChromaDB 与文档编码器所需的并行列表（口径与 _write_note 一致，#691）。"""
+    ids: List[str] = []
+    documents: List[str] = []
+    titles: List[Optional[str]] = []
+    contents: List[str] = []
+    metadatas: List[Dict[str, Any]] = []
+    for n in notes:
+        ids.append(n.id)
+        documents.append(f"{n.title}\n{n.content}")
+        titles.append(n.title)
+        contents.append(n.content)
+        metadatas.append(
+            {
+                "title": n.title,
+                "type": n.type.value,
+                "filepath": str(n.filepath),
+                "tags": ",".join(n.tags),
+            }
+        )
+    return ids, documents, titles, contents, metadatas
+
+
+def _normalize_batch_embeddings(raw_embeddings: Any, expected_count: int) -> List[List[float]]:
+    """校验并规整批量编码返回值为二维 float 列表（纯函数，#691）。"""
+    if isinstance(raw_embeddings, np.ndarray):
+        if raw_embeddings.ndim != 2 or raw_embeddings.shape[0] != expected_count:
+            raise ValueError(
+                f"Batch embedding shape mismatch: expected ({expected_count}, D), "
+                f"got {raw_embeddings.shape}"
+            )
+        if raw_embeddings.shape[1] == 0:
+            raise ValueError("Batch embedding dimension must be positive")
+        return raw_embeddings.tolist()
+
+    if not isinstance(raw_embeddings, (list, tuple)) or len(raw_embeddings) != expected_count:
+        got_len = len(raw_embeddings) if hasattr(raw_embeddings, "__len__") else "unknown"
+        raise ValueError(
+            f"Batch embedding count mismatch: expected {expected_count}, got {got_len}"
+        )
+
+    rows: List[List[float]] = []
+    expected_dim: Optional[int] = None
+    for row in raw_embeddings:
+        if isinstance(row, np.ndarray):
+            if row.ndim != 1:
+                raise ValueError(f"Expected 1D row embedding, got shape {row.shape}")
+            vec = row.tolist()
+        elif isinstance(row, (list, tuple)):
+            vec = list(row)
+        else:
+            raise ValueError(f"Unsupported row embedding type: {type(row).__name__}")
+        if not vec:
+            raise ValueError("Batch embedding dimension must be positive")
+        if expected_dim is None:
+            expected_dim = len(vec)
+        elif len(vec) != expected_dim:
+            raise ValueError(
+                f"Inconsistent row embedding dimension: expected {expected_dim}, got {len(vec)}"
+            )
+        rows.append(vec)
+    return rows
 
 
 class VectorStoreReadError(RuntimeError):
@@ -684,6 +785,263 @@ class VectorStore:
         if self._backend is None and not is_embedding_service_available():
             return self.add_note(note)
         return self._write_note(note, replace=True)
+
+    @staticmethod
+    def _write_collection_batch(
+        collection: Any,
+        *,
+        ids: List[str],
+        documents: List[str],
+        embeddings: List[List[float]],
+        metadatas: List[Dict[str, Any]],
+        skip_delete: bool,
+    ) -> None:
+        """执行底层集合批量落盘：优先使用 ChromaDB 原生 upsert，无 upsert 的自定义集合降级为 delete+add。"""
+        upsert_fn = getattr(collection, "upsert", None)
+        if callable(upsert_fn):
+            upsert_fn(
+                ids=ids,
+                documents=documents,
+                embeddings=embeddings,
+                metadatas=metadatas,
+            )
+            return
+        if not skip_delete:
+            try:
+                collection.delete(ids=ids)
+            except Exception:
+                pass
+        collection.add(
+            ids=ids,
+            documents=documents,
+            embeddings=embeddings,
+            metadatas=metadatas,
+        )
+
+    def _fallback_write_single_batch(
+        self,
+        batch_notes: Sequence[Note],
+        *,
+        skip_delete: bool,
+        result: BatchWriteResult,
+    ) -> bool:
+        """单批非确定性失败时降级为该批内逐篇写入，保留正常笔记并输出精确逐篇诊断（#691）。
+
+        Returns:
+            True 表示命中全局确定性错误（指纹/维度失配），调用方应立即中止后续批次。
+        """
+        replace = not skip_delete
+        for idx, n in enumerate(batch_notes):
+            note_id = getattr(n, "id", "<unknown>")
+            try:
+                ok = self._write_note(n, replace=replace)
+            except EmbedDependencyMissingError as e:
+                self.last_embed_warning = str(e)
+                raise
+            except Exception as e:
+                result.failed.append({"id": str(note_id), "error": str(e)})
+                continue
+
+            if ok:
+                result.succeeded_ids.append(n.id)
+            else:
+                dim_warn = self.last_dimension_warning
+                err = dim_warn or "vector store rejected note"
+                result.failed.append({"id": str(note_id), "error": err})
+                if dim_warn:
+                    result.aborted_reason = dim_warn
+                    for rem in batch_notes[idx + 1 :]:
+                        rem_id = getattr(rem, "id", "<unknown>")
+                        result.failed.append({"id": str(rem_id), "error": dim_warn})
+                    return True
+        return False
+
+    def upsert_notes_batch(
+        self,
+        notes: Sequence[Note],
+        batch_size: int = DEFAULT_VECTOR_BATCH_SIZE,
+        *,
+        skip_delete: bool = False,
+        on_batch_done: Optional[Callable[[int, int], None]] = None,
+    ) -> BatchWriteResult:
+        """按批次编码并批量 upsert 笔记到向量存储（#691）。
+
+        保留全部安全契约：
+        - 空列表零副作用快返回（不触发 init/模型加载）；
+        - #519 语义依赖缺失记录 last_embed_warning 并原样上抛；
+        - #718 同维度模型/适配指纹失配与 ChromaDB 维度不匹配记录 last_dimension_warning、
+          设置 aborted_reason 并立即中止剩余批次，避免无意义重算；
+        - 空集合首批写入成功后覆写初始模型指纹；
+        - 单批出现非确定性编码/写入异常时自动降级为该批内逐篇写入，隔离单篇坏数据。
+        """
+        size = _validate_batch_size(batch_size)
+        result = BatchWriteResult()
+        note_list = list(notes)
+        total = len(note_list)
+        if total == 0:
+            return result
+
+        self.last_dimension_warning = None
+        if self.collection is None:
+            self.init()
+
+        from .embedding_backend import encode_documents_with_backend
+
+        chunks = _chunk_items(note_list, size)
+        processed = 0
+
+        for chunk_idx, raw_batch in enumerate(chunks):
+            try:
+                deduped = _dedupe_batch_notes(raw_batch)
+                ids, documents, titles, contents, metadatas = _build_batch_payload(deduped)
+            except Exception as exc:
+                logger.warning(
+                    "Batch payload build failed for %d note(s), falling back to single writes: %s",
+                    len(raw_batch),
+                    exc,
+                )
+                aborted = self._fallback_write_single_batch(
+                    raw_batch, skip_delete=skip_delete, result=result
+                )
+                processed += len(raw_batch)
+                if on_batch_done is not None:
+                    on_batch_done(processed, total)
+                if aborted:
+                    for rem_chunk in chunks[chunk_idx + 1 :]:
+                        for rem in rem_chunk:
+                            rem_id = getattr(rem, "id", "<unknown>")
+                            result.failed.append(
+                                {"id": str(rem_id), "error": result.aborted_reason or ""}
+                            )
+                    break
+                continue
+
+            try:
+                # 1. 先批量编码：#519 依赖缺失在触碰集合前抛 EmbedDependencyMissingError
+                backend = self._resolve_backend()
+                raw_embeddings = encode_documents_with_backend(
+                    backend,
+                    documents,
+                    batch_size=size,
+                    titles=titles,
+                    contents=contents,
+                )
+                embeddings = _normalize_batch_embeddings(raw_embeddings, len(deduped))
+
+                collection = self._get_or_init_collection()
+                count_before = self._safe_collection_count(collection)
+
+                # 2. 写入前校验索引模型指纹（#718）：失配为全局确定性错误，立即止损
+                fp_warning = self._check_index_fingerprint(
+                    backend,
+                    observed_dim=len(embeddings[0]),
+                    collection_count=count_before,
+                )
+                if fp_warning:
+                    logger.error(
+                        "Embedding fingerprint mismatch for batch (%d notes): %s",
+                        len(deduped),
+                        fp_warning,
+                    )
+                    self.last_dimension_warning = fp_warning
+                    result.aborted_reason = fp_warning
+                    for n in deduped:
+                        result.failed.append({"id": n.id, "error": fp_warning})
+                    for rem_chunk in chunks[chunk_idx + 1 :]:
+                        for rem in rem_chunk:
+                            rem_id = getattr(rem, "id", "<unknown>")
+                            result.failed.append({"id": str(rem_id), "error": fp_warning})
+                    processed += len(raw_batch)
+                    if on_batch_done is not None:
+                        on_batch_done(processed, total)
+                    break
+
+                # 3. 批量写入 ChromaDB（原生 upsert，无需前置 delete）
+                self._write_collection_batch(
+                    collection,
+                    ids=ids,
+                    documents=documents,
+                    embeddings=embeddings,
+                    metadatas=metadatas,
+                    skip_delete=skip_delete,
+                )
+
+                # 4. 空集合首批写入成功后覆写初始模型指纹（#718）
+                if count_before == 0:
+                    self._record_initial_fingerprint(backend, observed_dim=len(embeddings[0]))
+
+                result.succeeded_ids.extend(ids)
+                logger.debug("Batch upserted %d notes to vector store", len(ids))
+
+            except EmbedDependencyMissingError as e:
+                self.last_embed_warning = str(e)
+                raise
+            except Exception as e:
+                error_msg = str(e)
+                warning = self._dimension_warning_text(error_msg)
+                if warning:
+                    logger.error(
+                        "Batch embedding dim mismatch (%d notes): %s", len(deduped), error_msg
+                    )
+                    self.last_dimension_warning = warning
+                    result.aborted_reason = warning
+                    for n in deduped:
+                        result.failed.append({"id": n.id, "error": warning})
+                    for rem_chunk in chunks[chunk_idx + 1 :]:
+                        for rem in rem_chunk:
+                            rem_id = getattr(rem, "id", "<unknown>")
+                            result.failed.append({"id": str(rem_id), "error": warning})
+                    processed += len(raw_batch)
+                    if on_batch_done is not None:
+                        on_batch_done(processed, total)
+                    break
+
+                logger.warning(
+                    "Batch write failed for %d note(s) (%s), falling back to single writes",
+                    len(deduped),
+                    error_msg,
+                )
+                aborted = self._fallback_write_single_batch(
+                    deduped, skip_delete=skip_delete, result=result
+                )
+                processed += len(raw_batch)
+                if on_batch_done is not None:
+                    on_batch_done(processed, total)
+                if aborted:
+                    for rem_chunk in chunks[chunk_idx + 1 :]:
+                        for rem in rem_chunk:
+                            rem_id = getattr(rem, "id", "<unknown>")
+                            result.failed.append(
+                                {"id": str(rem_id), "error": result.aborted_reason or ""}
+                            )
+                    break
+                continue
+
+            processed += len(raw_batch)
+            if on_batch_done is not None:
+                on_batch_done(processed, total)
+
+        return result
+
+    def add_notes_batch(
+        self,
+        notes: Sequence[Note],
+        batch_size: int = DEFAULT_VECTOR_BATCH_SIZE,
+        *,
+        skip_delete: bool = False,
+        on_batch_done: Optional[Callable[[int, int], None]] = None,
+    ) -> int:
+        """批量编码并 upsert 笔记到向量存储，返回成功写入篇数（#691）。
+
+        同时满足 eval/_bench_worker.py 的 ``add_notes_batch(notes) -> int`` 契约。
+        """
+        result = self.upsert_notes_batch(
+            notes,
+            batch_size=batch_size,
+            skip_delete=skip_delete,
+            on_batch_done=on_batch_done,
+        )
+        return len(result.succeeded_ids)
 
     def update_note_filepath(self, note_id: str, new_filepath: str) -> bool:
         """仅更新向量元数据中的 filepath，不重算 embedding（挂载库 R100 重命名用，#536）。"""

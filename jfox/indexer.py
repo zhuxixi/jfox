@@ -16,7 +16,8 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from unittest.mock import NonCallableMock
 
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
@@ -24,9 +25,21 @@ from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
 from .config import ZKConfig
-from .vector_store import VectorStore
+from .embedding_backend import EmbedDependencyMissingError
+from .vector_store import DEFAULT_VECTOR_BATCH_SIZE, VectorStore, _validate_batch_size
 
 console = Console()
+
+
+def _supports_batch_write(vector_store: Any) -> bool:
+    """判断向量存储对象是否支持批量写入（兼容既有仅实现 add_or_update_note 的测试替身，#691）。"""
+    if isinstance(vector_store, VectorStore):
+        return True
+    if isinstance(vector_store, NonCallableMock):
+        return False
+    return callable(getattr(vector_store, "upsert_notes_batch", None)) or callable(
+        getattr(vector_store, "add_notes_batch", None)
+    )
 
 
 @dataclass
@@ -275,18 +288,24 @@ class Indexer:
             return self._handler.stats
         return IndexStats()
 
-    def index_all(self, progress_callback: Optional[Callable[[int, int], None]] = None) -> int:
+    def index_all(
+        self,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
+        batch_size: int = DEFAULT_VECTOR_BATCH_SIZE,
+    ) -> int:
         """
         Perform full re-indexing of all notes.
 
         Args:
             progress_callback: Called with (current, total) for progress updates
+            batch_size: Number of notes encoded and upserted per batch (#691)
 
         Returns:
             Number of notes indexed
         """
         from .note import NoteManager
 
+        size = _validate_batch_size(batch_size)
         notes_dir = Path(self.config.notes_dir)
         if not notes_dir.exists():
             return 0
@@ -302,29 +321,83 @@ class Indexer:
             return 0
 
         indexed = 0
+        use_batch = _supports_batch_write(self.vector_store)
 
         with Progress(
             SpinnerColumn(), TextColumn("[progress.description]{task.description}"), console=console
         ) as progress:
             task = progress.add_task(f"Indexing {total} notes...", total=total)
 
-            for i, note_file in enumerate(note_files):
-                try:
-                    note = NoteManager.load_note(note_file)
-                    if note:
-                        if self.vector_store.add_or_update_note(note):
-                            indexed += 1
+            if not use_batch:
+                for i, note_file in enumerate(note_files):
+                    try:
+                        note = NoteManager.load_note(note_file)
+                        if note:
+                            if self.vector_store.add_or_update_note(note):
+                                indexed += 1
 
-                            if self._handler:
-                                self._handler.stats.total_indexed += 1
+                                if self._handler:
+                                    self._handler.stats.total_indexed += 1
 
-                    progress.update(task, advance=1)
+                        progress.update(task, advance=1)
 
-                    if progress_callback:
-                        progress_callback(i + 1, total)
+                        if progress_callback:
+                            progress_callback(i + 1, total)
 
-                except Exception as e:
-                    console.print(f"[red]Failed to index {note_file}: {e}[/red]")
+                    except Exception as e:
+                        console.print(f"[red]Failed to index {note_file}: {e}[/red]")
+                return indexed
+
+            upsert_batch_fn = getattr(self.vector_store, "upsert_notes_batch", None)
+            add_batch_fn = getattr(self.vector_store, "add_notes_batch", None)
+            processed = 0
+
+            for start in range(0, total, size):
+                chunk_files = note_files[start : start + size]
+                loaded_notes: List[Any] = []
+                for note_file in chunk_files:
+                    try:
+                        note = NoteManager.load_note(note_file)
+                        if note:
+                            loaded_notes.append(note)
+                    except Exception as e:
+                        console.print(f"[red]Failed to index {note_file}: {e}[/red]")
+
+                aborted = False
+                if loaded_notes:
+                    try:
+                        if callable(upsert_batch_fn):
+                            batch_res = upsert_batch_fn(
+                                loaded_notes, batch_size=size, skip_delete=True
+                            )
+                            batch_ok = len(batch_res.succeeded_ids)
+                            for fail_item in batch_res.failed:
+                                console.print(
+                                    f"[red]Failed to index {fail_item['id']}: "
+                                    f"{fail_item['error']}[/red]"
+                                )
+                            if batch_res.aborted_reason:
+                                aborted = True
+                        else:
+                            batch_ok = int(
+                                add_batch_fn(loaded_notes, batch_size=size, skip_delete=True)
+                            )
+                        indexed += batch_ok
+                        if self._handler and batch_ok > 0:
+                            self._handler.stats.total_indexed += batch_ok
+                    except EmbedDependencyMissingError as e:
+                        console.print(f"[red]Failed to index batch: {e}[/red]")
+                        aborted = True
+                    except Exception as e:
+                        console.print(f"[red]Failed to index batch: {e}[/red]")
+
+                processed += len(chunk_files)
+                progress.update(task, advance=len(chunk_files))
+                if progress_callback:
+                    progress_callback(processed, total)
+
+                if aborted:
+                    break
 
         return indexed
 
@@ -692,16 +765,19 @@ def execute_repair(
     *,
     stop_event: Optional[threading.Event] = None,
     should_pause: Optional[Callable[[], bool]] = None,
+    batch_size: int = DEFAULT_VECTOR_BATCH_SIZE,
 ) -> RepairReport:
-    """按 RepairPlan 执行修复（#387/#616/#625）。依赖经参数注入，便于 fake 替换；不取全局单例。
+    """按 RepairPlan 执行修复（#387/#616/#625/#691）。依赖经参数注入，便于 fake 替换；不取全局单例。
 
-    顺序：先清 orphan（向量批量删 → BM25 一次批量删），再补 missing（向量逐条重嵌 +
-    纯 BM25 缺失加载 → BM25 一次批量写，仅触发 1 次 _rebuild_index + 1 次 _save）。
+    顺序：先清 orphan（向量批量删 → BM25 一次批量删），再补 missing（按 batch_size 分批向量
+    upsert + 纯 BM25 缺失加载 → BM25 一次批量写，仅触发 1 次 _rebuild_index + 1 次 _save）。
     逐条失败不中断；BM25 批量失败不回滚向量侧已成功的修复。
     可选 stop_event / should_pause 允许后台调用方（daemon shutdown / 备份静默）
-    在安全边界提前中止，未处理条目留待下次巡检。
+    在批次间安全边界提前中止，未处理条目留待下次巡检。
     """
     from .note import NoteManager
+
+    size = _validate_batch_size(batch_size)
 
     def _should_abort() -> bool:
         if stop_event is not None and stop_event.is_set():
@@ -709,6 +785,14 @@ def execute_repair(
         if should_pause is not None and should_pause():
             return True
         return False
+
+    def _bm25_tuple(n: Any) -> Tuple[str, str, Optional[str]]:
+        # BM25 喂入拼接用空格，对齐 note.py / performance.py 既有约定
+        return (
+            n.id,
+            f"{n.title} {n.content}",
+            n.type.value if n.type else None,
+        )
 
     report = RepairReport(
         skipped_no_embedding=list(plan.skipped_no_embedding),
@@ -754,39 +838,139 @@ def execute_repair(
         report.aborted = True
         return report
 
-    # ---- missing：向量逐条重嵌 + 纯 BM25 缺失加载，汇总后一次批量写 BM25 ----
+    # ---- missing：按 batch_size 批量重嵌 + 纯 BM25 缺失加载，汇总后一次批量写 BM25 ----
     bm25_docs_by_id: Dict[str, tuple] = {}
     bm25_wanted = set(plan.bm25_to_add)
-    for note_id in plan.to_index:
-        if _should_abort():
-            report.aborted = True
-            break
-        loaded_note = None
-        try:
-            note_file = NoteManager.find_note_file(config, note_id)
-            if not note_file:
-                raise FileNotFoundError("file not found")
-            loaded_note = NoteManager.load_note(note_file)
-            if loaded_note is None:
-                raise ValueError("note parsed as None")
-            if not vector_store.add_or_update_note(loaded_note):
-                raise RuntimeError("vector store rejected note")
-            report.repaired.append(note_id)
-            # BM25 喂入拼接用空格，对齐 note.py / performance.py 既有约定
-            bm25_docs_by_id[loaded_note.id] = (
-                loaded_note.id,
-                f"{loaded_note.title} {loaded_note.content}",
-                loaded_note.type.value if loaded_note.type else None,
-            )
-        except Exception as e:
-            report.failed.append({"id": note_id, "stage": "index", "error": str(e)})
-            # 若该 id 也在 BM25 缺失清单且文件已读成功，仍补齐 BM25（向量失败不阻断关键词修复）
-            if loaded_note is not None and note_id in bm25_wanted:
-                bm25_docs_by_id[loaded_note.id] = (
-                    loaded_note.id,
-                    f"{loaded_note.title} {loaded_note.content}",
-                    loaded_note.type.value if loaded_note.type else None,
-                )
+
+    if plan.to_index and not _supports_batch_write(vector_store):
+        for note_id in plan.to_index:
+            if _should_abort():
+                report.aborted = True
+                break
+            loaded_note = None
+            try:
+                note_file = NoteManager.find_note_file(config, note_id)
+                if not note_file:
+                    raise FileNotFoundError("file not found")
+                loaded_note = NoteManager.load_note(note_file)
+                if loaded_note is None:
+                    raise ValueError("note parsed as None")
+                if not vector_store.add_or_update_note(loaded_note):
+                    raise RuntimeError("vector store rejected note")
+                report.repaired.append(note_id)
+                bm25_docs_by_id[loaded_note.id] = _bm25_tuple(loaded_note)
+            except Exception as e:
+                report.failed.append({"id": note_id, "stage": "index", "error": str(e)})
+                # 若该 id 也在 BM25 缺失清单且文件已读成功，仍补齐 BM25（向量失败不阻断关键词修复）
+                if loaded_note is not None and note_id in bm25_wanted:
+                    bm25_docs_by_id[loaded_note.id] = _bm25_tuple(loaded_note)
+    elif plan.to_index:
+        upsert_batch_fn = getattr(vector_store, "upsert_notes_batch", None)
+        add_batch_fn = getattr(vector_store, "add_notes_batch", None)
+        total_missing = len(plan.to_index)
+
+        for start in range(0, total_missing, size):
+            if _should_abort():
+                report.aborted = True
+                break
+
+            batch_ids = plan.to_index[start : start + size]
+            loaded_pairs: List[Tuple[str, Any]] = []
+            for note_id in batch_ids:
+                try:
+                    note_file = NoteManager.find_note_file(config, note_id)
+                    if not note_file:
+                        raise FileNotFoundError("file not found")
+                    loaded_note = NoteManager.load_note(note_file)
+                    if loaded_note is None:
+                        raise ValueError("note parsed as None")
+                    loaded_pairs.append((note_id, loaded_note))
+                except Exception as e:
+                    report.failed.append({"id": note_id, "stage": "index", "error": str(e)})
+
+            if not loaded_pairs:
+                continue
+
+            if _should_abort():
+                report.aborted = True
+                break
+
+            notes_only = [n for _, n in loaded_pairs]
+            remaining_ids = plan.to_index[start + size :]
+
+            if callable(upsert_batch_fn):
+                try:
+                    batch_res = upsert_batch_fn(notes_only, batch_size=size, skip_delete=False)
+                except EmbedDependencyMissingError as e:
+                    err_text = str(e)
+                    for req_id, loaded_note in loaded_pairs:
+                        report.failed.append({"id": req_id, "stage": "index", "error": err_text})
+                        if req_id in bm25_wanted:
+                            bm25_docs_by_id[loaded_note.id] = _bm25_tuple(loaded_note)
+                    for rem_id in remaining_ids:
+                        report.failed.append({"id": rem_id, "stage": "index", "error": err_text})
+                    break
+                except Exception as e:
+                    err_text = str(e)
+                    for req_id, loaded_note in loaded_pairs:
+                        report.failed.append({"id": req_id, "stage": "index", "error": err_text})
+                        if req_id in bm25_wanted:
+                            bm25_docs_by_id[loaded_note.id] = _bm25_tuple(loaded_note)
+                    continue
+
+                succeeded_set = set(batch_res.succeeded_ids)
+                fail_map = {item["id"]: item["error"] for item in batch_res.failed}
+                for req_id, loaded_note in loaded_pairs:
+                    if loaded_note.id in succeeded_set:
+                        report.repaired.append(req_id)
+                        bm25_docs_by_id[loaded_note.id] = _bm25_tuple(loaded_note)
+                    else:
+                        err_text = fail_map.get(
+                            loaded_note.id,
+                            batch_res.aborted_reason or "vector store rejected note",
+                        )
+                        report.failed.append({"id": req_id, "stage": "index", "error": err_text})
+                        if req_id in bm25_wanted:
+                            bm25_docs_by_id[loaded_note.id] = _bm25_tuple(loaded_note)
+
+                if batch_res.aborted_reason:
+                    for rem_id in remaining_ids:
+                        report.failed.append(
+                            {"id": rem_id, "stage": "index", "error": batch_res.aborted_reason}
+                        )
+                    break
+            else:
+                # 仅实现了 add_notes_batch 的自定义桩：全批成功直接提交，否则批内回退逐条诊断
+                batch_ok = -1
+                try:
+                    batch_ok = int(add_batch_fn(notes_only, batch_size=size, skip_delete=False))
+                except EmbedDependencyMissingError as e:
+                    err_text = str(e)
+                    for req_id, loaded_note in loaded_pairs:
+                        report.failed.append({"id": req_id, "stage": "index", "error": err_text})
+                        if req_id in bm25_wanted:
+                            bm25_docs_by_id[loaded_note.id] = _bm25_tuple(loaded_note)
+                    for rem_id in remaining_ids:
+                        report.failed.append({"id": rem_id, "stage": "index", "error": err_text})
+                    break
+                except Exception:
+                    batch_ok = -1
+
+                if batch_ok == len(loaded_pairs):
+                    for req_id, loaded_note in loaded_pairs:
+                        report.repaired.append(req_id)
+                        bm25_docs_by_id[loaded_note.id] = _bm25_tuple(loaded_note)
+                else:
+                    for req_id, loaded_note in loaded_pairs:
+                        try:
+                            if not vector_store.add_or_update_note(loaded_note):
+                                raise RuntimeError("vector store rejected note")
+                            report.repaired.append(req_id)
+                            bm25_docs_by_id[loaded_note.id] = _bm25_tuple(loaded_note)
+                        except Exception as e:
+                            report.failed.append({"id": req_id, "stage": "index", "error": str(e)})
+                            if req_id in bm25_wanted:
+                                bm25_docs_by_id[loaded_note.id] = _bm25_tuple(loaded_note)
 
     if not report.aborted:
         for note_id in plan.bm25_to_add:

@@ -67,3 +67,42 @@ class TestIndexerResetBeforeRebuild:
                     f"reset_collection() (call #{reset_indices[0]}) must be before "
                     f"add_or_update_note() (call #{add_indices[0]})"
                 )
+
+    def test_index_all_reset_before_chunk_upsert_with_skip_delete(self):
+        """显式批写 store 下，reset_collection() 必须先于 upsert_notes_batch(skip_delete=True)"""
+        from jfox.indexer import Indexer
+        from jfox.vector_store import BatchWriteResult
+
+        mock_config = MagicMock()
+        events = []
+
+        class _RecordingStore:
+            def reset_collection(self):
+                events.append(("reset", None))
+                return True
+
+            def upsert_notes_batch(self, notes, batch_size=32, *, skip_delete=False):
+                events.append(("upsert", skip_delete, [n.id for n in notes]))
+                return BatchWriteResult(succeeded_ids=[n.id for n in notes])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            notes_dir = Path(tmpdir) / "notes"
+            notes_dir.mkdir()
+            mock_config.notes_dir = str(notes_dir)
+
+            note_file = notes_dir / "20260412120000-test.md"
+            note_file.write_text(
+                "---\nid: '20260412120000'\ntitle: Test\ntype: permanent\ntags: []\n---\nContent"
+            )
+
+            with patch("jfox.note.NoteManager") as mock_note_mgr:
+                mock_note = MagicMock()
+                mock_note.id = "20260412120000"
+                mock_note_mgr.load_note.return_value = mock_note
+
+                store = _RecordingStore()
+                indexer = Indexer(config=mock_config, vector_store=store)
+                count = indexer.index_all()
+
+        assert count == 1
+        assert events == [("reset", None), ("upsert", True, ["20260412120000"])]

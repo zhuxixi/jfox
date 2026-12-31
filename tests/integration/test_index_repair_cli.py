@@ -148,9 +148,16 @@ class TestRepairCli:
 
         state_before = _load_state(cli.kb_name)
 
+        from jfox.vector_store import BatchWriteResult
+
         with (
             patch("jfox.embedding_backend.is_embedding_service_available", return_value=True),
-            patch("jfox.vector_store.VectorStore.add_or_update_note", return_value=True),
+            patch(
+                "jfox.vector_store.VectorStore.upsert_notes_batch",
+                side_effect=lambda notes, **_kw: BatchWriteResult(
+                    succeeded_ids=[n.id for n in notes]
+                ),
+            ),
             patch("jfox.bm25_index.BM25Index.add_documents_batch", return_value=None),
         ):
             r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name, "--json"])
@@ -176,9 +183,16 @@ class TestRepairCli:
 
             VectorStore().delete_note(nid)
 
+        from jfox.vector_store import BatchWriteResult
+
         with (
             patch("jfox.embedding_backend.is_embedding_service_available", return_value=True),
-            patch("jfox.vector_store.VectorStore.add_or_update_note", return_value=True),
+            patch(
+                "jfox.vector_store.VectorStore.upsert_notes_batch",
+                side_effect=lambda notes, **_kw: BatchWriteResult(
+                    succeeded_ids=[n.id for n in notes]
+                ),
+            ),
             patch("jfox.bm25_index.BM25Index.add_documents_batch", return_value=None),
         ):
             r = runner.invoke(app, ["index", "repair", "--kb", cli.kb_name])
