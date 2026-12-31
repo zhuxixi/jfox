@@ -1061,6 +1061,7 @@ jfox index [OPTIONS] [ACTION]
 | `output_format` | `--format, -f` | TEXT | no | `table` | — | no | no |
 | `json_output` | `--json` | BOOL | no | `false` | — | no | yes |
 | `backlinks` | `--backlinks, -b` | BOOL | no | `false` | — | no | yes |
+| `force` | `--force` | BOOL | no | `false` | — | no | yes |
 
 ## `jfox ingest-log`
 
