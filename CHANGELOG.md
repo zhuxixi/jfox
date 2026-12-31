@@ -2,6 +2,14 @@
 
 All notable changes to jfox-cli will be documented in this file.
 
+## [1.28.1] - 2026-12-31
+
+### Performance
+
+- **index/daemon**: length-bucketed dynamic batching, daemon CUDA OOM backoff, and VRAM cache release (#776) (#779)
+
+[1.28.1]: https://github.com/zhuxixi/jfox/compare/v1.28.0...v1.28.1
+
 ## [1.28.0] - 2026-12-31
 
 ### Features
