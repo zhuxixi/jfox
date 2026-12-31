@@ -5420,6 +5420,12 @@ def daemon(
     no_auto_summary: bool = typer.Option(
         False, "--no-auto-summary", help="启动时不启用 auto-summary（跳过询问）"
     ),
+    enable_auto_upgrade: bool = typer.Option(
+        False, "--enable-auto-upgrade", help="启用 daemon 后台定时自动升级（#747）"
+    ),
+    no_auto_upgrade: bool = typer.Option(
+        False, "--no-auto-upgrade", help="禁用 daemon 后台定时自动升级（#747）"
+    ),
     output_format: str = typer.Option(
         "table", "--format", "-f", help="输出格式: table, json（仅影响 status）"
     ),
@@ -5476,13 +5482,37 @@ def daemon(
 
     from .global_config import get_global_config_manager
 
-    # 记录待写入的 auto-summary 配置变更，daemon 成功后再写入
+    # 记录待写入的 auto-summary / auto-upgrade 配置变更
     _pending_auto_summary: Optional[bool] = None
+    _pending_auto_upgrade: Optional[bool] = None
+
+    def _apply_auto_upgrade_flag(
+        desired: Optional[bool],
+    ) -> Tuple[Optional[bool], bool]:
+        """启动/重启前预写 auto_upgrade.enabled（使新拉起的 daemon 立即生效），返回 (原值, 写入成功)。"""
+        if desired is None:
+            return None, True
+        gm = get_global_config_manager()
+        prev = gm.get_auto_upgrade_config().enabled
+        ok_write = gm.update_auto_upgrade_config(enabled=desired)
+        return prev, ok_write
+
+    def _rollback_auto_upgrade_flag(prev: Optional[bool]) -> None:
+        if prev is not None:
+            get_global_config_manager().update_auto_upgrade_config(enabled=prev)
 
     try:
         if enable_auto_summary and no_auto_summary:
             console.print("[red]✗[/red] --enable-auto-summary 和 --no-auto-summary 不能同时使用")
             raise typer.Exit(1)
+        if enable_auto_upgrade and no_auto_upgrade:
+            console.print("[red]✗[/red] --enable-auto-upgrade 和 --no-auto-upgrade 不能同时使用")
+            raise typer.Exit(1)
+
+        if enable_auto_upgrade:
+            _pending_auto_upgrade = True
+        elif no_auto_upgrade:
+            _pending_auto_upgrade = False
 
         if action == "start":
             # #519 daemon 必须本地加载模型：组件缺失直接拒绝
@@ -5501,6 +5531,7 @@ def daemon(
                     if typer.confirm("是否启用 auto-summary 自动总结功能？", default=False):
                         _pending_auto_summary = True
 
+            prev_au, au_write_ok = _apply_auto_upgrade_flag(_pending_auto_upgrade)
             console.print("[yellow]正在启动 embedding daemon...[/yellow]")
             console.print(f"[dim]日志文件: {DAEMON_LOG_FILE}[/dim]")
             ok = start_daemon(port=port, notice=_emit_daemon_notice)
@@ -5513,6 +5544,14 @@ def daemon(
                         console.print("[green]✓[/green] auto-summary 已启用")
                     else:
                         console.print("[red]✗ auto-summary 配置写入失败[/red]")
+                if _pending_auto_upgrade is not None:
+                    if au_write_ok:
+                        if _pending_auto_upgrade:
+                            console.print("[green]✓[/green] auto-upgrade 已启用")
+                        else:
+                            console.print("[yellow]auto-upgrade 已禁用[/yellow]")
+                    else:
+                        console.print("[red]✗ auto-upgrade 配置写入失败[/red]")
                 _print_daemon_status()
 
                 # Dimension-mismatch check after daemon model load (#442)
@@ -5522,6 +5561,8 @@ def daemon(
                 if report:
                     prompt_migration(report)
             else:
+                if au_write_ok:
+                    _rollback_auto_upgrade_flag(prev_au)
                 console.print("[red]✗ Daemon 启动失败[/red]")
                 console.print(f"[dim]查看日志: {DAEMON_LOG_FILE}[/dim]")
                 raise typer.Exit(1)
@@ -5550,6 +5591,7 @@ def daemon(
             elif no_auto_summary:
                 _pending_auto_summary = False
 
+            prev_au, au_write_ok = _apply_auto_upgrade_flag(_pending_auto_upgrade)
             console.print("[yellow]正在重启 daemon...[/yellow]")
             if restart_daemon(port=port, notice=_emit_daemon_notice):
                 # daemon 成功后再写入配置
@@ -5563,6 +5605,14 @@ def daemon(
                             console.print("[yellow]auto-summary 已禁用[/yellow]")
                     else:
                         console.print("[red]✗ auto-summary 配置写入失败[/red]")
+                if _pending_auto_upgrade is not None:
+                    if au_write_ok:
+                        if _pending_auto_upgrade:
+                            console.print("[green]✓[/green] auto-upgrade 已启用")
+                        else:
+                            console.print("[yellow]auto-upgrade 已禁用[/yellow]")
+                    else:
+                        console.print("[red]✗ auto-upgrade 配置写入失败[/red]")
                 _print_daemon_status()
 
                 # Dimension-mismatch check after daemon model load (#442)
@@ -5572,6 +5622,8 @@ def daemon(
                 if report:
                     prompt_migration(report)
             else:
+                if au_write_ok:
+                    _rollback_auto_upgrade_flag(prev_au)
                 console.print("[red]✗ Daemon 重启失败[/red]")
                 console.print(f"[dim]查看日志: {DAEMON_LOG_FILE}[/dim]")
                 raise typer.Exit(1)
@@ -5594,6 +5646,7 @@ def daemon(
                     "daemon": daemon_block,
                     "search_engine": (info or {}).get("search_engine"),
                     "git_sync": (info or {}).get("git_sync"),
+                    "auto_upgrade": (info or {}).get("auto_upgrade"),
                     "index_consistency": index_consistency,
                 }
                 print(OutputFormatter.to_json(payload))
@@ -5667,6 +5720,31 @@ def daemon(
                             )
                         else:
                             table.add_row("Git 同步", "[dim]未启用[/dim]")
+                    au_info = info.get("auto_upgrade")
+                    if isinstance(au_info, dict):
+                        au_running = au_info.get("task_running")
+                        au_pending = au_info.get("pending_restart_version")
+                        au_err = au_info.get("last_error")
+                        au_remote = au_info.get("last_remote_version")
+                        if au_pending:
+                            table.add_row(
+                                "自动升级",
+                                f"[yellow]已升级至 {au_pending}，待手动重启生效[/yellow]",
+                            )
+                        elif au_running:
+                            detail = f"interval={au_info.get('interval_hours')}h"
+                            if au_remote:
+                                detail += f", remote={au_remote}"
+                            if au_err:
+                                detail += f", error={au_err}"
+                            table.add_row("自动升级", f"[green]运行中[/green] ({detail})")
+                        elif au_info.get("enabled"):
+                            table.add_row(
+                                "自动升级",
+                                f"[yellow]已启用未运行[/yellow] (interval={au_info.get('interval_hours')}h)",
+                            )
+                        else:
+                            table.add_row("自动升级", "[dim]未启用[/dim]")
                     console.print(table)
                 else:
                     console.print("[dim]Daemon 未运行[/dim]")

@@ -379,6 +379,7 @@ class TestGetDaemonStatus:
             "managed_by": "process",
             "search_engine": None,
             "git_sync": None,
+            "auto_upgrade": None,
         }
         assert removed == []
 

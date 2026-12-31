@@ -1110,9 +1110,98 @@ class SimilarityConfig:
         )
 
 
+@dataclass
+class AutoUpgradeConfig:
+    """Daemon 后台定时自动升级与安全重启配置（#747，默认关闭 opt-in）。"""
+
+    enabled: bool = False
+    interval_hours: int = 6
+    tick_seconds: int = 300
+    auto_restart: bool = True
+    allow_prerelease: bool = False
+    failure_cooldown_hours: int = 24
+    max_consecutive_failures: int = 3
+    pypi_index_url: str = "https://pypi.org"
+    upgrade_timeout_seconds: int = 600
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        self.auto_restart = bool(self.auto_restart)
+        self.allow_prerelease = bool(self.allow_prerelease)
+
+        def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
+            if isinstance(val, bool):
+                return default
+            try:
+                parsed = int(val)
+            except (TypeError, ValueError):
+                return default
+            return max(lo, min(hi, parsed))
+
+        self.interval_hours = _clamp_int(self.interval_hours, 6, 1, 168)
+        self.tick_seconds = _clamp_int(self.tick_seconds, 300, 30, 3600)
+        self.failure_cooldown_hours = _clamp_int(self.failure_cooldown_hours, 24, 1, 168)
+        self.max_consecutive_failures = _clamp_int(self.max_consecutive_failures, 3, 1, 20)
+        self.upgrade_timeout_seconds = _clamp_int(self.upgrade_timeout_seconds, 600, 60, 3600)
+
+        from urllib.parse import urlparse
+
+        raw_url = (
+            self.pypi_index_url.strip().rstrip("/") if isinstance(self.pypi_index_url, str) else ""
+        )
+        parsed_url = urlparse(raw_url) if raw_url else None
+        if (
+            parsed_url is None
+            or parsed_url.scheme not in ("http", "https")
+            or not parsed_url.netloc
+        ):
+            self.pypi_index_url = "https://pypi.org"
+        else:
+            self.pypi_index_url = raw_url
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "interval_hours": self.interval_hours,
+            "tick_seconds": self.tick_seconds,
+            "auto_restart": self.auto_restart,
+            "allow_prerelease": self.allow_prerelease,
+            "failure_cooldown_hours": self.failure_cooldown_hours,
+            "max_consecutive_failures": self.max_consecutive_failures,
+            "pypi_index_url": self.pypi_index_url,
+            "upgrade_timeout_seconds": self.upgrade_timeout_seconds,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "AutoUpgradeConfig":
+        # 非 dict 值安全回默认，绝不因手改脏配置导致清空注册表（#481）
+        if not isinstance(data, dict):
+            return cls()
+
+        def _parse_bool(val: Any, default: bool) -> bool:
+            if val is None:
+                return default
+            if isinstance(val, str):
+                return val.strip().lower() not in ("false", "0", "no", "off", "")
+            return bool(val)
+
+        return cls(
+            enabled=_parse_bool(data.get("enabled"), False),
+            interval_hours=data.get("interval_hours", 6),
+            tick_seconds=data.get("tick_seconds", 300),
+            auto_restart=_parse_bool(data.get("auto_restart"), True),
+            allow_prerelease=_parse_bool(data.get("allow_prerelease"), False),
+            failure_cooldown_hours=data.get("failure_cooldown_hours", 24),
+            max_consecutive_failures=data.get("max_consecutive_failures", 3),
+            pypi_index_url=data.get("pypi_index_url", "https://pypi.org"),
+            upgrade_timeout_seconds=data.get("upgrade_timeout_seconds", 600),
+        )
+
+
 # GlobalConfig 已知顶层键集合与已知子节键集合（#294：未知键前向兼容保留）
 _SECTION_CONFIG_KEYS: Tuple[str, ...] = (
     "auto_summary",
+    "auto_upgrade",
     "fragment_capture",
     "backup",
     "note_add",
@@ -1132,6 +1221,7 @@ class GlobalConfig:
     default: str = DEFAULT_KB_NAME
     knowledge_bases: Dict[str, KnowledgeBaseEntry] = field(default_factory=dict)
     auto_summary: AutoSummaryConfig = field(default_factory=AutoSummaryConfig)
+    auto_upgrade: AutoUpgradeConfig = field(default_factory=AutoUpgradeConfig)
     fragment_capture: FragmentCaptureConfig = field(default_factory=FragmentCaptureConfig)
     backup: BackupConfig = field(default_factory=BackupConfig)
     note_add: NoteAddConfig = field(default_factory=NoteAddConfig)
@@ -1193,6 +1283,7 @@ class GlobalConfig:
             logger.warning(f"Ignoring malformed knowledge_bases: {type(raw_kbs).__name__}")
 
         auto_summary = AutoSummaryConfig.from_dict(data.get("auto_summary"))
+        auto_upgrade = AutoUpgradeConfig.from_dict(data.get("auto_upgrade"))
         fragment_capture = FragmentCaptureConfig.from_dict(data.get("fragment_capture"))
         backup = BackupConfig.from_dict(data.get("backup"))
         note_add = NoteAddConfig.from_dict(data.get("note_add"))
@@ -1209,6 +1300,7 @@ class GlobalConfig:
 
         section_objs = {
             "auto_summary": auto_summary,
+            "auto_upgrade": auto_upgrade,
             "fragment_capture": fragment_capture,
             "backup": backup,
             "note_add": note_add,
@@ -1236,6 +1328,7 @@ class GlobalConfig:
             default=data.get("default", DEFAULT_KB_NAME),
             knowledge_bases=kbs,
             auto_summary=auto_summary,
+            auto_upgrade=auto_upgrade,
             fragment_capture=fragment_capture,
             backup=backup,
             note_add=note_add,
@@ -1739,6 +1832,19 @@ class GlobalConfigManager:
         current = config.git_sync.to_dict()
         current.update({k: v for k, v in changes.items() if k in current})
         config.git_sync = GitSyncConfig.from_dict(current)
+        self._config = config
+        return self._save()
+
+    def get_auto_upgrade_config(self) -> AutoUpgradeConfig:
+        """获取 daemon 后台自动升级配置（#747）"""
+        return self._load().auto_upgrade
+
+    def update_auto_upgrade_config(self, **changes: Any) -> bool:
+        """更新 daemon 后台自动升级配置（#747），未传入字段保持原样。"""
+        config = self._load()
+        current = config.auto_upgrade.to_dict()
+        current.update({k: v for k, v in changes.items() if k in current})
+        config.auto_upgrade = AutoUpgradeConfig.from_dict(current)
         self._config = config
         return self._save()
 

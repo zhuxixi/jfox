@@ -915,6 +915,27 @@ def get_daemon_status() -> Optional[dict]:
     except Exception:  # noqa: BLE001 - old daemon without /git_sync/status must not break status
         git_sync = None
 
+    # 后台自动升级状态（#747）：GET /auto_upgrade/status。
+    # 校验响应同时含 "enabled" 与 "current_version"，既兼容老 daemon 也避免全局 mock urlopen 串读。
+    auto_upgrade = None
+    try:
+        import urllib.request
+
+        with urllib.request.urlopen(
+            f"http://{host}:{port}/auto_upgrade/status", timeout=1.0
+        ) as resp:
+            parsed_au = json.loads(resp.read().decode("utf-8"))
+            if (
+                isinstance(parsed_au, dict)
+                and "enabled" in parsed_au
+                and "current_version" in parsed_au
+            ):
+                auto_upgrade = parsed_au
+    except (
+        Exception
+    ):  # noqa: BLE001 - old daemon without /auto_upgrade/status must not break status
+        auto_upgrade = None
+
     # Linux systemd 托管方式（#744）：只读探测，异常一律降级为 "process"
     managed_by = "process"
     try:
@@ -935,4 +956,5 @@ def get_daemon_status() -> Optional[dict]:
         "managed_by": managed_by,
         "search_engine": search_engine,
         "git_sync": git_sync,
+        "auto_upgrade": auto_upgrade,
     }

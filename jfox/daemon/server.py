@@ -38,6 +38,10 @@ _backup_stop_event: Optional[threading.Event] = None
 _git_sync_task: Optional[asyncio.Task] = None
 _git_sync_stop_event: Optional[threading.Event] = None
 
+# auto-upgrade 后台 task 与停止信号（#747）
+_auto_upgrade_task: Optional[asyncio.Task] = None
+_auto_upgrade_stop_event: Optional[threading.Event] = None
+
 # 启动期一次性恢复任务（共用调度：#594 prompt spool drain + #625 索引巡检修复）
 _startup_recovery_task: Optional[asyncio.Task] = None
 _startup_recovery_stop_event: Optional[threading.Event] = None
@@ -267,6 +271,75 @@ async def _maybe_stop_git_sync() -> None:
                 pass
     _git_sync_task = None
     _git_sync_stop_event = None
+
+
+def _maybe_start_auto_upgrade() -> None:
+    """如果用户显式启用了后台自动升级（默认关闭），启动 auto-upgrade 后台循环 task（#747）。"""
+    global _auto_upgrade_task, _auto_upgrade_stop_event
+    try:
+        from ..auto_upgrade.loop import auto_upgrade_loop
+        from ..global_config import get_global_config_manager
+
+        cfg = get_global_config_manager().get_auto_upgrade_config()
+        if not cfg.enabled:
+            logger.info("Daemon: auto-upgrade 未启用（config.auto_upgrade.enabled=false）")
+            return
+        _auto_upgrade_stop_event = threading.Event()
+        _auto_upgrade_task = asyncio.create_task(auto_upgrade_loop(_auto_upgrade_stop_event))
+        logger.info(
+            "Daemon: auto-upgrade 后台循环已启动 (interval=%dh, auto_restart=%s, tick=%ds)",
+            cfg.interval_hours,
+            cfg.auto_restart,
+            cfg.tick_seconds,
+        )
+    except Exception as e:
+        logger.exception("Daemon: 启动 auto-upgrade 后台循环失败: %s", e)
+
+
+async def _maybe_stop_auto_upgrade() -> None:
+    """关闭 auto-upgrade 后台循环（lifespan shutdown 阶段调用，#747）。
+
+    若关停时检测到包升级子进程仍在途（`is_upgrade_in_progress()`），延长等待上限至
+    `upgrade_timeout_seconds + 10`（封顶 610s）而不提前 15s cancel，避免在包管理器改写
+    tool venv 中途被打断或留滞留线程。Linux systemd 启用自动升级时建议在 unit 中按需
+    调大 `TimeoutStopSec`（如 180s）。
+    """
+    global _auto_upgrade_task, _auto_upgrade_stop_event
+    if _auto_upgrade_stop_event is not None:
+        _auto_upgrade_stop_event.set()
+    if _auto_upgrade_task is not None:
+        wait_timeout = 15.0
+        try:
+            from ..auto_upgrade.upgrader import is_upgrade_in_progress
+            from ..global_config import get_global_config_manager
+
+            if is_upgrade_in_progress():
+                cfg_timeout = (
+                    get_global_config_manager().get_auto_upgrade_config().upgrade_timeout_seconds
+                )
+                wait_timeout = float(min(max(cfg_timeout + 10, 60), 610))
+                logger.warning(
+                    "Daemon: 检测到在途 auto-upgrade 包升级，延长关停等待至 %.0fs 以保护 tool venv 完整",
+                    wait_timeout,
+                )
+        except Exception:  # noqa: BLE001
+            wait_timeout = 15.0
+
+        try:
+            await asyncio.wait_for(_auto_upgrade_task, timeout=wait_timeout)
+        except asyncio.TimeoutError:
+            logger.warning("Daemon: auto-upgrade task %.0fs 内未退出，取消之", wait_timeout)
+            _auto_upgrade_task.cancel()
+            await asyncio.gather(_auto_upgrade_task, return_exceptions=True)
+        except Exception as e:
+            logger.warning("Daemon: 等待 auto-upgrade 退出时异常: %s", e)
+            _auto_upgrade_task.cancel()
+            try:
+                await asyncio.gather(_auto_upgrade_task, return_exceptions=True)
+            except Exception:
+                pass
+    _auto_upgrade_task = None
+    _auto_upgrade_stop_event = None
 
 
 def _run_startup_spool_drain(
@@ -576,11 +649,13 @@ async def lifespan(app):
     _maybe_start_auto_summary()
     _maybe_start_backup()
     _maybe_start_git_sync()
+    _maybe_start_auto_upgrade()
     _maybe_start_startup_recovery()
     try:
         yield
     finally:
         await _maybe_stop_startup_recovery()
+        await _maybe_stop_auto_upgrade()
         await _maybe_stop_git_sync()
         await _maybe_stop_backup()
         await _maybe_stop_auto_summary()
@@ -998,6 +1073,15 @@ def git_sync_status():
 
     running = _git_sync_task is not None and not _git_sync_task.done()
     return build_git_sync_status_payload(task_running=running)
+
+
+@app.get("/auto_upgrade/status")
+def auto_upgrade_status():
+    """返回 auto-upgrade 后台循环的配置、运行态与升级/冷却状态（#747）。"""
+    from ..auto_upgrade.loop import build_auto_upgrade_status_payload
+
+    running = _auto_upgrade_task is not None and not _auto_upgrade_task.done()
+    return build_auto_upgrade_status_payload(task_running=running)
 
 
 @app.get("/auto_summary/status")
